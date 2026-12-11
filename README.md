@@ -4,9 +4,29 @@
 
 **拉姆蕾姆记事本**
 
-RAMREMPad 把 Rime 中文输入嵌在 Windows Markdown 编辑器里。长句按标点上屏后，可以让所选模型异步重选错词，同时继续写下一句。段落左侧工具栏可复制单段，顶部可多选后批量复制。右侧导航支持预览和跳转。
+RAMREMPad 是为连续打中文长句做的输入记事本。端侧模型能快速给出候选，遇到复杂上下文仍会选错。更强的云端模型有机会纠正这些错词，也需要等待。RAMREMPad 把**继续输入**和**等高质量改句**分开，让用户先按自己的节奏把话打出来。
+
+**REM（Real-time Edge Model）** 在上屏前用本地模型校对候选。**RAM（Remote Asynchronous Model）** 在上屏后按需改句。发现旧句有错词，按 `F8` 后接着打下一句。模型用原始拼音和上下文修正旧句，光标留在当前输入位置。
+
+**Pad（Notepad）** 保存正在写的长文本。用段落导航找到所需内容，单独复制一段，或勾选分散在文中的几段，按正文顺序一次复制给另一个对话。
+
+## 长句输入演示
+
+**连续打字，上屏前由 REM 校对。** 这里实际输入一段长句的小鹤双拼键序，并调用本机的 VimeML 200M。
+
+![连续双拼输入长句与端侧校对](docs/demo/rem-local.gif)
+
+**上一句交给 RAM，手上继续写下一句。** 按 `F8` 送出含同音错字的旧句，紧接着输入下一句。结果返回时，旧句在原位置改正，后文留在当前光标处。动图使用固定的本机测试响应演示异步流程。
+
+![后台改正旧句，同时继续输入下一句](docs/demo/ram-rewrite.gif)
+
+**写好长文，只带走需要的段落。** 从通用说明中选两段不相邻的文字，按正文顺序一起复制。
+
+![选择不相邻段落并按正文顺序复制](docs/demo/pad-paragraphs.gif)
 
 ## 下载和启动
+
+此仓库目前提供源码预览。Windows 安装包和便携 ZIP 将随正式 Release 提供。
 
 需要 64 位 Windows 和 [.NET 8 Desktop Runtime（x64）](https://dotnet.microsoft.com/zh-cn/download/dotnet/8.0)。两个 Windows 版本均已包含公共输入资源。
 
@@ -68,6 +88,10 @@ pwsh -NoProfile -File .\ramrempad\Build.ps1
 ```
 
 `Build.ps1 -Smoke` 可运行自动检查，本地报告保存在 `ramrempad/.local/smoke.log`。
+
+## 项目许可
+
+RAMREMPad 原创代码适用[免费使用与再分发许可 1.0](LICENSE)。第三方资源沿用各自的许可。
 
 ## 公共输入资源
 
