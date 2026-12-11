@@ -1,0 +1,947 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+
+// librime's Windows C ABI. See src/rime_api.h in the 1.13.1 and 1.18.0 releases.
+public sealed class RimeLab : IDisposable
+{
+    private const string Library = "RimeLabNative";
+    internal const string XiaoheSchema = "double_pinyin_flypy";
+    internal const string FullPinyinSchema = "ramrempad_pinyin";
+    internal const string ZiranmaSchema = "ramrempad_zrm";
+    internal const string MicrosoftSchema = "ramrempad_mspy";
+    internal const string SogouSchema = "ramrempad_sogou";
+    internal const string AbcSchema = "ramrempad_abc";
+    internal const string ZiguangSchema = "ramrempad_ziguang";
+    internal const string PinyinJiajiaSchema = "ramrempad_pyjj";
+    internal const string GuobiaoSchema = "ramrempad_gb";
+    internal const string DefaultToneTriggers = "7890";
+    internal const string DefaultInlineAuxiliaryTrigger = "/";
+
+    internal static IReadOnlyList<(string Id, string Name)> InputSchemes { get; } = Array.AsReadOnly(new[]
+    {
+        (XiaoheSchema, "小鹤双拼"), (FullPinyinSchema, "全拼"),
+        (ZiranmaSchema, "自然码双拼"), (MicrosoftSchema, "微软双拼"),
+        (SogouSchema, "搜狗双拼"), (AbcSchema, "智能 ABC 双拼"), (ZiguangSchema, "紫光双拼"),
+        (PinyinJiajiaSchema, "拼音加加双拼"), (GuobiaoSchema, "国标双拼")
+    });
+
+    internal static bool UsesSemicolonFinal(string scheme) =>
+        scheme is MicrosoftSchema or SogouSchema or ZiguangSchema;
+
+    internal static bool SupportsAuxiliaryShape(string scheme) => InputSchemes.Any(item => item.Id == scheme);
+
+    internal static char AuxiliaryShapeTrigger(string scheme) => UsesSemicolonFinal(scheme) ? '`' : ';';
+
+    internal static int AuxiliaryShapeStart(string input, string scheme) =>
+        input == null || !SupportsAuxiliaryShape(scheme) ? -1 : input.IndexOf(AuxiliaryShapeTrigger(scheme));
+
+    internal static bool UsesInlineAuxiliary(string input, string scheme)
+    {
+        int slash = input?.IndexOf('/') ?? -1;
+        if (scheme != XiaoheSchema || slash < 2) return false;
+        int index = 0;
+        while (index < slash)
+        {
+            while (index < slash && input[index] is (' ' or '`')) index++;
+            if (index + 1 >= slash || !IsDoublePinyinSyllable(input.AsSpan(index, 2), scheme)) return false;
+            index += 2;
+            if (index < slash && input[index] is ('7' or '8' or '9' or '0')) index++;
+        }
+        return true;
+    }
+
+    internal static int XiaoheInlineAuxiliaryLength(ReadOnlySpan<char> input)
+    {
+        if (input.IsEmpty || input[0] != '/') return 0;
+        int length = 1;
+        while (length < input.Length && length < 3 && char.IsAsciiLetterLower(input[length])) length++;
+        return length;
+    }
+
+    internal static bool IsDoublePinyinSyllable(ReadOnlySpan<char> code, string scheme) =>
+        code.Length == 2 && char.IsAsciiLetterLower(code[0]) &&
+        (char.IsAsciiLetterLower(code[1]) || (code[1] == ';' && UsesSemicolonFinal(scheme)));
+
+    internal string CurrentInputScheme { get; private set; } = XiaoheSchema;
+    internal bool HasInputScheme(string id) => availableSchemes.Contains(id);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Traits
+    {
+        public int DataSize;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string SharedDirectory;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string UserDirectory;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string DistributionName;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string DistributionCodeName;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string DistributionVersion;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string AppName;
+        public IntPtr Modules;
+        public int MinLogLevel;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string LogDirectory;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string PrebuiltDirectory;
+        [MarshalAs(UnmanagedType.LPUTF8Str)] public string StagingDirectory;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Composition
+    {
+        public int Length;
+        public int Cursor;
+        public int SelectionStart;
+        public int SelectionEnd;
+        public IntPtr Preedit;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Candidate
+    {
+        public IntPtr Text;
+        public IntPtr Comment;
+        public IntPtr Reserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CandidateIterator
+    {
+        public IntPtr Menu;
+        public int Index;
+        public Candidate Candidate;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Menu
+    {
+        public int PageSize;
+        public int Page;
+        public int IsLastPage;
+        public int Highlight;
+        public int Count;
+        public IntPtr Candidates;
+        public IntPtr SelectKeys;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Context
+    {
+        public int DataSize;
+        public Composition Composition;
+        public Menu Menu;
+        public IntPtr CommitPreview;
+        public IntPtr SelectLabels;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Commit
+    {
+        public int DataSize;
+        public IntPtr Text;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SchemaList
+    {
+        public UIntPtr Count;
+        public IntPtr Entries;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SchemaEntry
+    {
+        public IntPtr Id;
+        public IntPtr Name;
+        public IntPtr Reserved;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr GetInput(UIntPtr session);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr rime_get_api();
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeSetup(ref Traits traits);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeInitialize(ref Traits traits);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeDeployerInitialize(IntPtr traits);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeDeployWorkspace();
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeDeploySchema([MarshalAs(UnmanagedType.LPUTF8Str)] string schemaFile);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeDeployConfigFile(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string versionKey);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeFinalize();
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern UIntPtr RimeCreateSession();
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeDestroySession(UIntPtr session);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeSelectSchema(UIntPtr session, [MarshalAs(UnmanagedType.LPUTF8Str)] string schema);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeGetSchemaList(out SchemaList schemas);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeFreeSchemaList(ref SchemaList schemas);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeProcessKey(UIntPtr session, int key, int modifiers);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeSelectCandidateOnCurrentPage(UIntPtr session, UIntPtr index);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeSelectCandidate(UIntPtr session, UIntPtr index);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeSetInput(UIntPtr session, [MarshalAs(UnmanagedType.LPUTF8Str)] string input);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeDeleteCandidateOnCurrentPage(UIntPtr session, UIntPtr index);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeClearComposition(UIntPtr session);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeGetContext(UIntPtr session, ref Context context);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeFreeContext(ref Context context);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeCandidateListBegin(UIntPtr session, out CandidateIterator iterator);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeCandidateListNext(ref CandidateIterator iterator);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeCandidateListEnd(ref CandidateIterator iterator);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeGetCommit(UIntPtr session, ref Commit commit);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeFreeCommit(ref Commit commit);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeSetOption(
+        UIntPtr session,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string option,
+        int enabled);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeGetOption(UIntPtr session, [MarshalAs(UnmanagedType.LPUTF8Str)] string option);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void RimeSetProperty(UIntPtr session,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name, [MarshalAs(UnmanagedType.LPUTF8Str)] string value);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int RimeGetProperty(UIntPtr session,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name, [Out] byte[] value, UIntPtr size);
+
+    private static IntPtr libraryHandle;
+    private static string libraryFingerprint;
+    private readonly GetInput getInput;
+    private readonly Lazy<Dictionary<string, string>> auxiliaryShapeCodes;
+    private readonly HashSet<string> availableSchemes = new() { XiaoheSchema };
+    private readonly Dictionary<(string Scheme, string Input), string> cloudReadings = new();
+    private UIntPtr session;
+    private bool initialized;
+
+    public RimeLab(string libraryPath, string shared, string user, string staging, string logs, bool deploy)
+        : this(libraryPath, shared, user, staging, logs, deploy, null, null)
+    {
+    }
+
+    internal RimeLab(string libraryPath, string shared, string user, string staging, string logs, bool deploy,
+        string prebuilt, IEnumerable<string> additionalSchemas)
+    {
+        auxiliaryShapeCodes = new Lazy<Dictionary<string, string>>(
+            () => ReadAuxiliaryShapeCodes(Path.Combine(user, "lua", "aux_code", "flypy_full.txt")));
+        if (libraryHandle == IntPtr.Zero)
+        {
+            using var library = File.OpenRead(libraryPath);
+            libraryFingerprint = Convert.ToHexString(SHA256.HashData(library));
+            libraryHandle = NativeLibrary.Load(libraryPath);
+            NativeLibrary.SetDllImportResolver(typeof(RimeLab).Assembly,
+                (name, _, _) => name == Library ? libraryHandle : IntPtr.Zero);
+        }
+
+        IntPtr api = rime_get_api();
+        // The API's first field is a versioning integer, followed by native
+        // pointers. get_input is the 70th pointer in librime 1.13.1 and 1.18.0.
+        const int InputPointerIndex = 69;
+        int offset = IntPtr.Size * (InputPointerIndex + 1);
+        if (api == IntPtr.Zero || Marshal.ReadInt32(api) + sizeof(int) < offset + IntPtr.Size)
+            throw new InvalidOperationException("This librime has no get_input API.");
+        getInput = Marshal.GetDelegateForFunctionPointer<GetInput>(Marshal.ReadIntPtr(api, offset));
+
+        var traits = new Traits
+        {
+            DataSize = DataSize<Traits>(),
+            SharedDirectory = shared,
+            UserDirectory = user,
+            DistributionName = "Weasel Project Lab",
+            DistributionCodeName = "Weasel",
+            DistributionVersion = "0.17.4-lab",
+            AppName = "rime.weasel-lab",
+            MinLogLevel = 2,
+            LogDirectory = logs,
+            StagingDirectory = staging,
+            PrebuiltDirectory = prebuilt
+        };
+
+        RimeSetup(ref traits);
+        RimeInitialize(ref traits);
+        initialized = true;
+        try
+        {
+            if (deploy)
+            {
+                RimeDeployerInitialize(IntPtr.Zero);
+                if (RimeDeployWorkspace() == 0 || RimeDeployConfigFile("weasel.yaml", "config_version") == 0)
+                    throw new InvalidOperationException("librime deployment failed. Check the project logs.");
+            }
+
+            if (additionalSchemas != null)
+            {
+                var table = new FileInfo(Path.Combine(prebuilt ?? staging, "rime_mint.table.bin"));
+                bool deployingAdditionalSchemas = false;
+                foreach (string source in additionalSchemas)
+                {
+                    string id = Path.GetFileName(source)[..^".schema.yaml".Length];
+                    string compiled = Path.Combine(staging, id + ".schema.yaml");
+                    string prism = Path.Combine(staging, id + ".prism.bin");
+                    string stamp = Path.Combine(staging, id + ".stamp");
+                    string revision = $"{libraryFingerprint}:{table.Length}:{table.LastWriteTimeUtc.Ticks}:{Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(source)))}";
+                    if (!File.Exists(compiled) || !File.Exists(prism) || !File.Exists(stamp) || File.ReadAllText(stamp) != revision)
+                    {
+                        if (!deployingAdditionalSchemas)
+                        {
+                            RimeDeployerInitialize(IntPtr.Zero);
+                            deployingAdditionalSchemas = true;
+                        }
+                        File.WriteAllText(stamp, "");
+                        // Force the current engine to replace any index generated by another build.
+                        File.Delete(prism);
+                        if (RimeDeploySchema(source) == 0 || !File.Exists(compiled) || !File.Exists(prism))
+                            throw new InvalidOperationException("无法构建 RAMREMPad 输入方案：" + id);
+                        File.WriteAllText(stamp, revision);
+                    }
+                    availableSchemes.Add(id);
+                }
+            }
+
+            ResetSession();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public void ResetSession()
+    {
+        if (session != UIntPtr.Zero)
+            RimeDestroySession(session);
+        session = RimeCreateSession();
+        if (session == UIntPtr.Zero || RimeSelectSchema(session, CurrentInputScheme) == 0)
+            throw new InvalidOperationException("无法启动已选择的 Rime 输入方案。");
+    }
+
+    internal bool SelectInputScheme(string id)
+    {
+        if (!availableSchemes.Contains(id)) return false;
+        if (id == CurrentInputScheme) return true;
+        string[] sharedOptions = { "ascii_mode", "ascii_punct", "full_shape", "emoji_suggestion", "transcription" };
+        bool[] options = sharedOptions.Select(GetOption).ToArray();
+        if (RimeSelectSchema(session, id) == 0) return false;
+        CurrentInputScheme = id;
+        for (int i = 0; i < sharedOptions.Length; i++) SetOption(sharedOptions[i], options[i]);
+        return true;
+    }
+
+    public sealed class ReplayResult
+    {
+        public string[] Candidates { get; set; }
+        public string RawInput { get; set; }
+        public int UnhandledKeys { get; set; }
+        public string EarlyCommit { get; set; }
+        public double ReplayMilliseconds { get; set; }
+        public double FinalKeyMilliseconds { get; set; }
+    }
+
+    public ReplayResult Replay(string keys, int candidateLimit)
+    {
+        if (string.IsNullOrEmpty(keys))
+            throw new ArgumentException("A replay requires at least one key.", nameof(keys));
+
+        ResetSession();
+        var timer = Stopwatch.StartNew();
+        int unhandled = 0;
+        for (int i = 0; i < keys.Length - 1; i++)
+            if (!Press(keys[i]))
+                unhandled++;
+        long beforeLastKey = timer.ElapsedTicks;
+        if (!Press(keys[keys.Length - 1]))
+            unhandled++;
+        string[] candidates = FirstCandidates(candidateLimit);
+        timer.Stop();
+        return new ReplayResult
+        {
+            Candidates = candidates,
+            RawInput = Input(),
+            UnhandledKeys = unhandled,
+            EarlyCommit = TakeCommit(),
+            ReplayMilliseconds = timer.Elapsed.TotalMilliseconds,
+            FinalKeyMilliseconds = 1000.0 * (timer.ElapsedTicks - beforeLastKey) / Stopwatch.Frequency
+        };
+    }
+
+    public static int EditDistance(string expected, string actual)
+    {
+        var left = new List<int>();
+        foreach (var rune in expected.EnumerateRunes())
+            left.Add(rune.Value);
+        var right = new List<int>();
+        foreach (var rune in actual.EnumerateRunes())
+            right.Add(rune.Value);
+
+        var previous = new int[right.Count + 1];
+        var current = new int[previous.Length];
+        for (int j = 0; j <= right.Count; j++)
+            previous[j] = j;
+        for (int i = 1; i <= left.Count; i++)
+        {
+            current[0] = i;
+            for (int j = 1; j <= right.Count; j++)
+            {
+                int substitution = left[i - 1] == right[j - 1] ? 0 : 1;
+                current[j] = Math.Min(Math.Min(previous[j] + 1, current[j - 1] + 1), previous[j - 1] + substitution);
+            }
+            (previous, current) = (current, previous);
+        }
+        return previous[right.Count];
+    }
+
+    public string[] Schemas()
+    {
+        if (RimeGetSchemaList(out SchemaList schemas) == 0)
+            throw new InvalidOperationException("Cannot read deployed schemas.");
+        try
+        {
+            var result = new string[(int)schemas.Count];
+            int size = Marshal.SizeOf<SchemaEntry>();
+            for (int i = 0; i < result.Length; i++)
+            {
+                SchemaEntry schema = Marshal.PtrToStructure<SchemaEntry>(schemas.Entries + i * size);
+                result[i] = ReadText(schema.Id);
+            }
+            return result;
+        }
+        finally
+        {
+            RimeFreeSchemaList(ref schemas);
+        }
+    }
+
+    public void Clear() => RimeClearComposition(session);
+    public bool Press(char key) => PressKey(key);
+    public bool PressKey(int key, int modifiers = 0) => RimeProcessKey(session, key, modifiers) != 0;
+    public bool SelectCandidate(int index) => index >= 0 &&
+        RimeSelectCandidateOnCurrentPage(session, (UIntPtr)(uint)index) != 0;
+
+    internal bool TryDeleteUserCandidate(int index, string expectedText)
+    {
+        if (index < 0 || string.IsNullOrEmpty(expectedText)) return false;
+
+        var context = new Context { DataSize = DataSize<Context>() };
+        if (RimeGetContext(session, ref context) == 0) return false;
+        int absoluteIndex;
+        try
+        {
+            if (index >= context.Menu.Count) return false;
+            IntPtr entry = context.Menu.Candidates + index * Marshal.SizeOf<Candidate>();
+            Candidate candidate = Marshal.PtrToStructure<Candidate>(entry);
+            if (ReadText(candidate.Text) != expectedText) return false;
+            absoluteIndex = context.Menu.Page * context.Menu.PageSize + index;
+        }
+        finally
+        {
+            RimeFreeContext(ref context);
+        }
+
+        // The native delete API also removes user ranking for built-in words.
+        // Check the candidate's source before calling it.
+        const string resultProperty = "ramrempad_user_candidate";
+        RimeSetProperty(session, resultProperty, "");
+        RimeSetProperty(session, "ramrempad_probe_candidate", absoluteIndex.ToString(CultureInfo.InvariantCulture));
+        var result = new byte[2];
+        return RimeGetProperty(session, resultProperty, result, (UIntPtr)result.Length) != 0 &&
+            result[0] == (byte)'1' && RimeDeleteCandidateOnCurrentPage(session, (UIntPtr)(uint)index) != 0;
+    }
+
+    public void SetOption(string option, bool enabled) => RimeSetOption(session, option, enabled ? 1 : 0);
+    public bool GetOption(string option) => RimeGetOption(session, option) != 0;
+    internal void SetDraftInputOptions(bool toneKeys, bool shapeCodes, bool inlineShapeCodes,
+        string toneTriggers, string rearShapeTrigger, string inlineShapeTrigger)
+    {
+        // Negative options keep the standalone schemas' existing defaults.
+        SetOption("ramrempad_no_tone_keys", !toneKeys);
+        SetOption("ramrempad_no_shape_codes", !shapeCodes);
+        SetOption("ramrempad_no_inline_aux", !inlineShapeCodes);
+        RimeSetProperty(session, "ramrempad_tone_triggers", toneTriggers);
+        RimeSetProperty(session, "ramrempad_rear_aux_trigger", rearShapeTrigger);
+        RimeSetProperty(session, "ramrempad_inline_aux_trigger", inlineShapeTrigger);
+    }
+
+    internal bool AuxiliaryShapeEnabled => SupportsAuxiliaryShape(CurrentInputScheme) && !GetOption("ramrempad_no_shape_codes");
+    internal bool InlineAuxiliaryShapeEnabled => CurrentInputScheme == XiaoheSchema && !GetOption("ramrempad_no_inline_aux");
+
+    internal string AuxiliaryShapeCode(string candidate) =>
+        !string.IsNullOrEmpty(candidate) && Rune.TryGetRuneAt(candidate, 0, out Rune character) &&
+        character.Utf16SequenceLength == candidate.Length
+            ? auxiliaryShapeCodes.Value.GetValueOrDefault(candidate) : null;
+
+    internal bool MatchesInlineAuxiliary(string keys, string candidate)
+    {
+        if (!UsesInlineAuxiliary(keys, CurrentInputScheme)) return true;
+        if (string.IsNullOrEmpty(candidate)) return false;
+        int postfix = AuxiliaryShapeStart(keys, CurrentInputScheme);
+        int end = postfix < 0 ? keys.Length : postfix;
+        var characters = candidate.EnumerateRunes().GetEnumerator();
+        for (int index = 0; index < end;)
+        {
+            if (keys[index] is '\'' or ' ' or '`') { index++; continue; }
+            if (index + 1 >= end || !IsDoublePinyinSyllable(keys.AsSpan(index, 2), XiaoheSchema) ||
+                !characters.MoveNext() || !IsPhoneticCandidateLetter(characters.Current)) return false;
+            index += 2;
+            if (index < end && keys[index] is '7' or '8' or '9' or '0') index++;
+            int length = XiaoheInlineAuxiliaryLength(keys.AsSpan(index, end - index));
+            if (length > 1)
+            {
+                string auxiliary = keys.Substring(index + 1, length - 1);
+                string options = AuxiliaryShapeCode(characters.Current.ToString());
+                if (options == null || !options.Split(',').Any(option => option.Length == 2 &&
+                    option.StartsWith(auxiliary, StringComparison.Ordinal))) return false;
+            }
+            index += length;
+        }
+        return !characters.MoveNext();
+    }
+
+    private static bool IsPhoneticCandidateLetter(Rune character) =>
+        character.Value == 0x3007 || Rune.GetUnicodeCategory(character) == UnicodeCategory.OtherLetter;
+
+    private static Dictionary<string, string> ReadAuxiliaryShapeCodes(string path)
+    {
+        var codes = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            foreach (string line in File.ReadLines(path, Encoding.UTF8))
+            {
+                int separator = line.IndexOf('=');
+                if (separator <= 0 || !Rune.TryGetRuneAt(line, 0, out Rune character) ||
+                    character.Utf16SequenceLength != separator) continue;
+                string code = line[(separator + 1)..].Trim();
+                if (code.Length == 0 || !code.All(char.IsAsciiLetterLower)) continue;
+                string text = line[..separator];
+                if (!codes.TryGetValue(text, out string previous)) codes.Add(text, code);
+                else if (!previous.Split(',').Contains(code, StringComparer.Ordinal)) codes[text] = previous + "," + code;
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        return codes;
+    }
+
+    public string Input() => ReadText(getInput(session));
+
+    internal (int Start, int Length)[] LearnedPhraseSpans()
+    {
+        const int nativeUserPhraseQuery = 0xffe0; // F35, handled by the project Lua processor.
+        if (!PressKey(nativeUserPhraseQuery)) return Array.Empty<(int, int)>();
+        byte[] value = new byte[1024];
+        if (RimeGetProperty(session, "ramrempad_learned_phrases", value, (UIntPtr)value.Length) == 0)
+            return Array.Empty<(int, int)>();
+        int end = Array.IndexOf(value, (byte)0);
+        if (end <= 0) return Array.Empty<(int, int)>();
+        var spans = new List<(int, int)>();
+        foreach (string item in System.Text.Encoding.ASCII.GetString(value, 0, end).Split(','))
+        {
+            int separator = item.IndexOf(':');
+            if (separator > 0 && int.TryParse(item.AsSpan(0, separator), out int start) &&
+                int.TryParse(item.AsSpan(separator + 1), out int length) && start >= 0 && length >= 4 &&
+                start % 2 == 0 && length % 2 == 0)
+                spans.Add((start / 2, length / 2));
+        }
+        return spans.ToArray();
+    }
+
+    public string[] PreviewCandidates(string keys, int limit) => PreviewCandidates(keys, limit, null);
+
+    internal string[] PreviewCandidates(string keys, int limit, string schema) =>
+        Preview(keys, schema ?? CurrentInputScheme, Array.Empty<string>(), () => FirstCandidates(limit));
+
+    internal string[] ReversePinyin(Rune[] characters)
+    {
+        var result = new string[characters.Length];
+        if (characters.Length == 0) return result;
+
+        // Look up saved text through the local dictionary in an isolated Rime session.
+        return Preview("", XiaoheSchema, result, () =>
+        {
+            const int reverseLookupKey = 0xffdf; // F34, handled by the project Lua processor.
+            const int batchSize = 64;
+            var buffer = new byte[16 * 1024];
+            for (int start = 0; start < characters.Length; start += batchSize)
+            {
+                int count = Math.Min(batchSize, characters.Length - start);
+                var text = new StringBuilder(count);
+                for (int i = 0; i < count; i++) text.Append(characters[start + i].ToString());
+                RimeSetProperty(session, "ramrempad_reverse_text", text.ToString());
+                RimeSetProperty(session, "ramrempad_reverse_readings", "");
+                if (!PressKey(reverseLookupKey)) break;
+                if (RimeGetProperty(session, "ramrempad_reverse_readings", buffer, (UIntPtr)buffer.Length) == 0) continue;
+                int length = Array.IndexOf(buffer, (byte)0);
+                if (length <= 0 || length == buffer.Length - 1) continue;
+                string[] lines = Encoding.UTF8.GetString(buffer, 0, length).Split('\n');
+                if (lines.Length != count) continue;
+                for (int i = 0; i < count; i++)
+                {
+                    string reading = string.Join('/', lines[i].Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                        .Select(NormalizeCloudPinyin).Where(item => item != null).Distinct(StringComparer.Ordinal));
+                    if (reading.Length != 0) result[start + i] = reading;
+                }
+            }
+            return result;
+        });
+    }
+
+    internal string CloudPinyin(string keys, string scheme, string recorded)
+    {
+        if (string.IsNullOrEmpty(keys) || !HasInputScheme(scheme)) return null;
+        int shape = AuxiliaryShapeStart(keys, scheme);
+        string input = shape >= 0 ? keys[..shape] : keys;
+        if (UsesInlineAuxiliary(input, scheme)) input = input[..input.IndexOf('/')];
+        if (input.Length == 0) return null;
+
+        char tone = input[^1] switch { '7' => '1', '8' => '2', '9' => '3', '0' => '4', _ => '\0' };
+        string code = tone == '\0' ? input : input[..^1];
+        string reading = NormalizeCloudPinyin(recorded);
+        if (scheme == FullPinyinSchema)
+        {
+            if (NormalizeCloudPinyin(code) != code) return null;
+            if (reading == null || reading.Replace('v', 'u') != code.Replace('v', 'u')) reading = code;
+        }
+        else
+        {
+            if (!IsDoublePinyinSyllable(code, scheme)) return null;
+
+            // Some candidates expose the raw keys as preedit instead of an expanded syllable.
+            if (reading == null || reading == code)
+            {
+                if (!cloudReadings.TryGetValue((scheme, input), out reading))
+                {
+                    reading = Preview(input, scheme, (string)null, () => ReadCloudCandidatePinyin(code, scheme));
+                    cloudReadings[(scheme, input)] = reading;
+                }
+            }
+        }
+        return reading == null || tone == '\0' ? reading : reading + tone;
+    }
+
+    private string ReadCloudCandidatePinyin(string code, string scheme)
+    {
+        var context = new Context { DataSize = DataSize<Context>() };
+        if (RimeGetContext(session, ref context) == 0) return null;
+        try
+        {
+            string preedit = NormalizeCloudPinyin(ReadText(context.Composition.Preedit));
+            int size = Marshal.SizeOf<Candidate>();
+            for (int i = 0; i < context.Menu.Count; i++)
+            {
+                Candidate candidate = Marshal.PtrToStructure<Candidate>(context.Menu.Candidates + i * size);
+                string text = ReadText(candidate.Text);
+                if (!Rune.TryGetRuneAt(text, 0, out Rune first) || first.Utf16SequenceLength != text.Length ||
+                    !IsPhoneticCandidateLetter(first)) continue;
+                if (preedit != null && preedit != code) return preedit;
+                string hint = NormalizeCloudPinyin(ReadText(candidate.Comment));
+                if (hint != null && hint != code) return hint;
+                // The preedit formatter may leave vowel-only double-pinyin keys untouched.
+                if ((scheme is XiaoheSchema or ZiranmaSchema or MicrosoftSchema) && (code is "aa" or "ee" or "oo"))
+                    return code[..1];
+                if (scheme == MicrosoftSchema && code is "oa" or "oe") return code[1..];
+                return preedit ?? hint;
+            }
+            return null;
+        }
+        finally { RimeFreeContext(ref context); }
+    }
+
+    private static string NormalizeCloudPinyin(string reading)
+    {
+        if (string.IsNullOrWhiteSpace(reading)) return null;
+        reading = reading.Trim();
+        if (char.IsAsciiDigit(reading[^1])) reading = reading[..^1];
+        var spelling = new StringBuilder(reading.Length);
+        foreach (char character in reading.Normalize(NormalizationForm.FormD))
+        {
+            if (char.IsAsciiLetterLower(character)) spelling.Append(character);
+            else if (character == '\u0308' && spelling.Length > 0 && spelling[^1] == 'u') spelling[^1] = 'v';
+            else if (character is not ('\u0300' or '\u0301' or '\u0302' or '\u0304' or '\u030c')) return null;
+        }
+        return spelling.Length is >= 1 and <= 6 ? spelling.ToString() : null;
+    }
+
+    internal void LearnModelWords(string baseline, string accepted, string[] syllableKeys)
+    {
+        if (string.IsNullOrEmpty(baseline) || string.IsNullOrEmpty(accepted) || baseline == accepted ||
+            syllableKeys == null || syllableKeys.Any(string.IsNullOrEmpty)) return;
+        var original = baseline.EnumerateRunes().ToArray();
+        var output = accepted.EnumerateRunes().ToArray();
+        if (original.Length != output.Length || output.Length != syllableKeys.Length ||
+            !original.All(IsPhoneticCandidateLetter) || !output.All(IsPhoneticCandidateLetter)) return;
+
+        string scheme = CurrentInputScheme;
+        string raw = string.Concat(syllableKeys);
+        if (!MatchesInlineAuxiliary(raw, accepted)) return;
+        string[] phonetic = (string[])syllableKeys.Clone();
+        int rear = AuxiliaryShapeStart(phonetic[^1], scheme);
+        if (rear >= 0)
+        {
+            string shape = phonetic[^1][(rear + 1)..];
+            for (int position = 0; position < shape.Length; position++)
+            {
+                int index = position;
+                if (position == 2 || !output.Any(character => AuxiliaryShapeCode(character.ToString())?
+                    .Split(',').Any(code => code.Length > index && code[index] == shape[index]) == true)) return;
+            }
+            phonetic[^1] = phonetic[^1][..rear];
+        }
+        if (UsesInlineAuxiliary(raw, scheme))
+        {
+            for (int index = 0; index < phonetic.Length; index++)
+            {
+                int slash = phonetic[index].IndexOf('/');
+                if (slash >= 0) phonetic[index] = phonetic[index][..slash];
+            }
+        }
+
+        string[] characters = output.Select(character => character.ToString()).ToArray();
+        string separator = scheme == FullPinyinSchema ? "'" : "";
+        bool traditional = GetOption("transcription");
+        // Learning is best effort. Bound the extra work when a model changes
+        // many positions or produces text the native dictionary cannot verify.
+        long deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 75 / 1000;
+        Preview("", scheme, false, () =>
+        {
+            SetOption("transcription", traditional);
+            SetOption("emoji_suggestion", false);
+            int first = 0;
+            for (int changed = 0; changed < characters.Length && Stopwatch.GetTimestamp() < deadline; changed++)
+            {
+                if (original[changed] == output[changed]) continue;
+                var word = FindModelWord(changed, first, characters, phonetic, separator, deadline);
+                if (word == null) continue;
+                int row = FindLexicalCandidate(word.Value.Input, word.Value.Text, deadline);
+                if (row < 0 || RimeSelectCandidate(session, (UIntPtr)(uint)row) == 0) continue;
+                _ = TakeCommit();
+                Clear();
+                first = word.Value.End;
+                changed = first - 1;
+            }
+            return true;
+        });
+    }
+
+    private (string Input, string Text, int End)? FindModelWord(int changed, int first,
+        string[] characters, string[] phonetic, string separator, long deadline)
+    {
+        const int maximumWordLength = 4;
+        for (int length = Math.Min(maximumWordLength, characters.Length - first); length > 0; length--)
+        {
+            (string Input, string Text, int End)? match = null;
+            int earliest = Math.Max(first, changed - length + 1);
+            int latest = Math.Min(changed, characters.Length - length);
+            for (int start = earliest; start <= latest; start++)
+            {
+                if (Stopwatch.GetTimestamp() >= deadline) return null;
+                string input = string.Join(separator, phonetic, start, length);
+                string text = string.Join("", characters, start, length);
+                if (FindLexicalCandidate(input, text, deadline) < 0) continue;
+                if (match != null) return null; // Two different word boundaries fit equally well.
+                match = (input, text, start + length);
+            }
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    private int FindLexicalCandidate(string input, string text, long deadline)
+    {
+        const int candidateLimit = 64;
+        if (Stopwatch.GetTimestamp() >= deadline || RimeSetInput(session, input) == 0 ||
+            RimeCandidateListBegin(session, out CandidateIterator iterator) == 0)
+            return -1;
+        try
+        {
+            while (iterator.Index < candidateLimit - 1 && Stopwatch.GetTimestamp() < deadline &&
+                RimeCandidateListNext(ref iterator) != 0)
+            {
+                if (ReadText(iterator.Candidate.Text) != text) continue;
+                const string resultProperty = "ramrempad_lexical_candidate";
+                RimeSetProperty(session, resultProperty, "");
+                RimeSetProperty(session, "ramrempad_probe_lexical", iterator.Index.ToString(CultureInfo.InvariantCulture));
+                var result = new byte[2];
+                if (RimeGetProperty(session, resultProperty, result, (UIntPtr)result.Length) != 0 && result[0] == (byte)'1')
+                    return iterator.Index;
+            }
+            return -1;
+        }
+        finally
+        {
+            RimeCandidateListEnd(ref iterator);
+        }
+    }
+
+    private T Preview<T>(string keys, string schema, T fallback, Func<T> result)
+    {
+        if (!availableSchemes.Contains(schema)) return fallback;
+        UIntPtr compositionSession = session;
+        session = UIntPtr.Zero;
+        try
+        {
+            session = RimeCreateSession();
+            if (session == UIntPtr.Zero || RimeSelectSchema(session, schema) == 0) return fallback;
+            foreach (char key in keys)
+                if (!Press(key) || TakeCommit().Length != 0) return fallback;
+            return result();
+        }
+        finally
+        {
+            if (session != UIntPtr.Zero) RimeDestroySession(session);
+            session = compositionSession;
+        }
+    }
+
+    public bool CaretAtEnd()
+    {
+        var context = new Context { DataSize = DataSize<Context>() };
+        if (RimeGetContext(session, ref context) == 0)
+            return false;
+        try { return context.Composition.Cursor == context.Composition.Length; }
+        finally { RimeFreeContext(ref context); }
+    }
+
+    public int HighlightedIndex()
+    {
+        var context = new Context { DataSize = DataSize<Context>() };
+        if (RimeGetContext(session, ref context) == 0)
+            return -1;
+        try { return context.Menu.Count > 0 ? context.Menu.Highlight : -1; }
+        finally { RimeFreeContext(ref context); }
+    }
+
+    public string Preedit()
+    {
+        var context = new Context { DataSize = DataSize<Context>() };
+        if (RimeGetContext(session, ref context) == 0)
+            return "";
+        try { return ReadText(context.Composition.Preedit); }
+        finally { RimeFreeContext(ref context); }
+    }
+
+    public string TakeCommit()
+    {
+        var commit = new Commit { DataSize = DataSize<Commit>() };
+        if (RimeGetCommit(session, ref commit) == 0)
+            return "";
+        try
+        {
+            return ReadText(commit.Text);
+        }
+        finally
+        {
+            RimeFreeCommit(ref commit);
+        }
+    }
+
+    public string[] Candidates()
+    {
+        var context = new Context { DataSize = DataSize<Context>() };
+        if (RimeGetContext(session, ref context) == 0)
+            return Array.Empty<string>();
+        try
+        {
+            int count = context.Menu.Count;
+            int size = Marshal.SizeOf<Candidate>();
+            var result = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                Candidate candidate = Marshal.PtrToStructure<Candidate>(context.Menu.Candidates + i * size);
+                result[i] = ReadText(candidate.Text);
+            }
+            return result;
+        }
+        finally
+        {
+            RimeFreeContext(ref context);
+        }
+    }
+
+    private string[] FirstCandidates(int count)
+    {
+        if (RimeCandidateListBegin(session, out CandidateIterator iterator) == 0)
+            return Array.Empty<string>();
+        try
+        {
+            var candidates = new List<string>(count);
+            while (candidates.Count < count && RimeCandidateListNext(ref iterator) != 0)
+                candidates.Add(ReadText(iterator.Candidate.Text));
+            return candidates.ToArray();
+        }
+        finally
+        {
+            RimeCandidateListEnd(ref iterator);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (session != UIntPtr.Zero)
+        {
+            RimeDestroySession(session);
+            session = UIntPtr.Zero;
+        }
+        if (initialized)
+        {
+            RimeFinalize();
+            initialized = false;
+        }
+    }
+
+    private static string ReadText(IntPtr address) => Marshal.PtrToStringUTF8(address) ?? "";
+    private static int DataSize<T>() => Marshal.SizeOf<T>() - sizeof(int);
+}

@@ -1,0 +1,202 @@
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+
+internal class DraftScrollBar : ScrollBar
+{
+    private readonly Timer pageRepeat = new();
+    private int dragOffset = -1;
+    private int pageDirection;
+    private bool hovered;
+
+    internal DraftScrollBar()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.UserMouse | ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        SetStyle(ControlStyles.Selectable, false);
+        TabStop = false;
+        pageRepeat.Tick += (_, _) =>
+        {
+            pageRepeat.Interval = 65;
+            if (!PageAt(Axis(PointToClient(MousePosition)))) pageRepeat.Stop();
+        };
+    }
+
+    protected virtual bool Horizontal => false;
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            CreateParams parameters = base.CreateParams;
+            if (!Horizontal) parameters.Style |= 1; // SBS_VERT
+            return parameters;
+        }
+    }
+
+    private int Scale(int units) => Math.Max(1, LogicalToDeviceUnits(units));
+    internal int LogicalStep => Scale(24);
+    private int Axis(Point point) => Horizontal ? point.X : point.Y;
+    private int Length(Rectangle bounds) => Horizontal ? bounds.Width : bounds.Height;
+    private int LastValue => Math.Max(Minimum, Maximum - LargeChange + 1);
+    private Rectangle Track
+    {
+        get
+        {
+            int inset = Math.Min(Scale(2), Length(ClientRectangle) / 4);
+            return Rectangle.Inflate(ClientRectangle, Horizontal ? -inset : 0, Horizontal ? 0 : -inset);
+        }
+    }
+
+    internal Rectangle ThumbBounds
+    {
+        get
+        {
+            Rectangle track = Track;
+            int length = Length(track);
+            int thumb = (int)Math.Round(length * (double)LargeChange / (Maximum - Minimum + 1d));
+            thumb = Math.Clamp(thumb, Math.Min(Scale(28), length), length);
+            int range = LastValue - Minimum;
+            int offset = range > 0 ? (int)Math.Round((length - thumb) * ((Value - Minimum) / (double)range)) : 0;
+            return Horizontal ? new Rectangle(track.Left + offset, track.Top, thumb, track.Height)
+                : new Rectangle(track.Left, track.Top + offset, track.Width, thumb);
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var graphics = e.Graphics;
+        bool highContrast = SystemInformation.HighContrast;
+        graphics.Clear(highContrast ? SystemColors.Window : BackColor);
+        if (LastValue <= Minimum) return;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        bool dragging = dragOffset >= 0;
+        bool engaged = hovered || Capture;
+        var palette = DraftPalette.Current;
+        if (engaged && !highContrast)
+            DrawPill(Track, Scale(5), DraftPalette.Blend(BackColor, palette.LocalSignal, 0.15));
+        Color color = highContrast ? engaged ? SystemColors.Highlight : SystemColors.WindowText
+            : DraftPalette.Blend(BackColor, palette.Accent, dragging ? 0.78 : engaged ? 0.59 : 0.34);
+        DrawPill(ThumbBounds, Scale(engaged || highContrast ? 5 : 3), color);
+
+        void DrawPill(Rectangle bounds, int width, Color ink)
+        {
+            int length = Length(bounds);
+            if (length == 0) return;
+            float stroke = Math.Min(width, length);
+            float radius = stroke / 2;
+            float centerX = bounds.Left + bounds.Width / 2f;
+            float centerY = bounds.Top + bounds.Height / 2f;
+            if (length < stroke + 1)
+            {
+                using var brush = new SolidBrush(ink);
+                graphics.FillEllipse(brush, centerX - radius, centerY - radius, stroke, stroke);
+                return;
+            }
+            using var pen = new Pen(ink, stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            if (Horizontal) graphics.DrawLine(pen, bounds.Left + radius, centerY, bounds.Right - radius, centerY);
+            else graphics.DrawLine(pen, centerX, bounds.Top + radius, centerX, bounds.Bottom - radius);
+        }
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left || LastValue <= Minimum) return;
+        Rectangle thumb = ThumbBounds;
+        Capture = true;
+        int location = Axis(e.Location);
+        int start = Axis(thumb.Location);
+        if (thumb.Contains(e.Location)) dragOffset = location - start;
+        else
+        {
+            pageDirection = location < start ? -1 : 1;
+            if (PageAt(location))
+            {
+                pageRepeat.Interval = 450;
+                pageRepeat.Start();
+            }
+        }
+        Invalidate();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragOffset < 0 || !Capture) return;
+        Rectangle track = Track;
+        int travel = Length(track) - Length(ThumbBounds);
+        if (travel <= 0) return;
+        double fraction = Math.Clamp((Axis(e.Location) - Axis(track.Location) - dragOffset) / (double)travel, 0, 1);
+        Value = Minimum + (int)Math.Round(fraction * (LastValue - Minimum));
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left) Capture = false;
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (Capture) return;
+        dragOffset = -1;
+        pageRepeat.Stop();
+        Invalidate();
+    }
+
+    protected override void OnMouseEnter(EventArgs e)
+    {
+        base.OnMouseEnter(e);
+        hovered = true;
+        Invalidate();
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        base.OnMouseLeave(e);
+        hovered = false;
+        Invalidate();
+    }
+
+    protected override void OnValueChanged(EventArgs e)
+    {
+        base.OnValueChanged(e);
+        Invalidate();
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        // Updating the native range must not repaint its arrows and track over the thumb.
+        if (message.Msg == 0x00E9) message.WParam = IntPtr.Zero; // SBM_SETSCROLLINFO
+        base.WndProc(ref message);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            if (Capture) Capture = false;
+            pageRepeat.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    private bool PageAt(int location)
+    {
+        Rectangle thumb = ThumbBounds;
+        int start = Axis(thumb.Location);
+        if (pageDirection < 0 ? location >= start : location < start + Length(thumb)) return false;
+        int next = (int)Math.Clamp(Value + (long)pageDirection * LargeChange, Minimum, LastValue);
+        if (next == Value) return false;
+        Value = next;
+        return true;
+    }
+}
+
+internal sealed class DraftHorizontalScrollBar : DraftScrollBar
+{
+    protected override bool Horizontal => true;
+}

@@ -1,0 +1,377 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Windows.Forms;
+
+public sealed partial class TypingWindow
+{
+    private sealed record DraftPreferences(string InputScheme = RimeLab.XiaoheSchema, bool VerticalCandidates = true,
+        DraftThemeSettings Theme = null, int UiZoom = DraftZoomDefault, double? NavigationFraction = null, bool AutoSave = true,
+        Keys CloudReviewShortcut = DefaultCloudReviewShortcut, Keys CloudUndoShortcut = DefaultCloudUndoShortcut,
+        Dictionary<string, DraftInputOptions> InputOptions = null, DraftWindowPlacement WindowPlacement = null,
+        Keys? CloudApplyShortcut = null);
+
+    private string draftPreferencesPath;
+    private Timer draftLayoutSaveTimer;
+    private bool showingDraftSettings;
+    private bool DraftAutoSaveEnabled { get; set; } = true;
+    private bool DraftUsesXiaohe => lab.CurrentInputScheme == RimeLab.XiaoheSchema;
+
+    private void LoadDraftPreferences()
+    {
+        var preferences = new DraftPreferences();
+        try
+        {
+            if (draftPreferencesPath != null && File.Exists(draftPreferencesPath))
+                preferences = JsonSerializer.Deserialize<DraftPreferences>(File.ReadAllText(draftPreferencesPath)) ?? preferences;
+        }
+        catch (Exception error) when (IsFileError(error) || error is JsonException)
+        {
+            SetDraftStatus("无法读取 RAMREMPad 设置");
+        }
+
+        if (!draftWindowPlacementInitialized)
+            draftWindowPlacement = savedDraftWindowPlacement = preferences.WindowPlacement;
+        DraftAutoSaveEnabled = preferences.AutoSave;
+        Keys reviewShortcut = preferences.CloudReviewShortcut;
+        Keys undoShortcut = preferences.CloudUndoShortcut;
+        if (reviewShortcut == undoShortcut || CloudShortcutError(reviewShortcut) != null || CloudShortcutError(undoShortcut) != null)
+        {
+            reviewShortcut = DefaultCloudReviewShortcut;
+            undoShortcut = DefaultCloudUndoShortcut;
+        }
+        Keys? applyShortcut = preferences.CloudApplyShortcut;
+        if (applyShortcut.HasValue && CloudShortcutError(reviewShortcut, undoShortcut, applyShortcut.Value) != null)
+            applyShortcut = null;
+        ApplyDraftCloudShortcuts(reviewShortcut, undoShortcut, applyShortcut);
+        string scheme = lab.HasInputScheme(preferences.InputScheme) ? preferences.InputScheme : RimeLab.XiaoheSchema;
+        bool schemeChanged = lab.CurrentInputScheme != scheme;
+        if (!lab.SelectInputScheme(scheme)) SetDraftStatus("无法加载已保存的输入方案");
+        ApplyDraftInputOptions(preferences.InputOptions);
+        ApplyDraftPreferences(preferences.VerticalCandidates, optionalDraftModel && schemeChanged);
+        ApplyDraftTheme(preferences.Theme ?? DraftThemeSettings.Default);
+        SetDraftUiZoom(preferences.UiZoom, persist: false);
+        draftChrome.NavigationFraction = preferences.NavigationFraction;
+    }
+
+    private void SaveDraftPreferences(DraftPreferences preferences)
+    {
+        if (preferences.Theme != null && !preferences.Theme.TryGetColors(out _, out _, out _))
+            throw new InvalidOperationException("请选择有效的主题颜色。");
+        Keys applyShortcut = preferences.CloudApplyShortcut ??
+            AvailableCloudApplyShortcut(preferences.CloudReviewShortcut, preferences.CloudUndoShortcut);
+        if (CloudShortcutError(preferences.CloudReviewShortcut, preferences.CloudUndoShortcut, applyShortcut) is { } shortcutError)
+            throw new InvalidOperationException(shortcutError);
+        ValidateDraftInputOptions(preferences.InputOptions);
+        string previousScheme = lab.CurrentInputScheme;
+        bool schemeChanged = previousScheme != preferences.InputScheme;
+        bool inputChanged = DraftInputOptionsChanged(preferences.InputOptions, preferences.InputScheme);
+        if ((schemeChanged || inputChanged) && lab.Input().Length > 0)
+            throw new InvalidOperationException("请先完成当前输入，再修改输入设置。");
+        if (schemeChanged)
+        {
+            if (!lab.SelectInputScheme(preferences.InputScheme))
+                throw new InvalidOperationException("当前输入方案无法加载。");
+        }
+
+        try
+        {
+            WriteDraftPreferences(preferences with
+            {
+                UiZoom = draftZoomPercent, NavigationFraction = draftChrome.NavigationFraction, CloudApplyShortcut = applyShortcut
+            });
+        }
+        catch (Exception error) when (IsFileError(error))
+        {
+            if (schemeChanged) lab.SelectInputScheme(previousScheme);
+            throw;
+        }
+        DraftAutoSaveEnabled = preferences.AutoSave;
+        ApplyDraftCloudShortcuts(preferences.CloudReviewShortcut, preferences.CloudUndoShortcut, applyShortcut);
+        ApplyDraftInputOptions(preferences.InputOptions);
+        ApplyDraftPreferences(preferences.VerticalCandidates, schemeChanged || inputChanged);
+        ApplyDraftTheme(preferences.Theme ?? DraftThemeSettings.Default);
+    }
+
+    private void WriteDraftPreferences(DraftPreferences preferences)
+    {
+        if (draftPreferencesPath == null) return;
+        var saved = preferences with { WindowPlacement = draftWindowPlacement };
+        WriteDraftAtomically(draftPreferencesPath, JsonSerializer.SerializeToUtf8Bytes(saved), DraftFileDigest(draftPreferencesPath));
+        savedDraftWindowPlacement = saved.WindowPlacement;
+    }
+
+    private void QueueDraftLayoutSave()
+    {
+        if (draftPreferencesPath == null) return;
+        if (draftLayoutSaveTimer == null)
+        {
+            draftLayoutSaveTimer = new Timer { Interval = 300 };
+            draftLayoutSaveTimer.Tick += (_, _) =>
+            {
+                draftLayoutSaveTimer.Stop();
+                SaveDraftLayout();
+            };
+        }
+        draftLayoutSaveTimer.Stop();
+        draftLayoutSaveTimer.Start();
+    }
+
+    private void SaveDraftLayout()
+    {
+        try
+        {
+            WriteDraftPreferences(new DraftPreferences(lab.CurrentInputScheme, popup.VerticalLayout, CurrentDraftTheme,
+                draftZoomPercent, draftChrome.NavigationFraction, DraftAutoSaveEnabled, draftCloudReviewShortcut,
+                draftCloudUndoShortcut, draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut));
+        }
+        catch (Exception error) when (IsFileError(error)) { SetDraftStatus("无法保存界面布局"); }
+    }
+
+    private void FinishDraftLayoutSave()
+    {
+        bool pending = draftLayoutSaveTimer?.Enabled == true;
+        draftLayoutSaveTimer?.Dispose();
+        draftLayoutSaveTimer = null;
+        if (pending || draftWindowPlacementInitialized && draftWindowPlacement != savedDraftWindowPlacement) SaveDraftLayout();
+    }
+
+    private void ApplyDraftPreferences(bool vertical, bool schemeChanged)
+    {
+        popup.VerticalLayout = vertical;
+        if (schemeChanged) ChangeAutomaticMode();
+    }
+
+    private void VerifyDraftApplicationSettings(Action<bool, string> require)
+    {
+        var original = new DraftPreferences(lab.CurrentInputScheme, popup.VerticalLayout, CurrentDraftTheme,
+            AutoSave: DraftAutoSaveEnabled, CloudReviewShortcut: draftCloudReviewShortcut, CloudUndoShortcut: draftCloudUndoShortcut,
+            InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut);
+        var custom = new DraftThemeSettings("custom", "#FBF4E5", "#292722", "#206D59");
+        var configured = new DraftPreferences("ramrempad_pinyin", false, custom, AutoSave: false,
+            CloudReviewShortcut: Keys.Control | Keys.Shift | Keys.R, CloudUndoShortcut: Keys.F9, CloudApplyShortcut: Keys.F10);
+        require(JsonSerializer.Deserialize<DraftPreferences>("{}")?.AutoSave == true,
+            "旧设置缺少自动保存选项时未默认开启");
+        var legacy = JsonSerializer.Deserialize<DraftPreferences>("{\"CloudUndoShortcut\":" + (int)Keys.F9 + "}");
+        WriteDraftPreferences(legacy);
+        LoadDraftPreferences();
+        require(legacy.CloudApplyShortcut == null && draftCloudReviewShortcut == DefaultCloudReviewShortcut &&
+            draftCloudUndoShortcut == Keys.F9 && draftCloudApplyShortcut == (Keys.Control | Keys.F9),
+            "旧设置已占用 F9 时没有保留原快捷键并迁移应用建议键");
+        require(AvailableCloudApplyShortcut(Keys.F9, Keys.Control | Keys.F9) == (Keys.Shift | Keys.F9) &&
+            AvailableCloudApplyShortcut(DefaultCloudReviewShortcut, DefaultCloudUndoShortcut) == DefaultCloudApplyShortcut,
+            "应用建议的默认快捷键或备用键不正确");
+        SaveDraftPreferences(configured);
+        require(lab.CurrentInputScheme == configured.InputScheme && !popup.VerticalLayout && CurrentDraftTheme == custom,
+            "全拼、横排或自定义主题未生效");
+        require(!DraftAutoSaveEnabled, "保存设置后自动保存开关未生效");
+
+        SaveDraftLayout();
+        DraftAutoSaveEnabled = true;
+        ApplyDraftCloudShortcuts(DefaultCloudReviewShortcut, DefaultCloudUndoShortcut);
+        lab.SelectInputScheme(RimeLab.XiaoheSchema);
+        popup.VerticalLayout = true;
+        ApplyDraftTheme(DraftThemeSettings.Default);
+        LoadDraftPreferences();
+        require(lab.CurrentInputScheme == configured.InputScheme && !popup.VerticalLayout && CurrentDraftTheme == custom,
+            "重读设置没有恢复全拼、布局和自定义主题");
+        require(!DraftAutoSaveEnabled, "界面布局保存或重读设置时丢失了自动保存开关");
+        require(draftCloudReviewShortcut == configured.CloudReviewShortcut && draftCloudUndoShortcut == configured.CloudUndoShortcut &&
+            draftCloudApplyShortcut == configured.CloudApplyShortcut &&
+            draftTools.GetToolTip(draftCloudSwitch) == "改句快捷键 Ctrl+Shift+R" &&
+            CloudShortcutError(Keys.Control | Keys.S) != null && CloudShortcutError(Keys.Shift | Keys.F10) != null &&
+            CloudShortcutError(Keys.F8, Keys.F10, Keys.F8) != null && CloudShortcutError(Keys.F8, Keys.F10, Keys.F10) != null,
+            "快捷键保存、重读或冲突检查失败");
+
+        var samples = new[]
+        {
+            (Scheme: "ramrempad_pinyin", Keys: "shijie", Syllables: new[] { "shi", "jie" }),
+            (Scheme: "ramrempad_zrm", Keys: "uijx", Syllables: new[] { "ui", "jx" }),
+            (Scheme: "ramrempad_mspy", Keys: "uijx", Syllables: new[] { "ui", "jx" }),
+            (Scheme: RimeLab.SogouSchema, Keys: "uijx", Syllables: new[] { "ui", "jx" }),
+            (Scheme: RimeLab.AbcSchema, Keys: "vijx", Syllables: new[] { "vi", "jx" }),
+            (Scheme: RimeLab.ZiguangSchema, Keys: "iijd", Syllables: new[] { "ii", "jd" }),
+            (Scheme: RimeLab.PinyinJiajiaSchema, Keys: "iijm", Syllables: new[] { "ii", "jm" }),
+            (Scheme: RimeLab.GuobiaoSchema, Keys: "uijt", Syllables: new[] { "ui", "jt" }),
+            (Scheme: RimeLab.XiaoheSchema, Keys: "uijp", Syllables: new[] { "ui", "jp" })
+        };
+        foreach (var (scheme, keys, syllables) in samples)
+        {
+            SaveDraftPreferences(configured with { InputScheme = scheme });
+            DraftEditor.DocumentText = "";
+            foreach (char key in keys) require(DispatchEditorCharacter(key), "已切换方案未接收拼音键");
+            require(DispatchEditorCharacter(' ') && draft.Text == "世界" &&
+                draft.CodesFor(0, 2).Select(code => code.Keys).SequenceEqual(syllables) &&
+                draft.CodesFor(0, 2).All(code => code.Scheme == scheme && code.Pinyin != null),
+                $"输入与原键序对齐失败 · {scheme} · {draft.Text}");
+        }
+
+        foreach (var (scheme, first, second) in new[]
+        {
+            (RimeLab.SogouSchema, "oj7", "pl8"), (RimeLab.AbcSchema, "oj7", "pl8"),
+            (RimeLab.ZiguangSchema, "or7", "pp8"), (RimeLab.PinyinJiajiaSchema, "af7", "ps8"),
+            (RimeLab.GuobiaoSchema, "af7", "pk8")
+        })
+        {
+            SaveDraftPreferences(configured with { InputScheme = scheme });
+            DraftEditor.DocumentText = "";
+            foreach (char key in first + second) require(DispatchEditorCharacter(key), "零声母或声调键未进入输入法");
+            require(DispatchEditorCharacter(' ') && draft.Text == "安排" && lab.CloudPinyin(first, scheme, null) == "an1" &&
+                lab.CloudPinyin(second, scheme, null) == "pai2", $"零声母或声调读音错误 · {scheme} · {draft.Text}");
+        }
+
+        foreach (string scheme in new[] { RimeLab.SogouSchema, RimeLab.ZiguangSchema })
+        {
+            SaveDraftPreferences(configured with { InputScheme = scheme });
+            DraftEditor.DocumentText = "";
+            foreach (char key in "m;8") require(DispatchEditorCharacter(key), "分号韵母未进入输入法");
+            require(lab.Input() == "m;8" && DispatchEditorCharacter(' ') &&
+                draft.CodesFor(0, 1).SingleOrDefault()?.Keys == "m;8" && lab.CloudPinyin("m;8", scheme, null) == "ming2",
+                $"分号韵母的提交或读音错误 · {scheme} · {draft.Text}");
+        }
+        SaveDraftPreferences(configured with
+        {
+            InputScheme = RimeLab.XiaoheSchema,
+            InputOptions = new Dictionary<string, DraftInputOptions>
+            {
+                [RimeLab.XiaoheSchema] = new(false, false, true, "78:0", "=", "-")
+            }
+        });
+        SaveDraftLayout();
+        ApplyDraftInputOptions(null);
+        LoadDraftPreferences();
+        require(lab.GetOption("ramrempad_no_tone_keys") && !lab.AuxiliaryShapeEnabled && lab.InlineAuxiliaryShapeEnabled &&
+            InputOptionsFor(draftInputOptions, RimeLab.XiaoheSchema) == new DraftInputOptions(false, false, true, "78:0", "=", "-"),
+            "声调、自定按键或独立辅码开关未随方案保存和重读");
+        SaveDraftPreferences(original);
+        VerifyDraftInputOptions(require);
+    }
+
+    private void ShowDraftSettings()
+    {
+        int Px(int value) => DraftPopupPixels(value);
+        Rectangle available = Screen.FromControl(this).WorkingArea;
+        using var dialog = new Form
+        {
+            Text = "RAMREMPad 设置", Font = Font, ForeColor = TrialDocumentEditor.Ink, BackColor = TrialDocumentEditor.Paper,
+            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+            AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(
+                Math.Min(Px(398), available.Width - Px(22)), Math.Min(Px(334), available.Height - Px(38))),
+            MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false
+        };
+        dialog.Shown += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
+
+        var frame = new TableLayoutPanel
+        {
+            ColumnCount = 1, RowCount = 3, Dock = DockStyle.Fill, Padding = new Padding(Px(16), Px(12), Px(16), Px(14))
+        };
+        frame.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        frame.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        frame.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(34)));
+        frame.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var tabs = new TabControl { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var inputPage = new TabPage("输入") { BackColor = TrialDocumentEditor.Paper };
+        var filePage = new TabPage("文件") { BackColor = TrialDocumentEditor.Paper };
+        var themePage = new TabPage("主题") { BackColor = TrialDocumentEditor.Paper };
+        var shortcutsPage = new TabPage("快捷键") { BackColor = TrialDocumentEditor.Paper };
+        var inputScroll = new Panel { AutoScroll = true };
+        var shortcutsScroll = new Panel { AutoScroll = true };
+        inputPage.Controls.Add(new DraftScrollFrame(inputScroll) { Dock = DockStyle.Fill });
+        shortcutsPage.Controls.Add(new DraftScrollFrame(shortcutsScroll) { Dock = DockStyle.Fill });
+        tabs.TabPages.Add(inputPage);
+        tabs.TabPages.Add(filePage);
+        tabs.TabPages.Add(themePage);
+        tabs.TabPages.Add(shortcutsPage);
+        frame.Controls.Add(tabs, 0, 0);
+        dialog.Controls.Add(frame);
+
+        var layout = new TableLayoutPanel
+        {
+            ColumnCount = 1, RowCount = 5, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(Px(14), Px(12), Px(14), Px(10))
+        };
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        for (int i = 0; i < layout.RowCount; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        inputScroll.Controls.Add(layout);
+        var theme = new DraftThemeSettingsControl(this, CurrentDraftTheme, Px) { Dock = DockStyle.Fill };
+        themePage.Controls.Add(theme);
+
+        const string autoSaveLabel = "自动保存原文件";
+        var autoSave = new DraftModelSwitch
+        {
+            Text = autoSaveLabel, AccessibleName = autoSaveLabel, Checked = DraftAutoSaveEnabled,
+            AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(12)),
+            MinimumSize = new Size(Px(156), Px(27))
+        };
+        filePage.Controls.Add(autoSave);
+
+        var choices = RimeLab.InputSchemes.Where(item => lab.HasInputScheme(item.Id)).ToArray();
+        var scheme = AddChoice("输入方案", choices.Select(item => item.Name).ToArray(),
+            Math.Max(0, Array.FindIndex(choices, item => item.Id == lab.CurrentInputScheme)), 0);
+        var orientation = AddChoice("候选排列", new[] { "竖排", "横排" }, popup.VerticalLayout ? 0 : 1, 2);
+
+        var inputOptions = AddDraftInputOptions(scheme, choices, Px);
+        layout.Controls.Add(inputOptions.Surface, 0, 4);
+
+        var feedback = new Label
+        {
+            Dock = DockStyle.Fill, ForeColor = TrialDocumentEditor.SecondaryInk, AutoEllipsis = true,
+            TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0, Px(2), 0, 0)
+        };
+        frame.Controls.Add(feedback, 0, 1);
+        var (cloudReviewKey, cloudUndoKey, cloudApplyKey) = AddDraftCloudShortcutSettings(shortcutsScroll, Px, message => feedback.Text = message);
+        var actions = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, AutoSize = true,
+            Margin = Padding.Empty
+        };
+        var save = new DraftCommandButton { Text = "保存", Selected = true, Size = new Size(Px(86), Px(34)), Margin = Padding.Empty };
+        var cancel = new DraftCommandButton
+        {
+            Text = "取消", DialogResult = DialogResult.Cancel, Size = new Size(Px(72), Px(34)), Margin = new Padding(0, 0, Px(6), 0)
+        };
+        actions.Controls.Add(save);
+        actions.Controls.Add(cancel);
+        frame.Controls.Add(actions, 0, 2);
+        dialog.AcceptButton = save;
+        dialog.CancelButton = cancel;
+        save.Click += (_, _) =>
+        {
+            try
+            {
+                SaveDraftPreferences(new DraftPreferences(choices[scheme.SelectedIndex].Id, orientation.SelectedIndex == 0,
+                    theme.Selection, AutoSave: autoSave.Checked, CloudReviewShortcut: cloudReviewKey.Shortcut,
+                    CloudUndoShortcut: cloudUndoKey.Shortcut, InputOptions: inputOptions.Values, CloudApplyShortcut: cloudApplyKey.Shortcut));
+                dialog.DialogResult = DialogResult.OK;
+            }
+            catch (InvalidOperationException error) { feedback.Text = error.Message; }
+            catch (Exception error) when (IsFileError(error)) { feedback.Text = "无法保存设置，请检查 RAMREMPad 数据目录。"; }
+        };
+
+        FlushConfirmation();
+        showingDraftSettings = true;
+        try { dialog.ShowDialog(this); }
+        finally
+        {
+            showingDraftSettings = false;
+            editor.Focus();
+            RenderCandidates();
+        }
+
+        DraftSettingsChoice AddChoice(string label, string[] values, int selected, int row)
+        {
+            layout.Controls.Add(new Label { Text = label, AutoSize = true, Margin = new Padding(0, Px(4), 0, Px(5)) }, 0, row);
+            var choice = new DraftSettingsChoice(this, cloud: false, cycleWithArrow: true)
+            {
+                AccessibleName = label, Dock = DockStyle.Top, Height = Px(28), UseMnemonic = false,
+                Margin = new Padding(0, 0, 0, Px(12))
+            };
+            choice.SetOptions(values, values.Length > 0 ? selected : -1);
+            layout.Controls.Add(choice, 0, row + 1);
+            return choice;
+        }
+    }
+}

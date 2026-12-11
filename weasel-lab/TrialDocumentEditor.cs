@@ -1,0 +1,1284 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
+/// <summary>Two editable views of the same Markdown text and native edit history.</summary>
+public sealed partial class TrialDocumentEditor : RichTextBox
+{
+    internal static Color Paper => DraftPalette.Current.Paper;
+    internal static Color SourcePaper => DraftPalette.Current.SourcePaper;
+    internal static Color Ink => DraftPalette.Current.Ink;
+    internal static Color SecondaryInk => DraftPalette.Current.SecondaryInk;
+    internal static Color Accent => DraftPalette.Current.Accent;
+    internal static Color Hover => DraftPalette.Current.Hover;
+    internal static Color Chrome => DraftPalette.Current.Chrome;
+    internal static Color Rule => DraftPalette.Current.Rule;
+
+    private const int SetRedraw = 0x000B;
+    private const int SetNativeSelection = 0x00B1;
+    private const int SetMargins = 0x00D3;
+    private const int PasteMessage = 0x0302;
+    private const int SetCharacterFormat = 0x0444;
+    private const int SetParagraphFormat = 0x0447;
+    private const int GetOleInterface = 0x043C;
+    private const int GetScrollPosition = 0x04DD;
+    private const int SetScrollPosition = 0x04DE;
+    private const int FormatSelection = 1;
+    private const int FormatAll = 4;
+    private const int SuspendUndo = -9999995;
+    private const int ResumeUndo = -9999994;
+    private const int SelectionStartActive = 1;
+    // ITextDocument inherits IDispatch. Its slots expose layout and undo to the native control.
+    private const int TextDocumentSelectionSlot = 8;
+    private const int TextDocumentFreezeSlot = 18;
+    private const int TextDocumentUnfreezeSlot = 19;
+    private const int TextDocumentUndoSlot = 22;
+    private const int TextDocumentRangeSlot = 24;
+    private const int TextRangePointSlot = 54;
+    private const int TextSelectionFlagsSlot = 58;
+
+    private const uint Bold = 0x00000001;
+    private const uint Italic = 0x00000002;
+    private const uint Underline = 0x00000004;
+    private const uint Strike = 0x00000008;
+    private const uint Hidden = 0x00000100;
+    private const uint AutomaticBackground = 0x04000000;
+    private const uint FaceMask = 0x20000000;
+    private const uint AutomaticColor = 0x40000000;
+    private const uint SizeMask = 0x80000000;
+    private const uint TextStyleMask = Bold | Italic | Underline | Strike;
+    private const uint AllStyleMasks = Hidden | TextStyleMask | SizeMask | AutomaticColor | AutomaticBackground;
+
+    private static readonly Guid TextDocumentId = new Guid("8cc497c0-a1df-11ce-8098-00aa0047be5d");
+    private static readonly Regex Heading = new Regex(@"^[ ]{0,3}(?<level>#{1,6})[\t ]+(?=\S)", RegexOptions.Compiled);
+    private static readonly Regex TaskPrefix = new Regex(@"^[ ]{0,3}[-+*][\t ]+\[(?<state>[ xX])\](?:[\t ]+|$)", RegexOptions.Compiled);
+    private static readonly Regex OrderedPrefix = new Regex(@"^(?<indent>[ ]{0,3})(?<number>[0-9]{1,9})(?<separator>[.)])(?:[\t ]+|$)", RegexOptions.Compiled);
+    private static readonly Regex Bullet = new Regex(@"^[ ]{0,3}[-+*][\t ]+(?!\[(?: |x|X)\][\t ])(?=\S)", RegexOptions.Compiled);
+    private static readonly Regex Quote = new Regex(@"^[ ]{0,3}>[\t ]?(?=\S)", RegexOptions.Compiled);
+    private static readonly Regex Inline = new Regex(
+        @"(?<!\\)(?:`(?<code>[^`\n]+)`|\*\*\*(?<both>[^*\n]+)\*\*\*|\*\*(?<bold>[^*\n]+)\*\*|__(?<bold>[^_\n]+)__|~~(?<strike>[^~\n]+)~~|<u>(?<underline>[^\n]+?)</u>|==(?<highlight>[^=\n]+)==|(?<!\*)\*(?!\*)(?<italic>[^*\n]+)\*(?!\*)|(?<![\w_])_(?<italic>[^_\n]+)_(?![\w_])|\[(?<link>[^\[\]\n]+)\]\([^()\n]+\))",
+        RegexOptions.Compiled);
+    private static readonly string[] InlineGroups = { "code", "both", "bold", "strike", "underline", "highlight", "italic", "link" };
+    private static readonly float[] HeadingScale = { 1.63f, 1.40f, 1.23f, 1.12f, 1.05f, 1f };
+    private static readonly char[] MarkdownMarkers = { '#', '*', '_', '~', '`', '-', '+', '>', '[', '<', '=', '\\' };
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct CharacterFormat
+    {
+        public uint StructSize;
+        public uint Mask;
+        public uint Effects;
+        public int Height;
+        public int Offset;
+        public int TextColor;
+        public byte CharacterSet;
+        public byte PitchAndFamily;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string FaceName;
+        public ushort Weight;
+        public short Spacing;
+        public int BackgroundColor;
+        public uint Locale;
+        public uint Reserved;
+        public short Style;
+        public ushort Kerning;
+        public byte UnderlineType;
+        public byte Animation;
+        public byte RevisionAuthor;
+        public byte ReservedByte;
+    }
+
+    // PARAFORMAT2. Format only spacing and indentation; preserve native lists and markers.
+    [StructLayout(LayoutKind.Explicit, Size = 188)]
+    private struct ParagraphFormat
+    {
+        [FieldOffset(0)] public uint StructSize;
+        [FieldOffset(4)] public uint Mask;
+        [FieldOffset(12)] public int StartIndent;
+        [FieldOffset(16)] public int RightIndent;
+        [FieldOffset(20)] public int HangingIndent;
+        [FieldOffset(164)] public int LineSpacing;
+        [FieldOffset(170)] public byte LineSpacingRule;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRectangle
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int UndoCommand(IntPtr document, int count, out int actual);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int FreezeCommand(IntPtr document, out int count);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int OpenTextRange(IntPtr document, int start, int end, out IntPtr range);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetRangePoint(IntPtr range, int options, out int x, out int y);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetTextSelection(IntPtr document, out IntPtr selection);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetSelectionFlags(IntPtr selection, out int flags);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool HideCaret(IntPtr window);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetCaretPos(out Point position);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ShowCaret(IntPtr window);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetClientRect(IntPtr window, out NativeRectangle rectangle);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetUpdateRect(IntPtr window, out NativeRectangle rectangle, bool erase);
+
+    [DllImport("gdi32.dll")]
+    private static extern int GetPixel(IntPtr dc, int x, int y);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr parameter, IntPtr data);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr parameter, ref CharacterFormat data);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr parameter, ref ParagraphFormat data);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr parameter, ref NativePoint data);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr parameter, out IntPtr data);
+
+    private (int Start, int Length)[] reviewHighlights = Array.Empty<(int, int)>();
+    private string lastDocument = "";
+    private bool formatting;
+    private bool hasEmoji;
+    private readonly Dictionary<(string Text, Size Bounds, Color Paper, int FontSize), Bitmap> emojiImages = new();
+    private bool hasBullets;
+    private int previewMargin;
+    private int lastNativeTextClientWidth = -1;
+    private bool adjustingCaret;
+    private bool settingSourceSelection;
+    private int lastCaret;
+    private int editableBlankLine = -1;
+    private Rectangle appendClickArea;
+    private string numberedSource;
+    private readonly Dictionary<int, int> orderedNumbers = new();
+
+    internal void ApplyCurrentTheme()
+    {
+        ClearEmojiImages();
+        if (IsHandleCreated) RefreshFormatting(applyTheme: true);
+        else SetThemeColors();
+    }
+
+    private void SetThemeColors()
+    {
+        BackColor = IsRendered ? Paper : SourcePaper;
+        ForeColor = Ink;
+    }
+
+    public TrialDocumentEditor()
+    {
+        DetectUrls = false;
+        EnableAutoDragDrop = false;
+        BorderStyle = BorderStyle.None;
+        ScrollBars = RichTextBoxScrollBars.None;
+        BulletIndent = 15;
+        HideSelection = false;
+    }
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            const int NoOleDragDrop = 0x00000008;
+            CreateParams parameters = base.CreateParams;
+            // File drops belong to the host; RichEdit would also insert the native object.
+            parameters.Style |= NoOleDragDrop;
+            return parameters;
+        }
+    }
+
+    public string DocumentText { get => Text; set => Text = value ?? ""; }
+    public int SourceSelectionStart => SelectionStart;
+    public int SourceSelectionLength => SelectionLength;
+
+    internal string SourceForCopy(int start, int length)
+    {
+        string source = lastDocument;
+        if (!IsRendered || length == 0) return source.Substring(start, length);
+
+        int end = start + length;
+        // Include a following line break when the selection ends on its hidden marker.
+        int limit = Math.Min(end + 1, source.Length);
+        var copiedFrom = start;
+        StringBuilder prepared = null;
+        for (int newline = source.IndexOf('\n', start, limit - start); newline >= 0;
+            newline = source.IndexOf('\n', newline + 1, limit - newline - 1))
+        {
+            int marker = newline - 1;
+            if (marker < start || IsCodeBlockPosition(marker) || !HasMarkdownLineBreakMarker(source, newline)) continue;
+            (prepared ??= new StringBuilder(length)).Append(source, copiedFrom, marker - copiedFrom);
+            copiedFrom = newline;
+        }
+        return prepared == null ? source.Substring(start, length) : prepared.Append(source, copiedFrom, end - copiedFrom).ToString();
+    }
+
+    public bool IsRendered { get; private set; } = true;
+    internal Func<Keys, bool> TrialShortcut { get; set; }
+    internal Func<Keys, bool> IsSinglePressShortcut { get; set; }
+    internal Func<Point?, bool> RequestContextMenu { get; set; }
+    internal event Action AppendParagraphRequested;
+    internal event Action NativeTextClientWidthChanged;
+
+    internal int NativeTextClientWidth => IsHandleCreated && GetClientRect(Handle, out NativeRectangle rectangle)
+        ? rectangle.Right - rectangle.Left : ClientSize.Width;
+
+    protected override bool ProcessCmdKey(ref Message message, Keys keys)
+    {
+        const long keyWasDown = 1L << 30;
+        if ((message.LParam.ToInt64() & keyWasDown) != 0 && TrialShortcut != null &&
+            (keys == (Keys.Control | Keys.A) || IsSinglePressShortcut?.Invoke(keys) == true))
+            return true;
+        return (keys is Keys.Apps or (Keys.Shift | Keys.F10)) && RequestContextMenu?.Invoke(null) == true ||
+            TrialShortcut?.Invoke(keys) == true || base.ProcessCmdKey(ref message, keys);
+    }
+
+    public bool DispatchCharacter(char key)
+    {
+        var input = new KeyPressEventArgs(key);
+        OnKeyPress(input);
+        return input.Handled;
+    }
+
+    public void ToggleRendering()
+    {
+        IsRendered = !IsRendered;
+        BackColor = IsRendered ? Paper : SourcePaper;
+        ApplyEditorMargins();
+        TrimRenderedSelection();
+        SkipRenderedSeparator();
+        RefreshFormatting();
+    }
+
+    public void SetSourceSelection(int start, int length)
+    {
+        start = Math.Clamp(start, 0, TextLength);
+        bool previous = settingSourceSelection;
+        settingSourceSelection = true;
+        try { Select(start, Math.Clamp(length, 0, TextLength - start)); }
+        finally { settingSourceSelection = previous; }
+    }
+
+    public void ReplaceSourceRange(int start, int length, string text)
+    {
+        SetSourceSelection(start, length);
+        SelectedText = text ?? "";
+    }
+
+    public Point GetPositionFromSourceIndex(int index) => GetPositionFromCharIndex(Math.Clamp(index, 0, TextLength));
+
+    internal bool MoveCaretToEndFromLastLine()
+    {
+        int end = TextLength;
+        int caret = SelectionStart;
+        if (SelectionLength != 0 || caret >= end) return false;
+        int lastLine = GetLineFromCharIndex(end);
+        if (GetLineFromCharIndex(caret) != lastLine) return false;
+        // A soft wrap shares one source index between the end of the earlier row and the next row's start.
+        if (lastLine > 0 && caret == GetFirstCharIndexFromLine(lastLine) && Focused &&
+            GetCaretPos(out Point nativeCaret) && nativeCaret.Y < GetPositionFromCharIndex(caret).Y) return false;
+
+        SetSourceSelection(end, 0);
+        RevealWritingCaret();
+        return true;
+    }
+
+    internal static int TaskPrefixLength(string line) => TaskPrefix.Match(line).Length;
+    internal static Match GetHeadingPrefix(string line) => Heading.Match(line);
+    internal static Match GetOrderedPrefix(string line) => OrderedPrefix.Match(line);
+
+    internal static (Match Item, int LineStart, int LineEnd, int BodyStart) OrderedItemAt(string source, int position)
+    {
+        int start = LineStart(source, position);
+        int end = LineEnd(source, start);
+        Match item = OrderedPrefix.Match(source, start, end - start);
+        if (item.Success) return (item, start, end, start + item.Length);
+
+        int spaces = LeadingSpaces(source, start, end);
+        if (spaces < 2) return default;
+        int line = start;
+        while (line > 0)
+        {
+            int previous = LineStart(source, line - 1);
+            item = OrderedPrefix.Match(source, previous, line - previous - 1);
+            if (item.Success)
+                return spaces >= item.Length ? (item, start, end, start + item.Length) : default;
+            if (LeadingSpaces(source, previous, line - 1) < 2 || source.AsSpan(previous, line - previous - 1).IsWhiteSpace()) break;
+            line = previous;
+        }
+        return default;
+    }
+
+    internal int OrderedNumber(string source, Match item)
+    {
+        if (!ReferenceEquals(numberedSource, source))
+        {
+            numberedSource = source;
+            orderedNumbers.Clear();
+        }
+        if (orderedNumbers.TryGetValue(item.Index, out int ordinal)) return ordinal;
+
+        var preceding = new List<int>();
+        Match entry = item;
+        while (!orderedNumbers.TryGetValue(entry.Index, out ordinal))
+        {
+            preceding.Add(entry.Index);
+            Match previous = entry.Index == 0 ? null : OrderedItemAt(source, entry.Index - 1).Item;
+            if (previous == null || previous.Index >= entry.Index ||
+                previous.Groups["indent"].Length != entry.Groups["indent"].Length ||
+                previous.Groups["separator"].ValueSpan[0] != entry.Groups["separator"].ValueSpan[0])
+            {
+                ordinal = int.Parse(entry.Groups["number"].ValueSpan, CultureInfo.InvariantCulture) - 1;
+                break;
+            }
+            entry = previous;
+        }
+        for (int i = preceding.Count - 1; i >= 0; i--) orderedNumbers[preceding[i]] = ++ordinal;
+        return ordinal;
+    }
+
+    internal IEnumerable<(string Number, Point Position)> VisibleOrderedLabels(int from, int to)
+    {
+        if (!IsRendered || lastDocument.Length == 0) yield break;
+        string source = lastDocument;
+        for (int line = LineStart(source, from); line < source.Length && line <= to;)
+        {
+            int end = LineEnd(source, line);
+            Match item = OrderedPrefix.Match(source, line, end - line);
+            if (item.Success && !IsCodeBlockPosition(line))
+            {
+                int body = line + item.Length;
+                Point position = GetPositionFromSourceIndex(body < end ? body : line);
+                if (position.Y >= 0 && position.Y < ClientSize.Height)
+                    yield return (OrderedNumber(source, item).ToString(CultureInfo.InvariantCulture) + item.Groups["separator"].Value, position);
+            }
+            line = end + 1;
+        }
+    }
+
+    internal IEnumerable<(int StateIndex, Point Position, bool Completed)> VisibleTasks(int from, int to)
+    {
+        if (!IsRendered || lastDocument.Length == 0) yield break;
+        string source = lastDocument;
+        int start = LineStart(source, from);
+        for (int line = start; line < source.Length && line <= to;)
+        {
+            int end = source.IndexOf('\n', line);
+            if (end < 0) end = source.Length;
+            Match task = TaskPrefix.Match(source, line, end - line);
+            if (task.Success && !IsCodeBlockPosition(line))
+            {
+                int index = task.Groups["state"].Index;
+                int body = line + task.Length;
+                Point position = GetPositionFromSourceIndex(body < end ? body : line);
+                if (position.Y >= 0 && position.Y < ClientSize.Height)
+                    yield return (index, position, source[index] != ' ');
+            }
+            line = end + 1;
+        }
+    }
+
+    internal (int Start, int Length) TaskPrefixForState(int index)
+    {
+        string source = lastDocument;
+        if (!IsRendered || index < 0 || index >= source.Length || IsCodeBlockPosition(index)) return default;
+        int start = LineStart(source, index);
+        int end = source.IndexOf('\n', index);
+        if (end < 0) end = source.Length;
+        Match task = TaskPrefix.Match(source, start, end - start);
+        return task.Success && task.Groups["state"].Index == index ? (start, task.Length) : default;
+    }
+
+    private static int LineStart(string text, int index) => index <= 0 ? 0 : text.LastIndexOf('\n', index - 1) + 1;
+
+    private static int LineEnd(string text, int start)
+    {
+        int end = text.IndexOf('\n', start);
+        return end < 0 ? text.Length : end;
+    }
+
+    private static int LeadingSpaces(string text, int start, int end)
+    {
+        int current = start;
+        while (current < end && text[current] == ' ') current++;
+        return current - start;
+    }
+
+    public Point GetViewport()
+    {
+        if (!IsHandleCreated) return Point.Empty;
+        var position = new NativePoint();
+        SendMessage(Handle, GetScrollPosition, IntPtr.Zero, ref position);
+        return new Point(position.X, position.Y);
+    }
+
+    public void RestoreViewport(Point position)
+    {
+        if (!IsHandleCreated) return;
+        Point before = GetViewport();
+        var point = new NativePoint { X = position.X, Y = Math.Clamp(position.Y, 0, WritingScrollMaximum) };
+        if (point.X == before.X && point.Y == before.Y) return;
+        SendMessage(Handle, SetScrollPosition, IntPtr.Zero, ref point);
+        if (GetViewport() != before) OnVScroll(EventArgs.Empty);
+    }
+
+    public void SetReviewHighlights(IEnumerable<(int Start, int Length)> ranges)
+    {
+        var next = ranges?.Where(range => range.Start >= 0 && range.Length > 0).ToArray() ?? Array.Empty<(int, int)>();
+        if (reviewHighlights.SequenceEqual(next)) return;
+        reviewHighlights = next;
+        RefreshFormatting();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyEditorMargins();
+        if (reviewHighlights != null) RefreshFormatting();
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        ApplyEditorMargins();
+        base.OnSizeChanged(e);
+    }
+
+    private void ApplyEditorMargins()
+    {
+        if (!IsHandleCreated) return;
+        writingDocumentBottom = -1;
+        // RichEdit's formatting rectangle uses client pixels. Reserve the full rail width at every zoom level.
+        float zoom = ZoomFactor;
+        int margin = EditorMargin(zoom);
+        int rightMargin = margin + previewMargin;
+        SendMessage(Handle, SetMargins, new IntPtr(3), new IntPtr(margin | (rightMargin << 16)));
+    }
+
+    private int EditorMargin(float zoom) => Math.Min((int)(ClientSize.Width / (12 * zoom)),
+        (int)Math.Round(DeviceDpi * (IsRendered ? 24.0 : 13.0) / 96));
+
+    internal void SetDraftUiZoom(float scale)
+    {
+        if (Math.Abs(ZoomFactor - scale) < 0.001f) return;
+        ZoomFactor = scale;
+        ClearEmojiImages();
+        ApplyEditorMargins();
+        Invalidate();
+    }
+
+    internal void ReservePreviewMargin(int pixels)
+    {
+        if (previewMargin == pixels) return;
+        previewMargin = pixels;
+        ApplyEditorMargins();
+    }
+
+    protected override void OnTextChanged(EventArgs e)
+    {
+        if (formatting) return;
+        RefreshFormatting(localEdit: true);
+        base.OnTextChanged(e);
+    }
+
+    protected override void OnSelectionChanged(EventArgs e)
+    {
+        if (formatting || adjustingCaret) return;
+        // A text edit can move the native selection before TextChanged updates the source snapshot.
+        if (TextLength == lastDocument.Length)
+        {
+            if (!settingSourceSelection)
+            {
+                // Let RichEdit keep its original anchor while the user extends the selection.
+                if ((MouseButtons & MouseButtons.Left) == 0 && (ModifierKeys & Keys.Shift) == 0)
+                    TrimRenderedSelection();
+                SkipRenderedSeparator();
+            }
+            if (EditableBlankLine(lastDocument, SelectionStart, SelectionLength) != editableBlankLine)
+                RefreshFormatting();
+        }
+        lastCaret = SelectionStart;
+        base.OnSelectionChanged(e);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        appendClickArea = Rectangle.Empty;
+        if (e.Button == MouseButtons.Left && e.Clicks == 1 && ModifierKeys == Keys.None &&
+            AppendParagraphRequested != null && IsBelowDocumentText(e.Location))
+        {
+            Size drag = SystemInformation.DragSize;
+            appendClickArea = new Rectangle(e.X - drag.Width / 2, e.Y - drag.Height / 2, drag.Width, drag.Height);
+        }
+        base.OnMouseDown(e);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        if (!appendClickArea.Contains(e.Location)) appendClickArea = Rectangle.Empty;
+        base.OnMouseMove(e);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        bool append = e.Button == MouseButtons.Left && appendClickArea.Contains(e.Location);
+        appendClickArea = Rectangle.Empty;
+        if (e.Button == MouseButtons.Left) FinishRenderedSelection();
+        base.OnMouseUp(e);
+        if (append && ModifierKeys == Keys.None && SelectionLength == 0 && IsBelowDocumentText(e.Location))
+            AppendParagraphRequested?.Invoke();
+    }
+
+    private bool IsBelowDocumentText(Point location)
+    {
+        if (ReadOnly || location.X < 0 || location.X >= NativeTextClientWidth ||
+            location.Y < 0 || location.Y >= ClientSize.Height) return false;
+
+        // RichEdit knows the actual display row after wrapping, zoom and Markdown styling.
+        int last = lastDocument.AsSpan().TrimEnd().Length - 1;
+        if (last < 0) return false;
+        if (IsRendered && CodeBlockAt(last) is { IsClosed: true } block && last >= block.BodyEnd) last = block.End;
+        return TryGetDocumentLineBottom(last, out int bottom) && location.Y >= bottom;
+    }
+
+    private bool TryGetDocumentLineBottom(int position, out int bottom)
+    {
+        bottom = 0;
+        IntPtr document = OpenTextDocument();
+        if (document == IntPtr.Zero) return false;
+        try
+        {
+            var open = TextDocumentMethod<OpenTextRange>(document, TextDocumentRangeSlot);
+            if (open(document, position, position, out IntPtr range) < 0 || range == IntPtr.Zero) return false;
+            try
+            {
+                const int client = 256, allowOffClient = 512, start = 32, bottomEdge = 8;
+                var point = TextDocumentMethod<GetRangePoint>(range, TextRangePointSlot);
+                return point(range, client | allowOffClient | start | bottomEdge, out _, out bottom) == 0;
+            }
+            finally { Marshal.Release(range); }
+        }
+        finally { Marshal.Release(document); }
+    }
+
+    internal int BreaksToAppendParagraph()
+    {
+        string source = lastDocument;
+        int start = LineStart(source, source.Length);
+        if (!source.AsSpan(start).IsWhiteSpace()) return 2;
+        return start == 0 || AtParagraphSeparator(source, start - 1) ? 0 : 1;
+    }
+
+    protected override void OnKeyUp(KeyEventArgs e)
+    {
+        if (e.KeyCode is Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey)
+            FinishRenderedSelection();
+        base.OnKeyUp(e);
+    }
+
+    private void FinishRenderedSelection()
+    {
+        if (!formatting && !adjustingCaret && TextLength == lastDocument.Length && TrimRenderedSelection())
+            OnSelectionChanged(EventArgs.Empty);
+    }
+
+    private bool TrimRenderedSelection()
+    {
+        if (!IsRendered || SelectionLength == 0) return false;
+        string source = lastDocument;
+        int originalStart = SelectionStart;
+        int originalEnd = originalStart + SelectionLength;
+        if (originalEnd > source.Length) return false;
+
+        int start = originalStart;
+        int end = originalEnd;
+        while (start < end && AtParagraphSeparator(source, start)) start++;
+        while (end > start && AtParagraphSeparator(source, end - 1)) end--;
+        if (start == originalStart && end == originalEnd) return false;
+
+        bool backward = HasBackwardSelection();
+        if (start == end)
+        {
+            if (backward)
+            {
+                start = originalStart;
+                while (start > 0 && AtParagraphSeparator(source, start - 1)) start--;
+            }
+            else
+            {
+                while (start < source.Length && AtParagraphSeparator(source, start)) start++;
+            }
+            end = start;
+        }
+        adjustingCaret = true;
+        try { RestoreSelection(start, end - start, backward); }
+        finally { adjustingCaret = false; }
+        return true;
+    }
+
+    private bool AtParagraphSeparator(string source, int index)
+    {
+        char value = source[index];
+        if (!char.IsWhiteSpace(value) || IsCodeBlockPosition(index)) return false;
+        return IsTerminatedBlankLine(source, LineStart(source, index)) ||
+            (value == '\n' && IsTerminatedBlankLine(source, index + 1));
+    }
+
+    internal bool IsCaretInEmptyParagraph()
+    {
+        if (!IsRendered || SelectionLength != 0 || IsCodeBlockPosition(SelectionStart)) return false;
+        int start = LineStart(lastDocument, SelectionStart);
+        int end = LineEnd(lastDocument, start);
+        // A soft break after visible text still belongs to that paragraph.
+        return lastDocument.AsSpan(start, end - start).IsWhiteSpace() &&
+            (start == 0 || AtParagraphSeparator(lastDocument, start - 1));
+    }
+
+    internal int ParagraphBreakLengthBeforeCaret()
+    {
+        int caret = SelectionStart;
+        if (!IsRendered || SelectionLength != 0 || caret < 2 || lastDocument[caret - 1] != '\n' || IsCodeBlockPosition(caret)) return 0;
+
+        int start = caret - 1;
+        int lineStart = LineStart(lastDocument, start);
+        while (lineStart > 0 && lastDocument.AsSpan(lineStart, start - lineStart).IsWhiteSpace())
+        {
+            start = lineStart - 1;
+            lineStart = LineStart(lastDocument, start);
+        }
+        return caret - start > 1 ? caret - start : 0;
+    }
+
+    private static bool IsTerminatedBlankLine(string source, int start)
+    {
+        int end = LineEnd(source, start);
+        return end < source.Length && source.AsSpan(start, end - start).IsWhiteSpace();
+    }
+
+    private bool HasBackwardSelection()
+    {
+        IntPtr document = OpenTextDocument();
+        if (document == IntPtr.Zero) return false;
+        try
+        {
+            var getSelection = TextDocumentMethod<GetTextSelection>(document, TextDocumentSelectionSlot);
+            if (getSelection(document, out IntPtr selection) < 0 || selection == IntPtr.Zero) return false;
+            try
+            {
+                var getFlags = TextDocumentMethod<GetSelectionFlags>(selection, TextSelectionFlagsSlot);
+                return getFlags(selection, out int flags) >= 0 && (flags & SelectionStartActive) != 0;
+            }
+            finally { Marshal.Release(selection); }
+        }
+        finally { Marshal.Release(document); }
+    }
+
+    private void RestoreSelection(int start, int length, bool backward)
+    {
+        if (backward && length > 0)
+            SendMessage(Handle, SetNativeSelection, new IntPtr(start + length), new IntPtr(start));
+        else
+            SetSourceSelection(start, length);
+    }
+
+    private int EditableBlankLine(string source, int position, int length)
+    {
+        if (!IsRendered || length != 0 || position >= source.Length) return -1;
+        int start = LineStart(source, position);
+        return !IsCodeBlockPosition(start) && IsTerminatedBlankLine(source, start) ? start : -1;
+    }
+
+    private void SkipRenderedSeparator()
+    {
+        string source = lastDocument;
+        int position = SelectionStart;
+        int start = EditableBlankLine(source, position, SelectionLength);
+        if (start < 0) return;
+        int end = LineEnd(source, start);
+
+        int target = end + 1;
+        if (position < lastCaret && start > 0)
+        {
+            target = start - 1;
+            while (target > 0 && !IsCodeBlockPosition(target) &&
+                source.AsSpan(LineStart(source, target), target - LineStart(source, target)).IsWhiteSpace())
+                target = Math.Max(0, LineStart(source, target) - 1);
+        }
+        else
+        {
+            while (target < source.Length)
+            {
+                end = LineEnd(source, target);
+                if (end == source.Length || IsCodeBlockPosition(target) || !source.AsSpan(target, end - target).IsWhiteSpace()) break;
+                target = end + 1;
+            }
+        }
+        adjustingCaret = true;
+        try { Select(target, 0); }
+        finally { adjustingCaret = false; }
+    }
+
+    protected override void OnVScroll(EventArgs e)
+    {
+        if (!formatting) base.OnVScroll(e);
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        const int ContextMenuMessage = 0x007B;
+        const int PaintMessage = 0x000F;
+        const int PrintClientMessage = 0x0318;
+        const int WindowPositionChangedMessage = 0x0047;
+        const int NonClientPaintMessage = 0x0085;
+        if (ScrollWritingWheel(message)) return;
+        if (message.Msg == ContextMenuMessage && RequestContextMenu != null)
+        {
+            int coordinates = unchecked((int)message.LParam.ToInt64());
+            Point? position = coordinates == -1 ? null : new Point((short)coordinates, (short)(coordinates >> 16));
+            if (RequestContextMenu(position)) return;
+        }
+        if (message.Msg == PasteMessage && !ReadOnly)
+        {
+            Paste(DataFormats.GetFormat(DataFormats.UnicodeText));
+            return;
+        }
+        bool paint = !formatting && (message.Msg is PaintMessage or PrintClientMessage);
+        bool paintEmoji = paint && hasEmoji;
+        bool paintCode = paint && IsRendered && codeBlocks.Count > 0;
+        bool paintInlineCode = paint && IsRendered && mayHaveInlineCode;
+        Rectangle dirty = ClientRectangle;
+        if ((paintCode || paintInlineCode) && message.Msg == PaintMessage && message.WParam == IntPtr.Zero)
+        {
+            if (!GetUpdateRect(Handle, out NativeRectangle updated, false)) paintCode = paintInlineCode = false;
+            dirty = Rectangle.FromLTRB(updated.Left, updated.Top, updated.Right, updated.Bottom);
+        }
+        bool caretHidden = (paintEmoji || paintCode || paintInlineCode) && message.Msg == PaintMessage && Focused && HideCaret(Handle);
+        try
+        {
+            base.WndProc(ref message);
+            if (paintCode) PaintCodeBlocks(message.WParam, dirty);
+            if (paintInlineCode) PaintInlineCode(message.WParam, dirty);
+            if (paintEmoji) PaintEmoji(message.WParam);
+        }
+        finally
+        {
+            if (caretHidden) ShowCaret(Handle);
+        }
+        // RichEdit can show or hide its native scrollbar without changing the WinForms control size.
+        if (message.Msg is WindowPositionChangedMessage or NonClientPaintMessage or PaintMessage)
+        {
+            int width = NativeTextClientWidth;
+            if (width == lastNativeTextClientWidth) return;
+            lastNativeTextClientWidth = width;
+            NativeTextClientWidthChanged?.Invoke();
+        }
+    }
+
+    private void PaintEmoji(IntPtr dc)
+    {
+        string text = lastDocument;
+        if (ClientSize.Width == 0 || ClientSize.Height == 0 || text.Length == 0) return;
+        int from = Math.Clamp(GetCharIndexFromPosition(Point.Empty), 0, text.Length - 1);
+        int to = Math.Min(text.Length, GetCharIndexFromPosition(new Point(ClientSize.Width - 1, ClientSize.Height - 1)) + 1);
+        if (from > 0 && char.IsLowSurrogate(text[from])) from--;
+        if (to > from && to < text.Length && char.IsHighSurrogate(text[to - 1])) to++;
+        if (to <= from || !EmojiText.HasEmoji(text.AsSpan(from, to - from))) return;
+
+        IntPtr document = OpenTextDocument();
+        if (document == IntPtr.Zero) return;
+        try
+        {
+            using var graphics = dc == IntPtr.Zero ? Graphics.FromHwnd(Handle) : Graphics.FromHdc(dc);
+            float size = TextHeight * DeviceDpi / (20f * 72f) * ZoomFactor;
+            using var font = new Font(EmojiText.FontFamily, size, FontStyle.Regular, GraphicsUnit.Pixel);
+            var openRange = TextDocumentMethod<OpenTextRange>(document, TextDocumentRangeSlot);
+            for (int index = from; index < to;)
+            {
+                int length = StringInfo.GetNextTextElementLength(text.AsSpan(index));
+                var element = text.AsSpan(index, length);
+                if (EmojiText.HasEmoji(element) && !element.Contains('\ufe0e') &&
+                    openRange(document, index, index + length, out var range) == 0)
+                {
+                    try
+                    {
+                        var bounds = EmojiBounds(range);
+                        if (bounds.Height < font.Height * 2.5f && ClientRectangle.IntersectsWith(bounds))
+                            PaintEmojiElement(graphics, element.ToString(), font, bounds);
+                    }
+                    finally { Marshal.Release(range); }
+                }
+                index += length;
+            }
+        }
+        finally { Marshal.Release(document); }
+    }
+
+    private static Rectangle EmojiBounds(IntPtr range)
+    {
+        const int client = 256, allowOffClient = 512, start = 32, right = 2, bottom = 8;
+        var point = TextDocumentMethod<GetRangePoint>(range, TextRangePointSlot);
+        if (point(range, client | allowOffClient | start, out int left, out int top) != 0 ||
+            point(range, client | allowOffClient | right | bottom, out int end, out int lower) != 0 ||
+            end <= left || lower <= top)
+            return Rectangle.Empty;
+        return Rectangle.FromLTRB(left, top, end, lower);
+    }
+
+    private void PaintEmojiElement(Graphics graphics, string text, Font font, Rectangle bounds)
+    {
+        Color paper = EmojiPaper(graphics, Rectangle.Intersect(bounds, ClientRectangle));
+        var key = (text, bounds.Size, paper, (int)Math.Round(font.Size * 16));
+        if (!emojiImages.TryGetValue(key, out var image))
+        {
+            var tile = new Bitmap(bounds.Width, bounds.Height);
+            using (var tileGraphics = Graphics.FromImage(tile))
+            {
+                tileGraphics.Clear(paper);
+                if (!EmojiText.TryDraw(tileGraphics, text, font, ForeColor, new Rectangle(Point.Empty, bounds.Size), wrap: false, fit: true))
+                {
+                    tile.Dispose();
+                    return;
+                }
+            }
+            if (emojiImages.Count >= 64) ClearEmojiImages();
+            emojiImages.Add(key, tile);
+            image = tile;
+        }
+        graphics.DrawImageUnscaled(image, bounds.Location);
+    }
+
+    private Color EmojiPaper(Graphics graphics, Rectangle visible)
+    {
+        // The native cell already contains the right paper color, including
+        // selection and Markdown backgrounds. Read around the glyph's ink.
+        int left = visible.Left, right = visible.Right - 1;
+        int top = visible.Top, bottom = visible.Bottom - 1;
+        int middle = top + visible.Height / 2;
+        Span<int> samples = stackalloc int[6];
+        IntPtr dc = graphics.GetHdc();
+        try
+        {
+            samples[0] = GetPixel(dc, left, top);
+            samples[1] = GetPixel(dc, right, top);
+            samples[2] = GetPixel(dc, left, middle);
+            samples[3] = GetPixel(dc, right, middle);
+            samples[4] = GetPixel(dc, left, bottom);
+            samples[5] = GetPixel(dc, right, bottom);
+        }
+        finally { graphics.ReleaseHdc(dc); }
+        int pixel = -1, bestCount = 0;
+        for (int index = 0; index < samples.Length; index++)
+        {
+            if (samples[index] < 0) continue;
+            int count = 0;
+            foreach (int sample in samples[index..]) if (sample == samples[index]) count++;
+            if (count <= bestCount) continue;
+            pixel = samples[index];
+            bestCount = count;
+        }
+        return pixel < 0 ? BackColor : ColorTranslator.FromWin32(pixel);
+    }
+
+    private void ClearEmojiImages()
+    {
+        foreach (var image in emojiImages.Values) image.Dispose();
+        emojiImages.Clear();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) ClearEmojiImages();
+        base.Dispose(disposing);
+    }
+
+    private void FormatEmoji(string document, int start, int end, bool localEdit)
+    {
+        bool affectsEmoji = EmojiText.HasEmoji(document.AsSpan(start, end - start));
+        hasEmoji = affectsEmoji || (localEdit && hasEmoji);
+        if (!affectsEmoji) return;
+        for (int index = start; index < end;)
+        {
+            int length = StringInfo.GetNextTextElementLength(document.AsSpan(index));
+            var element = document.AsSpan(index, length);
+            if (EmojiText.HasEmoji(element) && !element.Contains('\ufe0e'))
+            {
+                Select(index, length);
+                SetFormat(FormatSelection, FaceMask, 0, face: EmojiText.FontFamily);
+            }
+            index += length;
+        }
+    }
+
+    private void RefreshFormatting(bool localEdit = false, bool applyTheme = false)
+    {
+        if (formatting || !IsHandleCreated) return;
+        string document = Text;
+        string previous = lastDocument;
+        lastDocument = document;
+        if (localEdit && document == previous) return;
+        var previousBlocks = codeBlocks;
+        if (document != previous)
+        {
+            codeBlocks = DraftCodeBlock.Parse(document);
+            mayHaveInlineCode = document.IndexOf('`') >= 0;
+        }
+        int start = SelectionStart;
+        int length = SelectionLength;
+        bool backward = length > 0 && HasBackwardSelection();
+        int nextBlankLine = EditableBlankLine(document, start, length);
+        if (editableBlankLine >= 0 && nextBlankLine != editableBlankLine) localEdit = false;
+        editableBlankLine = nextBlankLine;
+        (int start, int end) affected = (0, document.Length);
+        if (localEdit)
+        {
+            affected = EditedLines(document, previous, out int changeStart, out int previousEnd);
+            if (IsRendered && CodeStructureChanged(previousBlocks, changeStart, previousEnd, document.Length - previous.Length))
+            {
+                localEdit = false;
+                affected = (0, document.Length);
+            }
+            else if (IsRendered)
+            {
+                int first = DraftCodeBlock.FirstEndingAfter(codeBlocks, Math.Max(0, affected.start - 1));
+                for (int index = first; index < codeBlocks.Count && codeBlocks[index].Start <= affected.end; index++)
+                {
+                    affected.start = Math.Min(affected.start, codeBlocks[index].Start);
+                    affected.end = Math.Max(affected.end, codeBlocks[index].End);
+                }
+            }
+        }
+        int affectedLength = affected.end - affected.start;
+        bool modified = Modified;
+        Point viewport = GetViewport();
+        bool pauseRedraw = false;
+        formatting = true;
+        IntPtr textDocument = IntPtr.Zero;
+        UndoCommand undo = null;
+        FreezeCommand unfreeze = null;
+        try
+        {
+            textDocument = OpenTextDocument();
+            if (textDocument != IntPtr.Zero)
+            {
+                undo = TextDocumentMethod<UndoCommand>(textDocument, TextDocumentUndoSlot);
+                if (undo(textDocument, SuspendUndo, out _) < 0) undo = null;
+                var freeze = TextDocumentMethod<FreezeCommand>(textDocument, TextDocumentFreezeSlot);
+                if (freeze(textDocument, out int count) == 0 && count > 0)
+                    unfreeze = TextDocumentMethod<FreezeCommand>(textDocument, TextDocumentUnfreezeSlot);
+            }
+            if (unfreeze == null && Visible)
+            {
+                pauseRedraw = true;
+                SendMessage(Handle, SetRedraw, IntPtr.Zero, IntPtr.Zero);
+            }
+            if (applyTheme) SetThemeColors();
+            if (localEdit) Select(affected.start, affectedLength);
+            SetFormat(localEdit ? FormatSelection : FormatAll, AllStyleMasks | FaceMask, AutomaticBackground,
+                TextHeight, foreground: IsRendered ? ForeColor : DraftPalette.Current.SourceInk, face: Font.FontFamily.Name);
+            if (hasBullets)
+            {
+                Select(affected.start, affectedLength);
+                SelectionBullet = false;
+                if (!localEdit) hasBullets = false;
+            }
+            SpaceParagraphs(document, affected.start, affected.end);
+            if (IsRendered) FormatMarkdown(document, affected.start, affected.end);
+            if (!IsRendered) FormatMonospaceAscii(document, affected.start, affected.end);
+            FormatEmoji(document, affected.start, affected.end, localEdit);
+            foreach (var range in reviewHighlights)
+            {
+                int highlightStart = Math.Max(affected.start, range.Start);
+                int highlightLength = (int)Math.Min((long)range.Start + range.Length, affected.end) - highlightStart;
+                if (highlightLength <= 0) continue;
+                Select(highlightStart, highlightLength);
+                SetFormat(FormatSelection, AutomaticBackground, 0, background: DraftPalette.Current.CloudSelected);
+            }
+        }
+        finally
+        {
+            RestoreSelection(start, length, backward);
+            if (length == 0) SetFormat(FormatSelection, Hidden, 0);
+            Modified = modified;
+            if (unfreeze != null) unfreeze(textDocument, out _);
+            writingDocumentBottom = -1;
+            RestoreViewport(viewport);
+            if (undo != null) undo(textDocument, ResumeUndo, out _);
+            if (textDocument != IntPtr.Zero) Marshal.Release(textDocument);
+            if (pauseRedraw) SendMessage(Handle, SetRedraw, new IntPtr(1), IntPtr.Zero);
+            formatting = false;
+            Invalidate();
+        }
+    }
+
+    private int TextHeight => (int)Math.Round(Font.SizeInPoints * (IsRendered ? 20 : 17.6));
+
+    private void FormatMonospaceAscii(string document, int start, int end, int sourceOffset = 0)
+    {
+        for (int offset = start; offset < end;)
+        {
+            if (document[offset] is < ' ' or > '~')
+            {
+                offset++;
+                continue;
+            }
+            int first = offset++;
+            while (offset < end && document[offset] is >= ' ' and <= '~') offset++;
+            Select(sourceOffset + first, offset - first);
+            SetFormat(FormatSelection, FaceMask, 0, face: "Consolas");
+        }
+    }
+
+    private void SpaceParagraphs(string document, int start, int end)
+    {
+        for (int offset = start; offset <= end;)
+        {
+            int stop = document.IndexOf('\n', offset);
+            DraftCodeBlock? code = IsRendered ? CodeBlockAt(offset) : null;
+            bool separator = IsRendered && code == null && offset != editableBlankLine && stop >= 0 &&
+                document.AsSpan(offset, stop - offset).IsWhiteSpace();
+            bool opening = code is { } block && offset == block.Start;
+            bool closing = code is { IsClosed: true } closed && offset == closed.BodyEnd;
+            int fenceHeight = opening && code.Value.Language.Length > 0 ? TextHeight * 5 / 4 : 125;
+            Select(offset, 0);
+            var paragraph = new ParagraphFormat
+            {
+                StructSize = 188,
+                Mask = 0x00000100 | 0x00000001 | 0x00000002 | 0x00000004,
+                // Native paragraphs keep their line break. Empty delimiter lines in the rendered view
+                // work as compact paragraph spacing, while source uses a full-height blank line.
+                LineSpacingRule = (byte)(separator || opening || closing ? 4 : 5),
+                LineSpacing = opening || closing ? fenceHeight : separator ? 155 : 20,
+                StartIndent = code != null ? CodeInsetTwips : 0,
+                RightIndent = code != null ? CodeInsetTwips : 0
+            };
+            SendMessage(Handle, SetParagraphFormat, IntPtr.Zero, ref paragraph);
+            if (stop < 0) break;
+            offset = stop + 1;
+        }
+    }
+
+    private static T TextDocumentMethod<T>(IntPtr document, int slot) where T : Delegate
+    {
+        IntPtr table = Marshal.ReadIntPtr(document);
+        return Marshal.GetDelegateForFunctionPointer<T>(Marshal.ReadIntPtr(table, slot * IntPtr.Size));
+    }
+
+    private IntPtr OpenTextDocument()
+    {
+        SendMessage(Handle, GetOleInterface, IntPtr.Zero, out IntPtr ole);
+        if (ole == IntPtr.Zero) return IntPtr.Zero;
+        try
+        {
+            var id = TextDocumentId;
+            return Marshal.QueryInterface(ole, in id, out IntPtr document) >= 0 ? document : IntPtr.Zero;
+        }
+        finally { Marshal.Release(ole); }
+    }
+
+    private static (int Start, int End) EditedLines(string current, string previous, out int commonStart, out int priorEnd)
+    {
+        commonStart = 0;
+        int commonLimit = Math.Min(current.Length, previous.Length);
+        while (commonStart < commonLimit && current[commonStart] == previous[commonStart]) commonStart++;
+
+        int end = current.Length;
+        priorEnd = previous.Length;
+        while (end > commonStart && priorEnd > commonStart && current[end - 1] == previous[priorEnd - 1])
+        {
+            end--;
+            priorEnd--;
+        }
+
+        int previousBreak = commonStart == 0 ? -1 : current.LastIndexOf('\n', commonStart - 1);
+        int nextBreak = current.IndexOf('\n', end);
+        while (nextBreak >= 0 && nextBreak + 1 < current.Length && current[nextBreak + 1] == ' ')
+            nextBreak = current.IndexOf('\n', nextBreak + 1);
+        return (previousBreak + 1, nextBreak < 0 ? current.Length : nextBreak);
+    }
+
+    private void FormatMarkdown(string document, int start, int end)
+    {
+        for (int offset = start; offset < end;)
+        {
+            if (CodeBlockAt(offset) is { } block)
+            {
+                FormatCodeBlock(document, block);
+                offset = block.End + 1;
+                continue;
+            }
+            int stop = document.IndexOf('\n', offset, end - offset);
+            if (stop < 0) stop = end;
+            if (stop > offset) FormatMarkdownLine(document, stop, offset,
+                stop < document.Length && document[stop] == '\n');
+            offset = stop + 1;
+        }
+    }
+
+    private void FormatMarkdownLine(string document, int end, int offset, bool endsWithNewline)
+    {
+        string line = document[offset..end];
+        Match heading = GetHeadingPrefix(line);
+        Match task = TaskPrefix.Match(line);
+        Match bullet = Bullet.Match(line);
+        Match quote = Quote.Match(line);
+        int prefix = 0;
+        if (heading.Success)
+        {
+            prefix = heading.Length;
+            Select(offset + prefix, line.Length - prefix);
+            int height = (int)Math.Round(TextHeight * HeadingScale[heading.Groups["level"].Length - 1]);
+            SetFormat(FormatSelection, SizeMask | Bold, Bold, height);
+        }
+        else if (task.Success) prefix = task.Length;
+        else if (bullet.Success)
+        {
+            prefix = bullet.Length;
+            Select(offset, line.Length);
+            SelectionBullet = true;
+            hasBullets = true;
+        }
+        else if (quote.Success)
+        {
+            prefix = quote.Length;
+            Select(offset + prefix, line.Length - prefix);
+            SetFormat(FormatSelection, Italic | AutomaticColor, Italic, foreground: DraftPalette.Current.QuoteInk);
+        }
+        else if (OrderedItemAt(document, offset) is { Item: not null } ordered)
+        {
+            prefix = ordered.BodyStart - offset;
+            Select(offset, 0);
+            var paragraph = new ParagraphFormat
+            {
+                StructSize = 188, Mask = 0x00000001 | 0x00000004,
+                StartIndent = 555 + 125 * Math.Max(0, OrderedNumber(document, ordered.Item).ToString(CultureInfo.InvariantCulture).Length - 3)
+            };
+            SendMessage(Handle, SetParagraphFormat, IntPtr.Zero, ref paragraph);
+        }
+        if (prefix > 0) HideMarkdown(offset, prefix);
+
+        if (line.IndexOfAny(MarkdownMarkers) >= 0) FormatInlineMarkdown(line, offset, prefix);
+        if (endsWithNewline && HasMarkdownLineBreakMarker(line, line.Length))
+            HideMarkdown(offset + line.Length - 1, 1);
+    }
+
+    private static bool HasMarkdownLineBreakMarker(string source, int newline)
+    {
+        int firstSlash = newline;
+        while (firstSlash > 0 && source[firstSlash - 1] == '\\') firstSlash--;
+        return ((newline - firstSlash) & 1) == 1;
+    }
+
+    private void FormatInlineMarkdown(string line, int offset, int prefix)
+    {
+        foreach (var run in NestedInlineRuns(line, prefix))
+        {
+            Select(offset + run.BodyStart, run.BodyEnd - run.BodyStart);
+            switch (run.Kind)
+            {
+                case "both": SetFormat(FormatSelection, Bold | Italic, Bold | Italic); break;
+                case "bold": SetFormat(FormatSelection, Bold, Bold); break;
+                case "italic": SetFormat(FormatSelection, Italic, Italic); break;
+                case "strike": SetFormat(FormatSelection, Strike, Strike); break;
+                case "underline": SetFormat(FormatSelection, Underline, Underline); break;
+                case "highlight": SetFormat(FormatSelection, AutomaticBackground, 0, background: DraftPalette.Current.Highlight); break;
+                case "code":
+                    SetFormat(FormatSelection, FaceMask | AutomaticColor | AutomaticBackground | SizeMask | TextStyleMask,
+                        AutomaticBackground, CodeTextHeight, foreground: DraftPalette.Current.CodeInk, face: CodeFont);
+                    break;
+                case "link": SetFormat(FormatSelection, Underline | AutomaticColor, Underline, foreground: DraftPalette.Current.LinkInk); break;
+            }
+            HideMarkdown(offset + run.Start, run.BodyStart - run.Start);
+            HideMarkdown(offset + run.BodyEnd, run.End - run.BodyEnd);
+        }
+    }
+
+    private static IEnumerable<InlineRun> NestedInlineRuns(string line, int prefix)
+    {
+        var nested = new Stack<(int Start, int Length)>();
+        nested.Push((prefix, line.Length - prefix));
+        while (nested.TryPop(out var range))
+        {
+            foreach (var run in InlineRuns(line, range.Start, range.Length))
+            {
+                yield return run;
+                if (run.Kind != "code" && line.IndexOfAny(MarkdownMarkers, run.BodyStart, run.BodyEnd - run.BodyStart) >= 0)
+                    nested.Push((run.BodyStart, run.BodyEnd - run.BodyStart));
+            }
+        }
+    }
+
+    internal readonly record struct InlineRun(string Kind, int Start, int BodyStart, int BodyEnd, int End);
+
+    internal static IEnumerable<InlineRun> InlineRuns(string line, int start, int length)
+    {
+        for (Match match = Inline.Match(line, start, length); match.Success; match = match.NextMatch())
+        {
+            string kind = InlineGroups.First(group => match.Groups[group].Success);
+            Group body = match.Groups[kind];
+            yield return new InlineRun(kind, match.Index, body.Index, body.Index + body.Length, match.Index + match.Length);
+        }
+    }
+
+    private void HideMarkdown(int start, int length)
+    {
+        Select(start, length);
+        SetFormat(FormatSelection, Hidden, Hidden);
+    }
+
+    private void SetFormat(int target, uint mask, uint effects, int height = 0, Color foreground = default, Color background = default,
+        string face = null)
+    {
+        var format = new CharacterFormat
+        {
+            StructSize = 116,
+            Mask = mask,
+            Effects = effects,
+            Height = height,
+            TextColor = ColorTranslator.ToWin32(foreground),
+            BackgroundColor = ColorTranslator.ToWin32(background),
+            FaceName = face ?? ""
+        };
+        SendMessage(Handle, SetCharacterFormat, new IntPtr(target), ref format);
+    }
+}

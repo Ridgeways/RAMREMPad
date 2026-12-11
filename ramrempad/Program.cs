@@ -1,0 +1,277 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Pipes;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+internal static class RAMREMPadProgram
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        bool smoke = args.Length == 1 && args[0] == "--smoke";
+        try
+        {
+            if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
+                throw new InvalidOperationException("RAMREMPad 需要 64 位 Windows。");
+            if (args.Length > 1 || (!smoke && args.Length == 1 && args[0].StartsWith("--", StringComparison.Ordinal)))
+                throw new ArgumentException("请直接启动 RAMREMPad，或提供一个本地 Markdown 文件。");
+
+            string initialPath = smoke || args.Length == 0 ? null : Path.GetFullPath(args[0]);
+            return Run(smoke, initialPath);
+        }
+        catch (Exception error)
+        {
+            if (smoke) Console.Error.WriteLine(error);
+            else MessageBox.Show(error.Message, "RAMREMPad", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return 1;
+        }
+    }
+
+    private static int Run(bool smoke, string initialPath)
+    {
+        string executableDirectory = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
+        bool portable = Directory.Exists(Path.Combine(executableDirectory, "weasel-lab", "input-data"));
+        string app = portable ? Path.Combine(executableDirectory, "ramrempad") :
+            Directory.GetParent(executableDirectory)?.FullName
+                ?? throw new InvalidOperationException("RAMREMPad 应用目录不完整。");
+        string project = portable ? executableDirectory : Directory.GetParent(app)?.FullName
+            ?? throw new InvalidOperationException("未找到 RAMREMPad 的项目目录。");
+        string labAssets = Path.Combine(project, "weasel-lab");
+        string labLocal = Path.Combine(labAssets, ".local");
+        string toneAssets = portable ? Path.Combine(labAssets, "input-data") : Path.Combine(labLocal, "tone");
+        string originalProfile = Path.Combine(toneAssets, "user");
+        string shared = Path.Combine(toneAssets, "shared");
+        string staged = Path.Combine(originalProfile, "build");
+        string rime = Path.Combine(toneAssets, "runtime", "rime.dll");
+        string toneProcessor = Path.Combine(labAssets, "xiaohe_tone.lua");
+        string inlineAuxiliary = Path.Combine(labAssets, "xiaohe_inline_aux.lua");
+        string phoneticProcessor = Path.Combine(labAssets, "ramrempad_pinyin.lua");
+        string learningPolicy = Path.Combine(labAssets, "ramrempad_learning.lua");
+        if (!File.Exists(rime) || !File.Exists(Path.Combine(staged, "double_pinyin_flypy.prism.bin")) ||
+            !File.Exists(toneProcessor) || !File.Exists(inlineAuxiliary))
+            throw new InvalidOperationException("缺少 RAMREMPad 的输入资源。请完整解压发布包。若从源码构建，请运行 ramrempad/Prepare-Input.ps1。");
+
+        string local = Path.Combine(app, ".local");
+        string profile = Path.Combine(local, smoke ? "smoke-" + Guid.NewGuid().ToString("N") : "profile");
+        string user = Path.Combine(profile, "user");
+        string inputBuild = Path.Combine(user, "build");
+        string logs = Path.Combine(profile, "logs");
+        string lockPath = Path.Combine(profile, "instance.lock");
+        foreach (string path in new[] { labAssets, labLocal, toneAssets, originalProfile, shared, staged, rime, local, profile, user, logs, lockPath })
+            CheckRegularPath(path);
+        Directory.CreateDirectory(profile);
+
+        try
+        {
+            string openPipe = "RAMREMPad.Open." + Convert.ToHexString(SHA256.HashData(Encoding.Unicode.GetBytes(lockPath.ToUpperInvariant())));
+            using FileStream lease = LockProfile(lockPath, openPipe, initialPath);
+            if (lease == null) return 0;
+            PrepareUserProfile(originalProfile, user);
+            CopyFile(toneProcessor, Path.Combine(user, "lua", "xiaohe_tone.lua"));
+            CopyFile(inlineAuxiliary, Path.Combine(user, "lua", "xiaohe_inline_aux.lua"));
+            CopyFile(phoneticProcessor, Path.Combine(user, "lua", "ramrempad_pinyin.lua"));
+            CopyFile(learningPolicy, Path.Combine(user, "lua", "ramrempad_learning.lua"));
+            if (!smoke) Directory.CreateDirectory(logs);
+            Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+            Application.EnableVisualStyles();
+
+            using var engine = new RimeLab(rime, shared, user, inputBuild, smoke ? "" : logs, false, staged,
+                RAMREMPadInputAssets.Prepare(user, inputBuild, CheckRegularPath));
+            string launcher = Path.Combine(AppContext.BaseDirectory, "RAMREMPad.exe");
+            using var appIcon = File.Exists(launcher) ? Icon.ExtractAssociatedIcon(launcher) : null;
+            using var window = new TypingWindow(engine);
+            if (appIcon != null)
+            {
+                window.Icon = appIcon;
+                window.ShowIcon = true;
+            }
+            window.InitializeDraftPersistence(profile, confirmClose: !smoke);
+            window.UseOptionalDraftModel();
+            if (initialPath != null) window.Shown += (_, _) => window.OpenDraftPath(initialPath);
+            if (smoke) return Smoke(window, local);
+            using var stopForwarding = new CancellationTokenSource();
+            window.Shown += (_, _) => _ = ListenForOpenRequests(openPipe, path =>
+            {
+                if (window.IsDisposed || window.Disposing) return;
+                window.BeginInvoke((Action)(() =>
+                {
+                    if (window.WindowState == FormWindowState.Minimized) window.WindowState = FormWindowState.Normal;
+                    window.Activate();
+                    window.OpenDraftPath(path);
+                }));
+            }, stopForwarding.Token);
+            try { Application.Run(window); }
+            finally { stopForwarding.Cancel(); }
+            return 0;
+        }
+        finally
+        {
+            if (smoke) RemoveSmokeProfile(local, profile);
+        }
+    }
+
+    private static FileStream LockProfile(string lockPath, string openPipe, string initialPath)
+    {
+        try { return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
+        {
+            if (initialPath != null && TryForwardOpenRequest(openPipe, initialPath)) return null;
+            throw new InvalidOperationException("RAMREMPad 已经打开，请在现有窗口中继续。", error);
+        }
+    }
+
+    private static bool TryForwardOpenRequest(string name, string path)
+    {
+        byte[] message = Encoding.Unicode.GetBytes(path);
+        if (message.Length > 65536) return false;
+        using var pipe = new NamedPipeClientStream(".", name, PipeDirection.Out, PipeOptions.CurrentUserOnly);
+        try
+        {
+            pipe.Connect(3500);
+            pipe.Write(message);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or TimeoutException or UnauthorizedAccessException) { return false; }
+    }
+
+    private static async Task ListenForOpenRequests(string name, Action<string> publish, CancellationToken stop)
+    {
+        byte[] message = new byte[65536];
+        while (!stop.IsCancellationRequested)
+        {
+            using var pipe = new NamedPipeServerStream(name, PipeDirection.In, 1, PipeTransmissionMode.Message,
+                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            try
+            {
+                await pipe.WaitForConnectionAsync(stop).ConfigureAwait(false);
+                using var receive = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                receive.CancelAfter(TimeSpan.FromSeconds(3));
+                int length = await pipe.ReadAsync(message, receive.Token).ConfigureAwait(false);
+                if (length < 2 || (length & 1) != 0 || !pipe.IsMessageComplete) continue;
+                string path = Encoding.Unicode.GetString(message, 0, length);
+                if (path.IndexOf('\0') < 0 && Path.IsPathFullyQualified(path)) publish(path);
+            }
+            catch (OperationCanceledException) { }
+            catch (IOException) { }
+            catch (InvalidOperationException) when (stop.IsCancellationRequested) { }
+        }
+    }
+
+    private static void PrepareUserProfile(string from, string to)
+    {
+        CopyDirectory(Path.Combine(from, "lua"), Path.Combine(to, "lua"));
+        CopyDirectory(Path.Combine(from, "opencc"), Path.Combine(to, "opencc"));
+        string fromDictionaries = Path.Combine(from, "dicts");
+        string toDictionaries = Path.Combine(to, "dicts");
+        const string english = "rime_ice.cn_en_flypy.txt";
+        CheckRegularPath(fromDictionaries);
+        CheckRegularPath(toDictionaries);
+        Directory.CreateDirectory(toDictionaries);
+        CopyFile(Path.Combine(fromDictionaries, english), Path.Combine(toDictionaries, english));
+    }
+
+    private static void CopyDirectory(string source, string destination)
+    {
+        CheckRegularPath(source);
+        CheckRegularPath(destination);
+        Directory.CreateDirectory(destination);
+        foreach (string file in Directory.EnumerateFiles(source))
+            CopyFile(file, Path.Combine(destination, Path.GetFileName(file)));
+        foreach (string directory in Directory.EnumerateDirectories(source))
+            CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
+    }
+
+    private static void CopyFile(string source, string destination)
+    {
+        CheckRegularPath(source);
+        CheckRegularPath(destination);
+        var sourceFile = new FileInfo(source);
+        var destFile = new FileInfo(destination);
+        if (!destFile.Exists || sourceFile.Length != destFile.Length || sourceFile.LastWriteTimeUtc != destFile.LastWriteTimeUtc)
+            File.Copy(source, destination, true);
+    }
+
+    private static void CheckRegularPath(string path)
+    {
+        try
+        {
+            if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException("RAMREMPad 不能通过重定向目录加载应用配置：" + path);
+        }
+        catch (FileNotFoundException) { }
+        catch (DirectoryNotFoundException) { }
+    }
+
+    private static int Smoke(TypingWindow window, string local)
+    {
+        string logPath = Path.Combine(local, "smoke.log");
+        CheckRegularPath(logPath);
+        using var report = new StreamWriter(logPath) { AutoFlush = true };
+        using (var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+        {
+            string name = "RAMREMPad.Open.Smoke." + Guid.NewGuid().ToString("N");
+            string path = Path.Combine(local, "示例 笔记.md");
+            var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task listener = ListenForOpenRequests(name, value => received.TrySetResult(value), stop.Token);
+            try
+            {
+                if (!TryForwardOpenRequest(name, path) || received.Task.WaitAsync(stop.Token).GetAwaiter().GetResult() != path)
+                    throw new InvalidOperationException("同窗口打开文件的启动参数没有完整到达。");
+                report.WriteLine("从资源管理器启动时，文件路径可交给当前窗口");
+            }
+            finally
+            {
+                stop.Cancel();
+                listener.GetAwaiter().GetResult();
+            }
+        }
+        bool passed = false;
+        window.ShowInTaskbar = false;
+        window.Enabled = false;
+        window.Opacity = 0;
+        window.Shown += (_, _) =>
+        {
+            if (window.HasDraftLocalModelService)
+            {
+                Report("未配置本地纠词时启动了模型服务");
+                window.Close();
+                return;
+            }
+            using var process = Process.GetCurrentProcess();
+            Report($"默认启动无模型服务 · 编辑器工作集 {process.WorkingSet64 / 1048576.0:F1} MiB");
+            window.RunDraftSmoke(Report, result => { passed = result; window.Close(); });
+        };
+        Application.Run(window);
+        return passed ? 0 : 1;
+
+        void Report(string line)
+        {
+            report.WriteLine(line);
+            Console.WriteLine(line);
+        }
+    }
+
+    private static void RemoveSmokeProfile(string local, string profile)
+    {
+        string target = Path.GetFullPath(profile);
+        if (!string.Equals(Path.GetDirectoryName(target), Path.GetFullPath(local), StringComparison.OrdinalIgnoreCase) ||
+            !Path.GetFileName(target).StartsWith("smoke-", StringComparison.Ordinal)) return;
+        try
+        {
+            CheckRegularPath(local);
+            CheckRegularPath(target);
+            if (Directory.Exists(target)) Directory.Delete(target, true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("未能清理测试目录：" + target);
+        }
+    }
+}

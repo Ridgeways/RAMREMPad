@@ -1,0 +1,180 @@
+using System;
+using System.Drawing;
+using System.Globalization;
+
+internal sealed record DraftThemeSettings(string Preset = "default", string Background = "#F5F6F8",
+    string Text = "#292E36", string Accent = "#8EBCF6")
+{
+    private static readonly Color RemBlue = Color.FromArgb(142, 188, 246);
+    internal static readonly DraftThemeSettings Default = new();
+    internal static readonly (string Id, string Name)[] Presets =
+        { ("default", "素白"), ("warm", "暖纸"), ("dark", "深色"), ("custom", "自定义") };
+
+    internal bool TryGetColors(out Color background, out Color text, out Color accent)
+    {
+        background = text = accent = Color.Empty;
+        if (Preset == "custom")
+            return TryParseColor(Background, out background) && TryParseColor(Text, out text) && TryParseColor(Accent, out accent);
+        (background, text, accent) = Preset switch
+        {
+            "default" => (Color.FromArgb(245, 246, 248), Color.FromArgb(41, 46, 54), RemBlue),
+            "warm" => (Color.FromArgb(251, 246, 233), Color.FromArgb(58, 45, 36), RemBlue),
+            "dark" => (Color.FromArgb(29, 34, 42), Color.FromArgb(232, 237, 243), RemBlue),
+            _ => (Color.Empty, Color.Empty, Color.Empty)
+        };
+        return !background.IsEmpty;
+    }
+
+    internal static bool TryParseColor(string value, out Color color)
+    {
+        color = Color.Empty;
+        ReadOnlySpan<char> hex = value.AsSpan().Trim();
+        if (hex.Length == 7 && hex[0] == '#') hex = hex[1..];
+        if (hex.Length != 6 || !int.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out int rgb))
+            return false;
+        color = Color.FromArgb(unchecked((int)0xff000000) | rgb);
+        return true;
+    }
+}
+
+internal sealed class DraftPalette
+{
+    internal static DraftPalette Current { get; set; } = FromSettings(DraftThemeSettings.Default);
+
+    internal Color Paper { get; }
+    internal Color Ink { get; }
+    internal Color Accent { get; }
+    internal Color LocalSignal { get; }
+    internal Color SecondaryInk { get; }
+    internal Color SourcePaper { get; }
+    internal Color SourceInk { get; }
+    internal Color Chrome { get; }
+    internal Color Rule { get; }
+    internal Color Hover { get; }
+    internal Color Selected { get; }
+    internal Color Segment { get; }
+    internal Color ToggleOff { get; }
+    internal Color OnLocalSignal { get; }
+    internal Color Border { get; }
+    internal Color PopupPaper { get; }
+    internal Color PopupEdge { get; }
+    internal Color CandidateBorder { get; }
+    internal Color CandidateSelected { get; }
+    internal Color CandidateInk { get; }
+    internal Color StylePaper { get; }
+    internal Color CodePaper { get; }
+    internal Color CodeInk { get; }
+    internal Color CodeBlockPaper { get; }
+    internal Color QuoteInk { get; }
+    internal Color LinkInk { get; }
+    internal Color Highlight { get; }
+    internal Color CloudPaper { get; }
+    internal Color CloudSelected { get; }
+    internal Color CloudAccent { get; }
+    internal Color CloudSignal { get; } = Color.FromArgb(251, 161, 180);
+    internal Color CloudBorder { get; }
+    internal Color CopiedInk { get; }
+    internal Color CopiedPaper { get; }
+    internal Color QuietIcon { get; }
+    internal Color NavigationMark { get; }
+    internal Color DestructiveInk { get; }
+    internal bool IsDark { get; }
+
+    private DraftPalette(Color paper, Color ink, Color accent, bool standard)
+    {
+        Paper = paper;
+        Ink = ink;
+        IsDark = Luminance(paper) < 0.24;
+        LocalSignal = accent;
+        Selected = Blend(paper, LocalSignal, IsDark ? 0.23 : 0.30);
+        Accent = ReadableAccent(LocalSignal, Paper, Selected);
+        Chrome = standard ? Rgb(237, 240, 244) : Blend(paper, ink, IsDark ? 0.045 : 0.035);
+        SourcePaper = standard ? Rgb(242, 245, 248) : Blend(paper, accent, 0.07);
+        SourceInk = standard ? Rgb(61, 71, 84) : Readable(Blend(ink, accent, 0.2), SourcePaper, 4.5);
+        SecondaryInk = standard ? Rgb(90, 100, 114) : Readable(Blend(ink, paper, IsDark ? 0.22 : 0.31), Chrome, 4.5);
+        Rule = standard ? Rgb(219, 225, 233) : Blend(Chrome, ink, IsDark ? 0.14 : 0.12);
+        Hover = Blend(paper, LocalSignal, IsDark ? 0.15 : 0.17);
+        Segment = Blend(Chrome, LocalSignal, 0.08);
+        ToggleOff = standard ? Rgb(209, 218, 229) : Blend(Chrome, ink, IsDark ? 0.23 : 0.18);
+        OnLocalSignal = Opposite(LocalSignal);
+        Border = standard ? Rgb(206, 216, 229) : Blend(Chrome, ink, IsDark ? 0.26 : 0.23);
+        PopupPaper = standard ? Rgb(248, 249, 252) : Blend(paper, ink, 0.025);
+        PopupEdge = standard ? Rgb(220, 226, 235) : Border;
+        CandidateBorder = standard ? Rgb(201, 212, 226) : Border;
+        CandidateSelected = Selected;
+        CandidateInk = Readable(Accent, CandidateSelected, 4.5);
+        StylePaper = standard ? Rgb(239, 243, 248) : Blend(PopupPaper, Accent, 0.08);
+        CodePaper = Blend(Paper, Ink, IsDark ? 0.14 : 0.065);
+        CodeInk = Readable(Blend(Ink, Paper, IsDark ? 0.12 : 0.22), CodePaper, 4.5);
+        CodeBlockPaper = Blend(Paper, Ink, IsDark ? 0.10 : 0.045);
+        QuoteInk = standard ? Rgb(85, 99, 116) : SecondaryInk;
+        LinkInk = Accent;
+        Highlight = standard ? Rgb(232, 225, 202) : Blend(Paper, Rgb(236, 184, 73), IsDark ? 0.25 : 0.32);
+        CloudPaper = Blend(Neutral(PopupPaper), CloudSignal, IsDark ? 0.10 : 0.13);
+        CloudSelected = Blend(Neutral(Paper), CloudSignal, IsDark ? 0.24 : 0.30);
+        CloudAccent = ReadableAccent(CloudSignal, Chrome, CloudSelected);
+        CloudBorder = Blend(CloudPaper, CloudAccent, 0.24);
+        CopiedInk = Accent;
+        CopiedPaper = Blend(Paper, LocalSignal, IsDark ? 0.17 : 0.22);
+        QuietIcon = standard ? Rgb(102, 117, 136) : SecondaryInk;
+        NavigationMark = standard ? Rgb(157, 175, 197) : Blend(Paper, Accent, 0.60);
+        DestructiveInk = standard ? Rgb(153, 56, 49) : Readable(IsDark ? Rgb(241, 158, 148) : Rgb(153, 56, 49), PopupPaper, 4.5);
+    }
+
+    internal static DraftPalette FromSettings(DraftThemeSettings settings)
+    {
+        if (settings == null || !settings.TryGetColors(out Color paper, out Color ink, out Color accent))
+        {
+            settings = DraftThemeSettings.Default;
+            settings.TryGetColors(out paper, out ink, out accent);
+        }
+        return new DraftPalette(paper, ink, accent, settings.Preset == "default");
+    }
+
+    private static Color Rgb(int r, int g, int b) => Color.FromArgb(r, g, b);
+
+    private static Color Neutral(Color color)
+    {
+        int level = (int)Math.Round(0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B);
+        return Rgb(level, level, level);
+    }
+
+    internal static Color Blend(Color from, Color to, double amount)
+    {
+        int Mix(int a, int b) => (int)Math.Round(a + (b - a) * amount);
+        return Rgb(Mix(from.R, to.R), Mix(from.G, to.G), Mix(from.B, to.B));
+    }
+
+    private static double Luminance(Color color)
+    {
+        double Linear(byte value)
+        {
+            double component = value / 255.0;
+            return component <= 0.04045 ? component / 12.92 : Math.Pow((component + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Linear(color.R) + 0.7152 * Linear(color.G) + 0.0722 * Linear(color.B);
+    }
+
+    internal static Color Opposite(Color color) => Luminance(color) > 0.179 ? Color.Black : Color.White;
+
+    private static Color ReadableAccent(Color signal, Color surface, Color selected)
+    {
+        double primary = Luminance(surface);
+        double tinted = Luminance(selected);
+        bool onDark = primary <= 0.179;
+        Color limiting = onDark == (tinted >= primary) ? selected : surface;
+        return Readable(signal, limiting, 4.5);
+    }
+
+    internal static Color Readable(Color ink, Color paper, double ratio)
+    {
+        double surface = Luminance(paper) + 0.05;
+        for (int step = 0; step <= 10; step++)
+        {
+            Color candidate = Blend(ink, Opposite(paper), step / 10.0);
+            double foreground = Luminance(candidate) + 0.05;
+            if (Math.Max(surface, foreground) / Math.Min(surface, foreground) >= ratio) return candidate;
+        }
+        return Opposite(paper);
+    }
+}

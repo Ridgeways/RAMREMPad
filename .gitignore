@@ -1,0 +1,13 @@
+.local/
+/ramrempad/bin/
+/ramrempad/bin-next/
+/weasel-lab/input-data/
+*.userdb
+*.userdb.*
+*.userdb/
+*.custom.yaml
+*.log
+*.pdb
+__pycache__/
+.env
+.env.*
