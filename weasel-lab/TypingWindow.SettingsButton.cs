@@ -14,6 +14,7 @@ public sealed partial class TypingWindow
         private bool selected;
 
         public DraftSettingsButtonStyle VisualStyle { get; init; }
+        public Color? Swatch { get; set; }
         public bool Chevron { get; init; }
         public bool Cloud { get; init; }
         public bool Selected
@@ -121,6 +122,21 @@ public sealed partial class TypingWindow
 
             int padding = (int)Math.Ceiling(11 * scale);
             var label = new Rectangle(padding, 0, Width - padding - (Chevron ? 2 * padding : padding), Height);
+            if (Swatch is Color swatch)
+            {
+                float diameter = Math.Min(15 * scale, Height * 0.55f);
+                float gap = 6 * scale;
+                int textWidth = TextRenderer.MeasureText(graphics, Text, Font, Size.Empty,
+                    TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
+                float start = Math.Max(4 * scale, (Width - diameter - gap - textWidth) * 0.5f);
+                var dot = new RectangleF(start, (Height - diameter) / 2, diameter, diameter);
+                using var sample = new SolidBrush(swatch);
+                using var rim = new Pen(contrast ? ink : palette.Border, scale);
+                graphics.FillEllipse(sample, dot);
+                graphics.DrawEllipse(rim, dot);
+                label.X = (int)Math.Round(dot.Right + gap);
+                label.Width = Width - label.X - (int)Math.Round(start);
+            }
             var flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
                 TextFormatFlags.NoPadding | (leftAligned ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter);
             if (!UseMnemonic) flags |= TextFormatFlags.NoPrefix;

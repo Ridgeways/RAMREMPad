@@ -18,9 +18,21 @@ public sealed partial class TypingWindow
 {
     private sealed record DraftTextFile(string Text, Encoding Encoding, string NewLine, byte[] Digest);
     private sealed record DraftLocalModelPreferences(bool Enabled);
+    private sealed record AutoModelOptions(bool ShareConnection, string Model, string ReasoningEffort,
+        string Endpoint = null, string ProtectedKey = null, string ReasoningProvider = "auto");
+    private sealed record AutoReviewOptions(bool Enabled = false, int Minimum = 60, int Maximum = 150,
+        int PauseSeconds = 3, int Before = 1000, int After = 200, bool ProtectSelections = true, AutoModelOptions Model = null)
+    {
+        internal bool Valid => Minimum >= 2 && Minimum <= Maximum && Maximum <= 1500 &&
+            PauseSeconds is >= 1 and <= 120 && Before is >= 0 and <= DraftCloudContextMaximum &&
+            After is >= 0 and <= DraftCloudContextMaximum;
+    }
+    private AutoReviewOptions DraftAutoOptions => draftCloudPreferences.AutoReview ?? DefaultAutoOptions;
+    private static readonly AutoReviewOptions DefaultAutoOptions = new();
     private sealed record DraftCloudPreferences(string Endpoint, string Model, bool? Enabled = null,
         string ProtectedKey = null, bool UseEnvironmentKey = true, string ReasoningEffort = null,
-        int ContextBefore = 600, int ContextAfter = 600, string ReasoningProvider = null, LocalServiceLaunch Launcher = null);
+        int ContextBefore = 600, int ContextAfter = 600, string ReasoningProvider = null, LocalServiceLaunch Launcher = null,
+        AutoReviewOptions AutoReview = null);
     private sealed record DraftModelFields(string Endpoint, string Model, string Key, bool RememberKey, bool ClearKey, string ReviewKeySource,
         string ReasoningProvider, string ReasoningEffort, string Before, string After);
 
@@ -34,6 +46,7 @@ public sealed partial class TypingWindow
     private DraftCloudPreferences draftCloudPreferences = new("", "");
     private DraftCloudPreferences draftCandidatePreferences = new("", "", UseEnvironmentKey: false);
     private string draftCloudKey = "";
+    private string draftAutoKey = "";
     private string draftCandidateKey = "";
     private bool draftCloudKeyUnavailable;
     private bool draftCandidateKeyUnavailable;
@@ -47,6 +60,7 @@ public sealed partial class TypingWindow
         draftPersistenceReady = true;
         RegisterDraftFileDropTargets(this);
         InitializeDraftFileDropOverlay();
+        InitializeDraftFirstPaint();
         if (!string.IsNullOrWhiteSpace(profileDirectory))
         {
             draftLocalModelPrefsPath = Path.Combine(profileDirectory, "local-model-settings.json");
@@ -126,12 +140,12 @@ public sealed partial class TypingWindow
         }
         catch (DecoderFallbackException)
         {
-            MessageBox.Show(this, "文件的文本编码无法识别。支持 UTF-8、UTF-16 和带 BOM 的 UTF-32。", "无法打开文件",
+            ShowDraftMessage("文件的文本编码无法识别。支持 UTF-8、UTF-16 和带 BOM 的 UTF-32。", "无法打开文件",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         catch (Exception error) when (IsFileError(error))
         {
-            MessageBox.Show(this, "无法读取所选文件。请确认文件仍然存在，并有权打开它。", "打开失败",
+            ShowDraftMessage("无法读取所选文件。请确认文件仍然存在，并有权打开它。", "打开失败",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         finally { if (ContainsFocus) DraftEditor.Focus(); }
@@ -185,7 +199,7 @@ public sealed partial class TypingWindow
                 path = Path.GetFullPath(dialog.FileName);
                 if (DraftPathInUse(path, tab))
                 {
-                    MessageBox.Show(this, "这个文件已经在其他窗口或标签页打开。请选择其他保存位置。", "无法保存",
+                    ShowDraftMessage("这个文件已经在其他窗口或标签页打开。请选择其他保存位置。", "无法保存",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return false;
                 }
@@ -197,7 +211,7 @@ public sealed partial class TypingWindow
             byte[] authorizedTarget = DraftFileDigest(path);
             if (samePath && !chosePath)
             {
-                if (!SameDigest(tab.Digest, authorizedTarget) && MessageBox.Show(this,
+                if (!SameDigest(tab.Digest, authorizedTarget) && ShowDraftMessage(
                     "文件已被其他程序修改、移动或删除。要把当前内容保存到原路径吗？",
                     "文件已变化", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                     return false;
@@ -209,13 +223,13 @@ public sealed partial class TypingWindow
         }
         catch (EncoderFallbackException)
         {
-            MessageBox.Show(this, "当前正文包含无效的 Unicode 字符，请修正后再次保存。", "保存失败",
+            ShowDraftMessage("当前正文包含无效的 Unicode 字符，请修正后再次保存。", "保存失败",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
         catch (Exception error) when (IsFileError(error))
         {
-            MessageBox.Show(this, "无法写入所选位置。请检查访问权限、文件占用和可用空间。", "保存失败",
+            ShowDraftMessage("无法写入所选位置。请检查访问权限、文件占用和可用空间。", "保存失败",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return false;
         }
@@ -283,7 +297,7 @@ public sealed partial class TypingWindow
         draftFileDialogDepth++;
         try
         {
-            return MessageBox.Show(this, $"「{activeDraftTab.Name}」有未保存的改动。要先保存吗？", "RAMREMPad",
+            return ShowDraftMessage($"「{activeDraftTab.Name}」有未保存的改动。要先保存吗？", "RAMREMPad",
                 MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) switch
             {
                 DialogResult.Yes => SaveDraftFile(),
@@ -378,13 +392,29 @@ public sealed partial class TypingWindow
     {
         draftCloudPreferences = new DraftCloudPreferences(CloudEnvironment("ENDPOINT"), CloudEnvironment("MODEL"), Enabled: false);
         draftCloudKey = "";
+        draftAutoKey = "";
         draftCloudKeyUnavailable = false;
         try
         {
             draftCloudPreferences = ReadDraftModelPreferences(draftCloudPrefsPath) ?? draftCloudPreferences;
             var current = draftCloudPreferences;
             draftCloudKey = LoadDraftModelKey(current, allowEnvironmentKey: true);
-            ApplyDraftCloudSettings(current.Enabled != false ? CreateDraftCloudDecoder(current, draftCloudKey) : null);
+            var manual = current.Enabled != false ? CreateDraftCloudDecoder(current, draftCloudKey) : null;
+            try
+            {
+                if (DraftAutoOptions.Model is { ShareConnection: false, ProtectedKey: { Length: > 0 } secret } alternate)
+                {
+                    if (!Uri.TryCreate(alternate.Endpoint, UriKind.Absolute, out _))
+                        throw new InvalidOperationException("自动校对的接口地址无效。");
+                    draftAutoKey = UnprotectDraftCloudKey(alternate.Endpoint, secret);
+                }
+                ApplyDraftCloudSettings(manual, current.Enabled == true);
+            }
+            catch (Exception error) when (error is InvalidOperationException or CryptographicException or FormatException)
+            {
+                ApplyDraftCloudSettings(manual, false);
+                SetDraftCloudStatus("自动校对连接无法加载，请检查独立接口及密钥。", "校对停用");
+            }
         }
         catch (Exception error) when (error is CryptographicException or FormatException)
         {
@@ -439,7 +469,8 @@ public sealed partial class TypingWindow
         {
             Endpoint = prefs.Endpoint.Trim(), Model = prefs.Model.Trim(),
             ContextBefore = Math.Clamp(prefs.ContextBefore, 0, DraftCloudContextMaximum),
-            ContextAfter = Math.Clamp(prefs.ContextAfter, 0, DraftCloudContextMaximum)
+            ContextAfter = Math.Clamp(prefs.ContextAfter, 0, DraftCloudContextMaximum),
+            AutoReview = prefs.AutoReview is { Valid: true } ? prefs.AutoReview : null
         });
     }
 
@@ -483,7 +514,16 @@ public sealed partial class TypingWindow
     private bool DraftUsesLocalReviewEndpoint =>
         Uri.TryCreate(draftCloudPreferences.Endpoint, UriKind.Absolute, out Uri endpoint) && endpoint.IsLoopback;
 
-    private string DraftReviewSwitchLabel => DraftUsesLocalReviewEndpoint ? "本机改句" : "云端改句";
+    private string DraftReviewSwitchLabel
+    {
+        get
+        {
+            bool local = DraftAutoOptions is { Enabled: true, Model: { ShareConnection: false } alternate }
+                ? Uri.TryCreate(alternate.Endpoint, UriKind.Absolute, out var endpoint) && endpoint.IsLoopback
+                : DraftUsesLocalReviewEndpoint;
+            return (local ? "本机" : "云端") + (DraftAutoOptions.Enabled ? "自动校对" : "改句");
+        }
+    }
 
     private static byte[] DraftCloudKeyEntropy(string endpoint) => Encoding.UTF8.GetBytes("RAMREMPad.CloudKey\n" + new Uri(endpoint).AbsoluteUri);
 
@@ -514,13 +554,14 @@ public sealed partial class TypingWindow
     private void ToggleDraftCloud()
     {
         var current = draftCloudPreferences;
-        if (draftDecoder == null && (draftCloudKeyUnavailable || current.Endpoint.Length == 0 || current.Model.Length == 0))
+        if (!ReviewRunning && (draftCloudKeyUnavailable || current.Endpoint.Length == 0 || current.Model.Length == 0) &&
+            DraftAutoOptions is not { Enabled: true, Model.ShareConnection: false })
         {
             EditDraftModelSettings(candidate: false, enableAfterSave: true);
             return;
         }
 
-        bool enable = draftDecoder == null;
+        bool enable = !ReviewRunning;
         var next = current with { Enabled = enable };
         if (!enable)
         {
@@ -533,7 +574,7 @@ public sealed partial class TypingWindow
             var decoder = enable ? CreateDraftCloudDecoder(current, draftCloudKey) : null;
             SaveDraftCloudPreferences(next);
             draftCloudPreferences = next;
-            if (enable) ApplyDraftCloudSettings(decoder);
+            if (enable) ApplyDraftCloudSettings(decoder, true);
             foreach (var window in OtherDraftWindows) window.LoadDraftCloudSettings();
             SetDraftCloudStatus(DraftReviewSwitchLabel + (enable ? "已启用" : "已停用"), enable ? "已启用" : "已停用");
         }
@@ -545,15 +586,38 @@ public sealed partial class TypingWindow
         finally { DraftEditor.Focus(); }
     }
 
-    private void ApplyDraftCloudSettings(TrialCloudDecoder decoder)
+    private static TrialCloudDecoder CreateAutoDecoder(AutoModelOptions options, DraftCloudPreferences manual,
+        string manualKey, string independentKey)
+    {
+        string endpoint = options.ShareConnection ? manual.Endpoint : options.Endpoint;
+        if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(options.Model))
+            throw new InvalidOperationException("请填写自动校对的接口和模型名称。");
+        return TrialCloudDecoder.FromSettings(endpoint, options.Model, options.ShareConnection ? manualKey : independentKey,
+            options.ReasoningEffort, options.ShareConnection ? manual.ReasoningProvider : options.ReasoningProvider);
+    }
+
+    private Func<TrialCloudRequest, CancellationToken, Task<string>> independentAutoDecoder;
+    private bool ReviewRunning => draftDecoder != null || independentAutoDecoder != null;
+    private Func<TrialCloudRequest, CancellationToken, Task<string>> AutoDecoder =>
+        DraftAutoOptions.Model == null ? draftDecoder : independentAutoDecoder;
+
+    private void ApplyDraftCloudSettings(TrialCloudDecoder decoder, bool enableAuto = false)
     {
         string model = draftCloudPreferences.Model;
+        independentAutoDecoder = null;
+        if (enableAuto && DraftAutoOptions is { Enabled: true, Model: { } alternate })
+        {
+            var auto = CreateAutoDecoder(alternate, draftCloudPreferences, draftCloudKey, draftAutoKey);
+            independentAutoDecoder = async (request, cancellation) =>
+                (await DecodeAndRecordDraftCloudAsync(auto, alternate.Model, request, cancellation)).Replacement;
+        }
         UpdateDraftReviewSwitchDescription();
         SizeDraftFooterContent();
         draftDecoder = decoder == null ? null : async (request, cancellation) =>
             (await DecodeAndRecordDraftCloudAsync(decoder, model, request, cancellation)).Replacement;
         foreach (DraftTab tab in draftTabs)
         {
+            tab.Session.AutoQueue.Clear();
             foreach (var review in tab.Session.Reviews)
             {
                 var running = review.Request;
@@ -561,6 +625,7 @@ public sealed partial class TypingWindow
                 running?.Cancel();
             }
             tab.Replies.Clear();
+            tab.Session.Reviews.RemoveAll(item => item.Automatic && item.BeforeEdit == null);
         }
         draftCloudSetting = null;
         QueueDraftChrome();
@@ -598,7 +663,7 @@ public sealed partial class TypingWindow
             ClientSize = new Size(Math.Min(Px(590), available.Width - Px(28)), Math.Min(Px(421), available.Height - Px(42))),
             MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false
         };
-        dialog.Shown += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
+        dialog.HandleCreated += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
         using var headingFont = new Font(Font, FontStyle.Bold);
         using var detailFont = new Font(Font.FontFamily, Font.Size * 0.9f, FontStyle.Regular, Font.Unit);
         var content = new TableLayoutPanel
@@ -637,20 +702,50 @@ public sealed partial class TypingWindow
         parametersTab.Margin = new Padding(Px(5), 0, 0, 0);
         pages.Controls.Add(connectionTab);
         pages.Controls.Add(parametersTab);
+        var autoTab = Button("自动校对", DraftSettingsButtonStyle.Subtle, 94, 32);
+        autoTab.Margin = new Padding(Px(5), 0, 0, 0);
+        groups.Controls.Add(autoTab);
+        var batchTab = Button("分批设置", DraftSettingsButtonStyle.Subtle, 88, 32);
+        var autoModelTab = Button("校对模型", DraftSettingsButtonStyle.Subtle, 88, 32);
+        autoModelTab.Margin = new Padding(Px(5), 0, 0, 0);
+        pages.Controls.Add(batchTab);
+        pages.Controls.Add(autoModelTab);
         header.Controls.Add(pages, 1, 0);
         using var connectionPage = Page();
         using var parametersPage = Page();
+        using var autoPage = Page();
+        using var autoModelPage = Page();
         var pageHost = new Panel { AutoScroll = true };
-        content.Controls.Add(new DraftScrollFrame(pageHost) { Dock = DockStyle.Fill, Margin = Padding.Empty }, 0, 1);
+        content.Controls.Add(new DraftScrollFrame(pageHost, horizontal: true) { Dock = DockStyle.Fill, Margin = Padding.Empty }, 0, 1);
         pageHost.Controls.Add(connectionPage);
         pageHost.Controls.Add(parametersPage);
+        pageHost.Controls.Add(autoPage);
+        pageHost.Controls.Add(autoModelPage);
+        bool showIndependentFields = DraftAutoOptions.Model?.ShareConnection == false;
         connectionTab.Click += (_, _) => ShowPage(false);
         parametersTab.Click += (_, _) => ShowPage(true);
-        void ShowPage(bool parameters)
+        batchTab.Click += (_, _) => ShowPage(false, true);
+        autoModelTab.Click += (_, _) => ShowPage(false, true, true);
+        void FitModelDialog(bool expanded)
+        {
+            int height = Math.Min(Px(expanded ? 542 : 421), available.Height - Px(42));
+            if (dialog.ClientSize.Height == height) return;
+            dialog.ClientSize = new Size(dialog.ClientSize.Width, height);
+            if (dialog.Visible && dialog.Bottom > available.Bottom)
+                dialog.Top = Math.Max(available.Top, available.Bottom - dialog.Height);
+        }
+        void ShowPage(bool parameters, bool automatic = false, bool modelPage = false)
         {
             parameters &= !candidate;
-            connectionTab.Selected = connectionPage.Visible = !parameters;
+            automatic &= !candidate;
+            connectionTab.Selected = connectionPage.Visible = !parameters && !automatic;
             parametersTab.Selected = parametersPage.Visible = parameters;
+            reviewPurpose.Selected = !candidate && !automatic;
+            connectionTab.Visible = parametersTab.Visible = !automatic;
+            batchTab.Visible = autoModelTab.Visible = autoTab.Selected = automatic;
+            batchTab.Selected = autoPage.Visible = automatic && !modelPage;
+            autoModelTab.Selected = autoModelPage.Visible = automatic && modelPage;
+            FitModelDialog(autoModelTab.Selected && showIndependentFields);
             pageHost.AutoScrollPosition = Point.Empty;
         }
 
@@ -734,26 +829,179 @@ public sealed partial class TypingWindow
         mode.SetOptions(modes.Select(item => item.Label).ToArray(),
             Math.Max(0, Array.FindIndex(modes, item => item.Id == current.ReasoningProvider)));
         var effort = new DraftSettingsChoice(this) { AccessibleName = "推理选项" };
-        var queryEfforts = new LinkLabel
-        {
-            Text = "查询档位", AutoSize = true, Visible = false, TabStop = true, Font = detailFont, Anchor = AnchorStyles.Left,
-            Margin = new Padding(Px(9), 0, 0, 0),
-            LinkColor = highContrast ? SystemColors.HotTrack : palette.CloudAccent,
-            ActiveLinkColor = highContrast ? SystemColors.HotTrack : palette.CloudAccent
-        };
+        var queryEfforts = Button("查询档位", DraftSettingsButtonStyle.Subtle, 92, 32);
+        queryEfforts.Visible = false;
+        queryEfforts.Font = detailFont;
+        queryEfforts.Anchor = AnchorStyles.Left;
+        queryEfforts.Margin = new Padding(Px(9), 0, 0, 0);
         (string Id, string Label)[] effortOptions = Array.Empty<(string, string)>();
         string preferredEffort = current.ReasoningEffort;
 
         FullRow(parametersPage, PageTitle("推理"), 0);
         Row(parametersPage, 1, mode.AccessibleName, CompactField(ChoiceSurface(mode), 65));
         Row(parametersPage, 2, effort.AccessibleName, CompactField(ChoiceSurface(effort), 65, queryEfforts));
-        var contextTitle = PageTitle("上下文");
+        var contextTitle = PageTitle("手动改句上下文");
         contextTitle.Margin = new Padding(0, Px(9), 0, Px(9));
         FullRow(parametersPage, contextTitle, 3);
         var before = ContextLength("前文字符数", current.ContextBefore);
         var after = ContextLength("后文字符数", current.ContextAfter);
         Row(parametersPage, 4, before.AccessibleName, CompactField(InputSurface(before, "字"), 37));
         Row(parametersPage, 5, after.AccessibleName, CompactField(InputSurface(after, "字"), 37));
+
+        var originalAuto = DraftAutoOptions;
+        var autoEnable = AutoSwitch("自动校对新输入", originalAuto.Enabled);
+        var protect = AutoSwitch("保护手选和形码", originalAuto.ProtectSelections);
+        var autoSwitches = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, Margin = Padding.Empty };
+        autoSwitches.Controls.AddRange(new Control[] { autoEnable, protect });
+        FullRow(autoPage, autoSwitches, 0);
+        var minBatch = AutoNumber("分批起点", originalAuto.Minimum, "字", "达到后，等下一句开始再送出", 1);
+        var maxBatch = AutoNumber("每批上限", originalAuto.Maximum, "字", "优先在标点处分批", 2);
+        var idle = AutoNumber("停顿送出", originalAuto.PauseSeconds, "秒", "不足起点的尾句也会送出", 3);
+        var autoBefore = AutoNumber("自动前文", originalAuto.Before, "字", "最多 12000 字", 4);
+        var autoAfter = AutoNumber("自动后文", originalAuto.After, "字", "只取已经写好的内容", 5);
+        var disclosure = Caption("开启后，原文、拼音和上下文会发送到校对模型。同音修改直接写入正文。", detailFont, secondary);
+        disclosure.MaximumSize = new Size(Px(509), 0);
+        FullRow(autoPage, disclosure, 6);
+
+        var previousModel = originalAuto.Model;
+        var routing = new DraftSettingsChoice(this) { AccessibleName = "模型选择" };
+        routing.SetOptions(new[] { "沿用手动改句模型", "共用接口和密钥，单独选模型", "独立接口和密钥" },
+            previousModel == null ? 0 : previousModel.ShareConnection ? 1 : 2);
+        Row(autoModelPage, 0, routing.AccessibleName, ChoiceSurface(routing));
+        var alternateEndpoint = NewTextBox("校对接口", previousModel?.Endpoint, "https://…/v1/chat/completions");
+        var alternateName = NewTextBox("校对模型名", previousModel?.Model, "输入服务中的模型名称");
+        var alternateKey = NewTextBox("校对密钥", "", "接口需要时填写");
+        alternateKey.UseSystemPasswordChar = true;
+        var autoMode = new DraftSettingsChoice(this) { AccessibleName = "校对接口类型" };
+        autoMode.SetOptions(modes.Select(item => item.Label).ToArray(),
+            Math.Max(0, Array.FindIndex(modes, item => item.Id == previousModel?.ReasoningProvider)));
+        var autoEffort = new DraftSettingsChoice(this) { AccessibleName = "校对推理档位" };
+        var autoPresets = DraftConnectionPresets(false);
+        var autoPreset = new DraftSettingsChoice(this) { AccessibleName = "校对连接预设" };
+        autoPreset.SetOptions(autoPresets.Select(entry => entry.Label).ToArray(), 0);
+        var autoRemember = AutoSwitch("记住密钥", previousModel?.ProtectedKey != null || draftAutoKey.Length == 0);
+        var autoClear = AutoSwitch("清除已有密钥", false);
+        var autoKeyOptions = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Margin = Padding.Empty };
+        autoKeyOptions.Controls.AddRange(new Control[] { autoRemember, autoClear });
+        Row(autoModelPage, 1, "连接预设", ChoiceSurface(autoPreset));
+        Row(autoModelPage, 2, "接口地址", InputSurface(alternateEndpoint));
+        Row(autoModelPage, 3, "模型名称", InputSurface(alternateName));
+        Row(autoModelPage, 4, "接口类型", CompactField(ChoiceSurface(autoMode), 77));
+        Row(autoModelPage, 5, "推理档位", CompactField(ChoiceSurface(autoEffort), 77));
+        Row(autoModelPage, 6, "API 密钥", InputSurface(alternateKey));
+        autoModelPage.Controls.Add(autoKeyOptions, 1, 7);
+        var autoNote = Caption("", detailFont, secondary);
+        autoNote.MaximumSize = new Size(Px(509), 0);
+        FullRow(autoModelPage, autoNote, 8);
+        string autoPreferred = previousModel?.ReasoningEffort;
+        (string Id, string Label)[] autoLevels = Array.Empty<(string, string)>();
+        autoEffort.SelectionChangeCommitted += (_, _) => autoPreferred = autoLevels[autoEffort.SelectedIndex].Id;
+        bool SameAlternate() => previousModel is { ShareConnection: false } &&
+            SameCloudEndpoint(alternateEndpoint.Text.Trim(), previousModel.Endpoint);
+
+        void RefreshAutoModel()
+        {
+            bool own = routing.SelectedIndex == 2;
+            bool shared = routing.SelectedIndex == 1;
+            showIndependentFields = own;
+            FitModelDialog(autoModelTab.Selected && own);
+            autoModelPage.SuspendLayout();
+            foreach (Control control in autoModelPage.Controls)
+            {
+                int row = autoModelPage.GetRow(control);
+                control.Visible = row is 0 or 8 || own || shared && row is 3 or 5;
+            }
+            autoPreset.SelectedIndex = DraftConnectionPresetIndex(autoPresets, alternateEndpoint.Text);
+            bool hasKey = SameAlternate() && (draftAutoKey.Length > 0 || previousModel?.ProtectedKey != null);
+            autoClear.Visible = hasKey;
+            alternateKey.ReadOnly = hasKey && autoClear.Checked;
+            alternateKey.PlaceholderText = alternateKey.ReadOnly ? "保存时清除密钥" :
+                hasKey ? "留空沿用已有校对密钥" : "接口需要时填写";
+            var profile = TrialCloudReasoning.Resolve(own ? modes[autoMode.SelectedIndex].Id : CurrentMode(),
+                own ? alternateEndpoint.Text : endpoint.Text, alternateName.Text);
+            autoLevels = profile.Options.ToArray();
+            autoEffort.SetOptions(autoLevels.Select(level => level.Label).ToArray(),
+                Math.Max(0, Array.FindIndex(autoLevels, level => level.Id == profile.NormalizeSavedEffort(autoPreferred))));
+            autoEffort.Enabled = autoLevels.Length > 1;
+            autoNote.Text = own ? "仅自动校对使用此连接。失败时跳过本批，不切换到手动模型。" :
+                shared ? "沿用手动改句的接口地址、接口类型和密钥，可单独设置模型和推理档位。" :
+                "自动校对和手动改句使用同一模型。自动校对的前后文长度在「分批设置」中调整。";
+            autoModelPage.ResumeLayout(true);
+        }
+
+        autoPreset.SelectionChangeCommitted += (_, _) =>
+        {
+            if (autoPreset.SelectedIndex == 0) { alternateEndpoint.Focus(); return; }
+            string address = autoPresets[autoPreset.SelectedIndex].Address;
+            if (SameCloudEndpoint(alternateEndpoint.Text, address)) return;
+            autoMode.SelectedIndex = 0;
+            alternateEndpoint.Text = address;
+            alternateName.Clear();
+            alternateName.Focus();
+        };
+        alternateEndpoint.TextChanged += (_, _) =>
+        {
+            alternateKey.Clear();
+            autoClear.Checked = false;
+            RefreshAutoModel();
+        };
+        alternateName.TextChanged += (_, _) => RefreshAutoModel();
+        routing.SelectedIndexChanged += (_, _) => RefreshAutoModel();
+        autoMode.SelectedIndexChanged += (_, _) => RefreshAutoModel();
+        autoClear.CheckedChanged += (_, _) => RefreshAutoModel();
+
+        (AutoModelOptions Options, string Key) ReadAutoModel(bool persist)
+        {
+            if (routing.SelectedIndex == 0) return (null, "");
+            bool own = routing.SelectedIndex == 2;
+            string address = own ? alternateEndpoint.Text.Trim() : null;
+            string name = alternateName.Text.Trim();
+            string level = autoLevels[autoEffort.SelectedIndex].Id;
+            if (!own) return (new AutoModelOptions(true, name, level), "");
+            string typed = alternateKey.Text.Trim();
+            string session = SameAlternate() && autoClear.Checked ? "" :
+                typed.Length > 0 ? typed : SameAlternate() ? draftAutoKey : "";
+            string provider = modes[autoMode.SelectedIndex].Id;
+            if (TrialCloudDecoder.FromSettings(address, name, session, level, provider) == null)
+                throw new InvalidOperationException("请填写自动校对的接口和模型名称。");
+            string secret = null;
+            if (persist && autoRemember.Checked && session.Length > 0)
+                secret = SameAlternate() && session == draftAutoKey && previousModel?.ProtectedKey != null
+                    ? previousModel.ProtectedKey : ProtectDraftCloudKey(address, session);
+            return (new AutoModelOptions(false, name, level, address, secret, provider), session);
+        }
+
+        DraftModelSwitch AutoSwitch(string label, bool value) => new()
+        {
+            Text = label, AccessibleName = label, Cloud = true, AutoSize = true, Checked = value,
+            Margin = new Padding(0, 0, Px(20), Px(10)), Cursor = Cursors.Hand
+        };
+        TextBox AutoNumber(string label, int value, string unit, string tip, int row)
+        {
+            var input = ContextLength(label, value);
+            var note = Caption(tip, detailFont, secondary);
+            note.Margin = new Padding(Px(12), 0, 0, 0);
+            Row(autoPage, row, label, CompactField(InputSurface(input, unit), 32, note));
+            return input;
+        }
+        AutoReviewOptions ReadAutoOptions()
+        {
+            try
+            {
+                int Number(TextBox input) => ReadContextLength(input.Text, input.AccessibleName);
+                var options = new AutoReviewOptions(autoEnable.Checked, Number(minBatch), Number(maxBatch),
+                    Number(idle), Number(autoBefore), Number(autoAfter), protect.Checked);
+                if (!options.Valid)
+                    throw new InvalidOperationException("分批起点和上限须为 2 到 1500 字，起点不能超过上限。停顿须为 1 到 120 秒。");
+                return options;
+            }
+            catch (InvalidOperationException)
+            {
+                SelectPurpose(false);
+                ShowPage(false, true);
+                throw;
+            }
+        }
 
         var presets = DraftConnectionPresets(candidate);
         endpoint.TextChanged += (_, _) => UpdatePresetSelection();
@@ -837,7 +1085,8 @@ public sealed partial class TypingWindow
         var candidateFields = savedCandidateFields;
         var reviewFields = savedReviewFields;
         candidatePurpose.Click += (_, _) => SelectPurpose(true);
-        reviewPurpose.Click += (_, _) => SelectPurpose(false);
+        reviewPurpose.Click += (_, _) => { SelectPurpose(false); ShowPage(false); };
+        autoTab.Click += (_, _) => { SelectPurpose(false); RefreshAutoModel(); ShowPage(false, true); };
         reuseReviewConnection.Click += (_, _) =>
         {
             var review = PreferencesFor(false);
@@ -858,7 +1107,7 @@ public sealed partial class TypingWindow
         model.TextChanged += (_, _) => UpdateReasoningControls();
         endpoint.TextChanged += (_, _) => UpdateReasoningControls();
         effort.SelectionChangeCommitted += (_, _) => preferredEffort = CurrentEffort();
-        queryEfforts.LinkClicked += async (_, _) =>
+        queryEfforts.Click += async (_, _) =>
         {
             int revision = settingsRevision;
             catalogLoading = true;
@@ -882,17 +1131,22 @@ public sealed partial class TypingWindow
             }
         };
         ShowPurpose();
+        RefreshAutoModel();
         test.Click += async (_, _) =>
         {
             test.Enabled = false;
             save.Enabled = false;
             feedback.Text = "正在测试连接";
             bool testingCandidate = candidate;
+            bool testingAutomatic = autoTab.Selected;
             int revision = settingsRevision;
             try
             {
-                var (settings, sessionKey) = ReadSettings(testingCandidate, CaptureFields());
-                var decoder = CreateDecoder(testingCandidate, settings, sessionKey) ??
+                var (settings, sessionKey) = testingAutomatic && routing.SelectedIndex == 2
+                    ? (new DraftCloudPreferences("", ""), "") : ReadSettings(testingCandidate, CaptureFields());
+                var routingTest = testingAutomatic ? ReadAutoModel(false) : default;
+                var decoder = (routingTest.Options == null ? CreateDecoder(testingCandidate, settings, sessionKey) :
+                    CreateAutoDecoder(routingTest.Options, settings, sessionKey, routingTest.Key)) ??
                     throw new InvalidOperationException("请先填写接口地址和模型名。");
                 var clock = Stopwatch.StartNew();
                 string status;
@@ -928,9 +1182,31 @@ public sealed partial class TypingWindow
             {
                 var changes = new List<(bool Candidate, DraftCloudPreferences Preferences, string Key, TrialCloudDecoder Decoder)>();
                 bool launcherChanged = launcher != savedLauncher;
+                var autoOptions = ReadAutoOptions();
+                string newAutoKey;
+                try
+                {
+                    var connection = ReadAutoModel(true);
+                    autoOptions = autoOptions with { Model = connection.Options };
+                    newAutoKey = connection.Key;
+                    if (connection.Options != null)
+                    {
+                        var (manual, manualKey) = ReadSettings(false, reviewFields);
+                        CreateAutoDecoder(connection.Options, manual, manualKey, newAutoKey);
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                    SelectPurpose(false);
+                    RefreshAutoModel();
+                    ShowPage(false, true, true);
+                    throw;
+                }
                 if (candidateFields != savedCandidateFields || launcherChanged || (requestedCandidate && enableAfterSave))
                     ValidateChanges(true, candidateFields);
-                if (reviewFields != savedReviewFields || (!requestedCandidate && enableAfterSave)) ValidateChanges(false, reviewFields);
+                if (reviewFields != savedReviewFields || (!requestedCandidate && enableAfterSave) ||
+                    autoOptions != originalAuto || newAutoKey != draftAutoKey)
+                    ValidateChanges(false, reviewFields);
                 foreach (var change in changes)
                 {
                     SaveDraftModelPreferences(PathFor(change.Candidate), change.Preferences);
@@ -951,8 +1227,9 @@ public sealed partial class TypingWindow
                         savedReviewFields = reviewFields;
                         draftCloudPreferences = change.Preferences;
                         draftCloudKey = change.Key;
+                        draftAutoKey = newAutoKey;
                         draftCloudKeyUnavailable = false;
-                        ApplyDraftCloudSettings(change.Preferences.Enabled == true ? change.Decoder : null);
+                        ApplyDraftCloudSettings(change.Preferences.Enabled == true ? change.Decoder : null, change.Preferences.Enabled == true);
                         foreach (var window in OtherDraftWindows) window.LoadDraftCloudSettings();
                     }
                 }
@@ -964,9 +1241,13 @@ public sealed partial class TypingWindow
                     {
                         var (settings, keyValue) = ReadSettings(forCandidate, fields);
                         var decoder = CreateDecoder(forCandidate, settings, keyValue);
-                        if (decoder == null && enableAfterSave && forCandidate == requestedCandidate)
+                        bool automatic = !forCandidate && autoOptions.Enabled;
+                        bool standalone = automatic && autoOptions.Model?.ShareConnection == false;
+                        if (decoder == null && !standalone && (enableAfterSave && forCandidate == requestedCandidate || automatic))
                             throw new InvalidOperationException("请先填写接口地址和模型名。");
-                        bool? enabled = forCandidate ? null : decoder != null && (enableAfterSave && !requestedCandidate || draftDecoder != null);
+                        if (!forCandidate) settings = settings with { AutoReview = autoOptions };
+                        bool? enabled = forCandidate ? null : (decoder != null || standalone) && (enableAfterSave && !requestedCandidate ||
+                            ReviewRunning || automatic && !originalAuto.Enabled);
                         string protectedKey = decoder != null && !settings.UseEnvironmentKey && fields.RememberKey && keyValue.Length > 0
                             ? ProtectDraftCloudKey(settings.Endpoint, keyValue) : null;
                         LocalServiceLaunch launch = null;
@@ -1119,7 +1400,7 @@ public sealed partial class TypingWindow
                 AutoScaleMode = AutoScaleMode.None, MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false,
                 ClientSize = new Size(Math.Min(Px(555), available.Width - Px(24)), Math.Min(Px(260), available.Height - Px(38)))
             };
-            editor.Shown += (_, _) => ApplyDraftCaptionColors(editor.Handle);
+            editor.HandleCreated += (_, _) => ApplyDraftCaptionColors(editor.Handle);
             var layout = new TableLayoutPanel
             {
                 ColumnCount = 1, RowCount = 3, Dock = DockStyle.Fill, Margin = Padding.Empty
@@ -1129,7 +1410,7 @@ public sealed partial class TypingWindow
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             editor.Controls.Add(layout);
             var scroll = new Panel { AutoScroll = true };
-            layout.Controls.Add(new DraftScrollFrame(scroll) { Dock = DockStyle.Fill, Margin = Padding.Empty }, 0, 0);
+            layout.Controls.Add(new DraftScrollFrame(scroll, horizontal: true) { Dock = DockStyle.Fill, Margin = Padding.Empty }, 0, 0);
             var fields = Page();
             scroll.Controls.Add(fields);
 
@@ -1141,9 +1422,9 @@ public sealed partial class TypingWindow
             var browseWorking = Button("浏览…", DraftSettingsButtonStyle.Outline, 66, 36, cloud: false);
             browseProgram.AccessibleName = "浏览启动程序";
             browseWorking.AccessibleName = "浏览工作目录";
-            Row(fields, 0, program.AccessibleName, WithBrowse(InputSurface(program), browseProgram));
-            Row(fields, 1, arguments.AccessibleName, InputSurface(arguments));
-            Row(fields, 2, working.AccessibleName, WithBrowse(InputSurface(working), browseWorking));
+            Row(fields, 0, program.AccessibleName, WithBrowse(DraftFieldSurface(program), browseProgram));
+            Row(fields, 1, arguments.AccessibleName, DraftFieldSurface(arguments));
+            Row(fields, 2, working.AccessibleName, WithBrowse(DraftFieldSurface(working), browseWorking));
 
             browseProgram.Click += (_, _) =>
             {
@@ -1371,40 +1652,8 @@ public sealed partial class TypingWindow
             return choice;
         }
 
-        Control InputSurface(TextBox input, string unit = null)
-        {
-            int height = Px(36);
-            var surface = new Panel
-            {
-                Padding = new Padding(Px(11), 0, Px(unit == null ? 11 : 33), 0), Height = height,
-                Margin = Padding.Empty, Dock = DockStyle.Top
-            };
-            surface.Controls.Add(input);
-            surface.Layout += (_, _) =>
-            {
-                int top = Math.Max(0, (surface.Height - input.PreferredHeight) / 2);
-                if (surface.Padding.Top != top)
-                    surface.Padding = new Padding(surface.Padding.Left, top, surface.Padding.Right, 0);
-            };
-            input.Enter += (_, _) => surface.Invalidate();
-            input.Leave += (_, _) => surface.Invalidate();
-            surface.Click += (_, _) => input.Focus();
-            surface.Paint += (_, e) =>
-            {
-                if (surface.Width < 2 || surface.Height < 2) return;
-                using var fill = new SolidBrush(fieldPaper);
-                using var border = new Pen(highContrast ? rule : input.Focused ? palette.CloudAccent : palette.Rule);
-                using var shape = DraftChromeShape(new RectangleF(0.5f, 0.5f, surface.Width - 1, surface.Height - 1), Px(7));
-                e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                e.Graphics.FillPath(fill, shape);
-                e.Graphics.DrawPath(border, shape);
-                if (unit != null)
-                    TextRenderer.DrawText(e.Graphics, unit, detailFont,
-                        new Rectangle(surface.Width - Px(30), 0, Px(26), surface.Height), secondary,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.HorizontalCenter | TextFormatFlags.NoPadding);
-            };
-            return surface;
-        }
+        Control InputSurface(TextBox input, string unit = null) =>
+            DraftFieldSurface(input, cloud: true, unit: unit, unitFont: detailFont);
     }
 
     private static string FormatDraftLaunchArguments(string[] arguments) =>
@@ -1546,6 +1795,43 @@ public sealed partial class TypingWindow
         }
     }
 
+    private static void VerifyAutoReviewProtocol()
+    {
+        var queue = new DraftAutoQueue();
+        const string sample = "甲乙。丙丁戊己庚辛壬";
+        queue.Add(0, sample.Length, 100);
+        Require(queue.Take(sample, 3, 5, 3, 100, out var first) && first == (0, 3) &&
+            queue.Take(sample, 3, 5, 3, 100, out var second) && second == (3, 5), "自动批次超长或拆错分句");
+        queue.Edit(0, 0, 1);
+        Require(queue.Take("一" + sample, 3, 5, 3, 3200, out var tail) && tail == (9, 2), "待校对范围没有随正文移动");
+        var prefs = new DraftCloudPreferences("http://localhost:1234", "test", AutoReview: new AutoReviewOptions(true, 13, 91, 5));
+        Require(JsonSerializer.Deserialize<DraftCloudPreferences>(JsonSerializer.Serialize(prefs)) == prefs &&
+            JsonSerializer.Deserialize<DraftCloudPreferences>("{}").AutoReview == null, "自动设置存取或旧版兼容失败");
+        string document = new string('前', 850) + new string('后', 95);
+        var early = AutoBefore(document, 850, 1000, 150);
+        var later = AutoBefore(document, 940, 1000, 150);
+        Require(early.Stable > 0 && early.Text[..early.Stable] == later.Text[..later.Stable], "自动校对前缀无法复用");
+        var request = new TrialCloudRequest("甲乙丙。", new[] { "jia", "yi", "bing" }, later.Text, "后文")
+        {
+            Automatic = true, StableBeforeLength = later.Stable, ProtectedOffsets = new[] { 2 }, CodeOffsets = new[] { 0, 1, 2 }
+        };
+        using var client = new HttpClient(new DraftCloudTestTransport((message, payload) =>
+        {
+            var messages = payload.GetProperty("messages");
+            var data = messages[4].GetProperty("content").GetString();
+            Require(payload.GetProperty("prompt_cache_options").GetProperty("mode").GetString() == "explicit" &&
+                messages[1].GetProperty("content")[0].TryGetProperty("prompt_cache_breakpoint", out _) &&
+                messages[2].GetProperty("content").GetString().Contains("recent") &&
+                messages[3].GetProperty("content").GetString().Contains("后文") &&
+                data.Contains("甲乙丙。") && data.Contains("protected_offsets"), "自动模式没有单独复用稳定前文或丢失原文");
+        }, """
+            {"choices":[{"finish_reason":"stop","message":{"content":"{\"edits\":[{\"offset\":0,\"from\":\"甲\",\"to\":\"假\"},{\"offset\":2,\"from\":\"丙\",\"to\":\"饼\"}]}"}}]}
+            """));
+        var decoder = new TrialCloudDecoder(new Uri("https://api.openai.com/v1/chat/completions"), "gpt-6.2-sol", "test", client);
+        Require(decoder.DecodeAsync(request, CancellationToken.None).GetAwaiter().GetResult() == "假乙丙。",
+            "单字自动校对或锁定位置检查失败");
+    }
+
     // A connection check must never reach a generator or expose the reply.
     private sealed class ProbeFixture(HttpMethod method, Uri target, string key) : HttpMessageHandler
     {
@@ -1611,7 +1897,7 @@ public sealed partial class TypingWindow
             """));
         var claude = new TrialCloudDecoder(new Uri(claudeUrl), "fixture-claude", key, claudeTransport);
         var result = claude.DecodeWithUsageAsync(sample, CancellationToken.None).GetAwaiter().GetResult();
-        require(result is { Replacement: "甲乙丙量。", InputTokens: 29, OutputTokens: 9, CachedInputTokens: 11 }, "Claude 结果或用量读取失败");
+        require(result is { Replacement: "甲乙丙量。", InputTokens: 29, OutputTokens: 9, CachedInputTokens: 11, CacheWriteTokens: 5 }, "Claude 结果或用量读取失败");
 
         const string kimiUrl = "https://api.moonshot.cn/v1/chat/completions";
         using var compatibleTransport = new HttpClient(new DraftCloudTestTransport((request, body) =>

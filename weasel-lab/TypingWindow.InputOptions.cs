@@ -223,12 +223,12 @@ public sealed partial class TypingWindow
             };
             var triggers = new TextBox
             {
-                AccessibleName = keyLabel, Anchor = AnchorStyles.Left | AnchorStyles.Right, MaxLength = length,
-                BackColor = TrialDocumentEditor.Chrome, ForeColor = TrialDocumentEditor.Ink,
-                TextAlign = HorizontalAlignment.Center, Margin = new Padding(0, 0, 0, px(6))
+                AccessibleName = keyLabel, MaxLength = length, TextAlign = HorizontalAlignment.Center
             };
+            var field = DraftFieldSurface(triggers, height: 26);
+            field.Margin = new Padding(0, 0, 0, px(6));
             settings.Controls.Add(toggle, 0, row);
-            settings.Controls.Add(triggers, 1, row);
+            settings.Controls.Add(field, 1, row);
             return (toggle, triggers);
         }
 

@@ -133,7 +133,12 @@ public sealed partial class TypingWindow
             ShowImageMargin = false, Renderer = new DraftPopupRenderer(this, cloud)
         };
         StyleDraftDropDown(menu);
-        menu.Opening += (_, _) => SizeDraftContextMenu(menu, minimumWidth?.Invoke() ?? 0);
+        menu.Opening += (_, _) =>
+        {
+            menu.BackColor = cloud ? DraftPalette.Current.CloudPaper : DraftPopupPaper;
+            menu.ForeColor = TrialDocumentEditor.Ink;
+            SizeDraftContextMenu(menu, minimumWidth?.Invoke() ?? 0);
+        };
         return menu;
     }
 
@@ -1038,27 +1043,43 @@ public sealed partial class TypingWindow
         }
     }
 
+    private Form CreateDraftLinkDialog(out TextBox field)
+    {
+        int Px(int units) => DraftPopupPixels(units);
+        var dialog = new Form
+        {
+            Text = "插入链接", StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, AutoScaleMode = AutoScaleMode.None,
+            ClientSize = new Size(Px(385), Px(112)), Font = Font,
+            BackColor = TrialDocumentEditor.Paper, ForeColor = TrialDocumentEditor.Ink
+        };
+        dialog.HandleCreated += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
+        field = new TextBox { PlaceholderText = "https://", AccessibleName = "链接地址" };
+        var surface = DraftFieldSurface(field);
+        surface.Dock = DockStyle.None;
+        surface.SetBounds(Px(16), Px(14), Px(353), Px(36));
+        var ok = new DraftSettingsButton
+        {
+            Text = "插入", VisualStyle = DraftSettingsButtonStyle.Primary,
+            Left = Px(293), Top = Px(64), Size = new Size(Px(76), Px(34)), DialogResult = DialogResult.OK
+        };
+        var cancel = new DraftSettingsButton
+        {
+            Text = "取消", Left = Px(209), Top = Px(64), Size = new Size(Px(76), Px(34)), DialogResult = DialogResult.Cancel
+        };
+        dialog.Controls.AddRange(new Control[] { surface, cancel, ok });
+        dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
+        dialog.ActiveControl = field;
+        return dialog;
+    }
+
     private void InsertDraftLink()
     {
         if (!GetInlineSelection(out int start, out string text)) return;
         var bodies = DraftInlineBodies(start, text.Length);
         if (bodies.Count == 0) return;
-        int Px(int units) => DraftPopupPixels(units);
-        using var dialog = new Form
-        {
-            Text = "插入链接", StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, AutoScaleMode = AutoScaleMode.None,
-            ClientSize = new Size(Px(385), Px(106)), Font = Font
-        };
-        var field = new TextBox
-        {
-            Left = Px(14), Top = Px(14), Width = Px(355), PlaceholderText = "https://", AccessibleName = "链接地址"
-        };
-        var ok = new Button { Text = "插入", Left = Px(209), Top = Px(55), Size = new Size(Px(76), Px(26)), DialogResult = DialogResult.OK };
-        var cancel = new Button { Text = "取消", Left = Px(293), Top = Px(55), Size = new Size(Px(76), Px(26)), DialogResult = DialogResult.Cancel };
-        dialog.Controls.AddRange(new Control[] { field, ok, cancel });
-        dialog.AcceptButton = ok;
-        dialog.CancelButton = cancel;
+        using var dialog = CreateDraftLinkDialog(out var field);
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
         if (!Uri.TryCreate(field.Text.Trim(), UriKind.Absolute, out Uri target) || target.Scheme is not ("https" or "http" or "mailto"))
         {

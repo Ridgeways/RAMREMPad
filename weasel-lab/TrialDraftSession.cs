@@ -25,6 +25,7 @@ internal sealed class TrialDraftSession : IDisposable
 
     internal sealed class Review
     {
+        public bool Automatic;
         public int Start;
         public int Length;
         public bool Stale;
@@ -51,6 +52,7 @@ internal sealed class TrialDraftSession : IDisposable
     internal IReadOnlyList<DraftCodeBlock> CodeBlocks { get; private set; } = Array.Empty<DraftCodeBlock>();
     public HashSet<long> Selected { get; } = new();
     public List<Review> Reviews { get; } = new();
+    internal DraftAutoQueue AutoQueue { get; } = new();
 
     public void Update(string text, int editStart = -1, int removed = -1, Review applying = null,
         IReadOnlyDictionary<long, int> paragraphPositions = null)
@@ -71,6 +73,7 @@ internal sealed class TrialDraftSession : IDisposable
 
         int oldEnd = editStart + removed;
         int delta = inserted - removed;
+        AutoQueue.Edit(editStart, removed, inserted);
         for (int i = codes.Count - 1; i >= 0; i--)
         {
             Code code = codes[i];
@@ -97,6 +100,7 @@ internal sealed class TrialDraftSession : IDisposable
             review.Start = from;
             review.Length = to - from;
             review.Stale = true;
+            if (review.Automatic) review.Request?.Cancel();
             review.Highlights.Clear();
             review.BeforeEdit = null;
             review.BeforeEditCodes = null;

@@ -9,6 +9,27 @@ internal sealed class DraftToolTip : ToolTip
     private const int ClassGlobal = 0x00004000, ClassDropShadow = 0x00020000;
     private static readonly Lazy<bool> Registered = new(RegisterTooltipClass);
 
+    public DraftToolTip()
+    {
+        // Keep native timing, text measurement and screen placement. Read the
+        // palette on every draw so existing hints follow live theme changes.
+        OwnerDraw = true;
+        Draw += (_, e) =>
+        {
+            var theme = DraftPalette.Current;
+            bool contrast = SystemInformation.HighContrast;
+            var ink = contrast ? SystemColors.InfoText : theme.Ink;
+            e.Graphics.Clear(contrast ? SystemColors.Info : theme.PopupPaper);
+            ControlPaint.DrawBorder(e.Graphics, e.Bounds, contrast ? ink : theme.PopupEdge, ButtonBorderStyle.Solid);
+            var bounds = Rectangle.Inflate(e.Bounds, -2, -2);
+            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            const TextFormatFlags flags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.WordBreak;
+            var size = TextRenderer.MeasureText(e.Graphics, e.ToolTipText, e.Font, bounds.Size, flags);
+            bounds.Offset(Math.Max(0, (bounds.Width - size.Width) / 2), Math.Max(0, (bounds.Height - size.Height) / 2));
+            TextRenderer.DrawText(e.Graphics, e.ToolTipText, e.Font, bounds, ink, flags);
+        };
+    }
+
     protected override CreateParams CreateParams
     {
         get

@@ -31,6 +31,14 @@ public sealed partial class TypingWindow
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool RedrawWindow(IntPtr window, IntPtr rectangle, IntPtr region, uint flags);
 
+    private void RedrawDraftSurface(IntPtr surface)
+    {
+        const uint invalidate = 0x0001, erase = 0x0004, allChildren = 0x0080, updateNow = 0x0100;
+        if (RedrawWindow(surface, IntPtr.Zero, IntPtr.Zero, invalidate | erase | allChildren | updateNow))
+            draftChrome.CancelPendingBodyRepaint();
+        else Refresh();
+    }
+
     [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     private static extern int GetDraftWindowStyle(IntPtr window, int index);
 
@@ -100,12 +108,7 @@ public sealed partial class TypingWindow
         {
             if (compose && rows.IsHandleCreated && rows.Handle == surface)
             {
-                const uint invalidate = 0x0001, erase = 0x0004, allChildren = 0x0080, updateNow = 0x0100;
-                try
-                {
-                    if (RedrawWindow(surface, IntPtr.Zero, IntPtr.Zero, invalidate | erase | allChildren | updateNow))
-                        draftChrome.CancelPendingBodyRepaint();
-                }
+                try { RedrawDraftSurface(surface); }
                 finally { SetDraftWindowStyle(surface, extendedStyle, style); }
             }
         }

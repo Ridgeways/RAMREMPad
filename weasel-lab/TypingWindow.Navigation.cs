@@ -64,6 +64,7 @@ public sealed partial class TypingWindow
             BorderStyle = BorderStyle.None, Margin = Padding.Empty,
             AccessibleName = "查找正文", ImeMode = ImeMode.On
         };
+        BindDraftEditMenu(draftSearch);
         draftSearchHint = new Label
         {
             Text = "查找正文", TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent,

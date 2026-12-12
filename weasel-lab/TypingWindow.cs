@@ -259,6 +259,7 @@ public sealed partial class TypingWindow : Form
             FlushConfirmation();
         SendIfDue();
         ApplyDraftReplies();
+        if (draft != null && !draft.AutoQueue.Empty && Enabled) PumpAutoReview(Environment.TickCount64);
     }
 
     private bool DispatchEditorCharacter(char key) => DraftEditor.DispatchCharacter(key);
@@ -384,6 +385,8 @@ public sealed partial class TypingWindow : Form
         finally { writingEditor = false; }
         UpdateDraftDocument(start, replaced);
         draft?.RecordCommit(start, text, keys, choice, preedit, lab.CurrentInputScheme);
+        if (draft != null && DraftAutoOptions.Enabled && AutoDecoder != null)
+            TrackAutoCommit(start, text, keys, choice);
         if (editor is TrialDocumentEditor document) document.RevealWritingCaret();
     }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
@@ -13,12 +14,13 @@ public sealed partial class TypingWindow
         DraftThemeSettings Theme = null, int UiZoom = DraftZoomDefault, double? NavigationFraction = null, bool AutoSave = true,
         Keys CloudReviewShortcut = DefaultCloudReviewShortcut, Keys CloudUndoShortcut = DefaultCloudUndoShortcut,
         Dictionary<string, DraftInputOptions> InputOptions = null, DraftWindowPlacement WindowPlacement = null,
-        Keys? CloudApplyShortcut = null);
+        Keys? CloudApplyShortcut = null, bool ReopenFiles = true);
 
     private string draftPreferencesPath;
     private Timer draftLayoutSaveTimer;
     private bool showingDraftSettings;
     private bool DraftAutoSaveEnabled { get; set; } = true;
+    private bool DraftReopenFiles { get; set; } = true;
     private bool DraftUsesXiaohe => lab.CurrentInputScheme == RimeLab.XiaoheSchema;
 
     private void LoadDraftPreferences(bool includeLayout = true)
@@ -37,6 +39,7 @@ public sealed partial class TypingWindow
         if (!draftWindowPlacementInitialized)
             draftWindowPlacement = savedDraftWindowPlacement = preferences.WindowPlacement;
         DraftAutoSaveEnabled = preferences.AutoSave;
+        DraftReopenFiles = preferences.ReopenFiles;
         Keys reviewShortcut = preferences.CloudReviewShortcut;
         Keys undoShortcut = preferences.CloudUndoShortcut;
         if (reviewShortcut == undoShortcut || CloudShortcutError(reviewShortcut) != null || CloudShortcutError(undoShortcut) != null)
@@ -97,6 +100,8 @@ public sealed partial class TypingWindow
             throw;
         }
         DraftAutoSaveEnabled = preferences.AutoSave;
+        DraftReopenFiles = preferences.ReopenFiles;
+        if (!DraftReopenFiles) ClearClosedWindowFiles();
         ApplyDraftCloudShortcuts(preferences.CloudReviewShortcut, preferences.CloudUndoShortcut, applyShortcut);
         ApplyDraftInputOptions(preferences.InputOptions);
         ApplyDraftPreferences(preferences.VerticalCandidates, schemeChanged || inputChanged);
@@ -157,7 +162,8 @@ public sealed partial class TypingWindow
                 ? JsonSerializer.Deserialize<DraftPreferences>(File.ReadAllText(draftPreferencesPath)) : null;
             current ??= new DraftPreferences(lab.CurrentInputScheme, popup.VerticalLayout, CurrentDraftTheme,
                 AutoSave: DraftAutoSaveEnabled, CloudReviewShortcut: draftCloudReviewShortcut,
-                CloudUndoShortcut: draftCloudUndoShortcut, InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut);
+                CloudUndoShortcut: draftCloudUndoShortcut, InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut,
+                ReopenFiles: DraftReopenFiles);
             WriteDraftPreferences(current with { UiZoom = draftZoomPercent, NavigationFraction = draftChrome.NavigationFraction });
         }
         catch (Exception error) when (IsFileError(error) || error is JsonException) { SetDraftStatus("无法保存界面布局"); }
@@ -181,13 +187,15 @@ public sealed partial class TypingWindow
     {
         var original = new DraftPreferences(lab.CurrentInputScheme, popup.VerticalLayout, CurrentDraftTheme,
             AutoSave: DraftAutoSaveEnabled, CloudReviewShortcut: draftCloudReviewShortcut, CloudUndoShortcut: draftCloudUndoShortcut,
-            InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut);
+            InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut, ReopenFiles: DraftReopenFiles);
         var custom = new DraftThemeSettings("custom", "#FBF4E5", "#292722", "#206D59");
         var configured = new DraftPreferences("ramrempad_pinyin", false, custom, AutoSave: false,
-            CloudReviewShortcut: Keys.Control | Keys.Shift | Keys.R, CloudUndoShortcut: Keys.F9, CloudApplyShortcut: Keys.F10);
+            CloudReviewShortcut: Keys.Control | Keys.Shift | Keys.R, CloudUndoShortcut: Keys.F9, CloudApplyShortcut: Keys.F10,
+            ReopenFiles: false);
         require(JsonSerializer.Deserialize<DraftPreferences>("{}")?.AutoSave == true,
             "旧设置缺少自动保存选项时未默认开启");
         var legacy = JsonSerializer.Deserialize<DraftPreferences>("{\"CloudUndoShortcut\":" + (int)Keys.F9 + "}");
+        require(legacy.ReopenFiles, "旧设置应默认恢复上次窗口中的文件");
         WriteDraftPreferences(legacy);
         LoadDraftPreferences();
         require(legacy.CloudApplyShortcut == null && draftCloudReviewShortcut == DefaultCloudReviewShortcut &&
@@ -200,9 +208,11 @@ public sealed partial class TypingWindow
         require(lab.CurrentInputScheme == configured.InputScheme && !popup.VerticalLayout && CurrentDraftTheme == custom,
             "全拼、横排或自定义主题未生效");
         require(!DraftAutoSaveEnabled, "保存设置后自动保存开关未生效");
+        require(!DraftReopenFiles, "保存后文件恢复开关未生效");
 
         SaveDraftLayout();
         DraftAutoSaveEnabled = true;
+        DraftReopenFiles = true;
         ApplyDraftCloudShortcuts(DefaultCloudReviewShortcut, DefaultCloudUndoShortcut);
         lab.SelectInputScheme(RimeLab.XiaoheSchema);
         popup.VerticalLayout = true;
@@ -211,6 +221,7 @@ public sealed partial class TypingWindow
         require(lab.CurrentInputScheme == configured.InputScheme && !popup.VerticalLayout && CurrentDraftTheme == custom,
             "重读设置没有恢复全拼、布局和自定义主题");
         require(!DraftAutoSaveEnabled, "界面布局保存或重读设置时丢失了自动保存开关");
+        require(!DraftReopenFiles, "保存布局或重读设置时丢失了文件恢复开关");
         require(draftCloudReviewShortcut == configured.CloudReviewShortcut && draftCloudUndoShortcut == configured.CloudUndoShortcut &&
             draftCloudApplyShortcut == configured.CloudApplyShortcut &&
             draftTools.GetToolTip(draftCloudSwitch) == "改句快捷键 Ctrl+Shift+R" &&
@@ -284,11 +295,101 @@ public sealed partial class TypingWindow
         VerifyDraftInputOptions(require);
     }
 
+    // Keep native page selection, focus traversal and accessibility, but draw
+    // the entire tab surface. OwnerDrawFixed alone leaves a system-coloured frame.
+    private sealed class DraftSettingsTabs : TabControl
+    {
+        private int hot = -1;
+
+        public DraftSettingsTabs()
+        {
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SizeMode = TabSizeMode.Fixed;
+            AccessibleName = "设置分类";
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int index = -1;
+            for (int i = 0; i < TabCount; i++)
+                if (GetTabRect(i).Contains(e.Location)) { index = i; break; }
+            SetHot(index);
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            SetHot(-1);
+        }
+
+        private void SetHot(int index)
+        {
+            if (hot == index) return;
+            hot = index;
+            Cursor = index < 0 ? Cursors.Default : Cursors.Hand;
+            Invalidate();
+        }
+
+        protected override void OnSelectedIndexChanged(EventArgs e) { base.OnSelectedIndexChanged(e); Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var palette = DraftPalette.Current;
+            bool contrast = SystemInformation.HighContrast;
+            float scale = DeviceDpi / 96f * DraftControlUiScale(this);
+            var g = e.Graphics;
+            g.Clear(contrast ? SystemColors.Window : palette.Paper);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            for (int i = 0; i < TabCount; i++)
+            {
+                bool selected = i == SelectedIndex;
+                Rectangle tab = GetTabRect(i);
+                var box = RectangleF.Inflate(tab, -2 * scale, -scale);
+                if (box.Width <= 1 || box.Height <= 1) continue;
+                Color ink = contrast ? SystemColors.WindowText : selected ? palette.Accent : palette.SecondaryInk;
+                if (selected || i == hot)
+                {
+                    using var shape = DraftChromeShape(box, 7 * scale);
+                    using var fill = new SolidBrush(contrast ? SystemColors.Highlight :
+                        selected ? palette.Selected : palette.Hover);
+                    g.FillPath(fill, shape);
+                    if (contrast) ink = SystemColors.HighlightText;
+                    if (selected && Focused && ShowFocusCues)
+                    {
+                        using var focus = new Pen(ink, scale);
+                        g.DrawPath(focus, shape);
+                    }
+                }
+                TextRenderer.DrawText(g, TabPages[i].Text, Font, tab, ink, TextFormatFlags.HorizontalCenter |
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix |
+                    TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            }
+        }
+    }
+
     private void ShowDraftSettings()
+    {
+        using var dialog = CreateDraftSettingsDialog();
+        FlushConfirmation();
+        showingDraftSettings = true;
+        try { dialog.ShowDialog(this); }
+        finally
+        {
+            showingDraftSettings = false;
+            editor.Focus();
+            RenderCandidates();
+        }
+    }
+
+    private Form CreateDraftSettingsDialog()
     {
         int Px(int value) => DraftPopupPixels(value);
         Rectangle available = Screen.FromControl(this).WorkingArea;
-        using var dialog = new Form
+        var dialog = new Form
         {
             Text = "RAMREMPad 设置", Font = Font, ForeColor = TrialDocumentEditor.Ink, BackColor = TrialDocumentEditor.Paper,
             StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
@@ -296,7 +397,7 @@ public sealed partial class TypingWindow
                 Math.Min(Px(398), available.Width - Px(22)), Math.Min(Px(464), available.Height - Px(38))),
             MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false
         };
-        dialog.Shown += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
+        dialog.HandleCreated += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
 
         var frame = new TableLayoutPanel
         {
@@ -304,28 +405,32 @@ public sealed partial class TypingWindow
         };
         frame.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         frame.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        frame.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(34)));
+        frame.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(28)));
         frame.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var tabs = new TabControl { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        var tabs = new DraftSettingsTabs { Dock = DockStyle.Fill, Margin = Padding.Empty };
         var inputPage = new TabPage("输入") { BackColor = TrialDocumentEditor.Paper };
         var filePage = new TabPage("文件") { BackColor = TrialDocumentEditor.Paper };
-        var themePage = new TabPage("主题") { BackColor = TrialDocumentEditor.Paper };
+        var themePage = new TabPage("主题") { BackColor = TrialDocumentEditor.Paper, Padding = new Padding(Px(14), Px(12), Px(14), Px(10)) };
         var shortcutsPage = new TabPage("快捷键") { BackColor = TrialDocumentEditor.Paper };
         var inputScroll = new Panel { AutoScroll = true };
         var shortcutsScroll = new Panel { AutoScroll = true };
-        inputPage.Controls.Add(new DraftScrollFrame(inputScroll) { Dock = DockStyle.Fill });
-        shortcutsPage.Controls.Add(new DraftScrollFrame(shortcutsScroll) { Dock = DockStyle.Fill });
+        inputPage.Controls.Add(new DraftScrollFrame(inputScroll, horizontal: true) { Dock = DockStyle.Fill });
+        shortcutsPage.Controls.Add(new DraftScrollFrame(shortcutsScroll, horizontal: true) { Dock = DockStyle.Fill });
         tabs.TabPages.Add(inputPage);
         tabs.TabPages.Add(filePage);
         tabs.TabPages.Add(themePage);
         tabs.TabPages.Add(shortcutsPage);
+        // This is a fixed dialog. Setting ItemSize on every resize would
+        // re-enter TabControl.UpdateSize when its native inset changes.
+        int tabWidth = (dialog.ClientSize.Width - frame.Padding.Horizontal - 8) / tabs.TabCount;
+        tabs.ItemSize = new Size(Math.Max(1, tabWidth), Math.Max(Font.Height + 8, Px(32)));
         frame.Controls.Add(tabs, 0, 0);
         dialog.Controls.Add(frame);
 
         var layout = new TableLayoutPanel
         {
             ColumnCount = 1, RowCount = 6, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(Px(14), Px(12), Px(14), Px(10))
+            Padding = new Padding(Px(14), Px(12), Px(14), Px(4))
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (int i = 0; i < layout.RowCount; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -341,6 +446,14 @@ public sealed partial class TypingWindow
             MinimumSize = new Size(Px(156), Px(27))
         };
         filePage.Controls.Add(autoSave);
+        const string reopenLabel = "启动时恢复上次打开的文件";
+        var reopenFiles = new DraftModelSwitch
+        {
+            Text = reopenLabel, AccessibleName = reopenLabel, Checked = DraftReopenFiles,
+            AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(53)),
+            MinimumSize = new Size(Px(220), Px(27))
+        };
+        filePage.Controls.Add(reopenFiles);
 
         var choices = RimeLab.InputSchemes.Where(item => lab.HasInputScheme(item.Id)).ToArray();
         var scheme = AddChoice("输入方案", choices.Select(item => item.Name).ToArray(),
@@ -380,7 +493,8 @@ public sealed partial class TypingWindow
             {
                 SaveDraftPreferences(new DraftPreferences(choices[scheme.SelectedIndex].Id, orientation.SelectedIndex == 0,
                     theme.Selection, AutoSave: autoSave.Checked, CloudReviewShortcut: cloudReviewKey.Shortcut,
-                    CloudUndoShortcut: cloudUndoKey.Shortcut, InputOptions: inputOptions.Values, CloudApplyShortcut: cloudApplyKey.Shortcut),
+                    CloudUndoShortcut: cloudUndoKey.Shortcut, InputOptions: inputOptions.Values,
+                    CloudApplyShortcut: cloudApplyKey.Shortcut, ReopenFiles: reopenFiles.Checked),
                     shapeTable.PendingChange);
                 if (shapeTable.PendingChange != null && lab.ShapeTableRestartRequired)
                     SetDraftStatus("个人形码表已保存，重启 RAMREMPad 后生效");
@@ -390,15 +504,7 @@ public sealed partial class TypingWindow
             catch (Exception error) when (IsFileError(error)) { feedback.Text = "无法保存设置，请检查 RAMREMPad 数据目录。"; }
         };
 
-        FlushConfirmation();
-        showingDraftSettings = true;
-        try { dialog.ShowDialog(this); }
-        finally
-        {
-            showingDraftSettings = false;
-            editor.Focus();
-            RenderCandidates();
-        }
+        return dialog;
 
         DraftSettingsChoice AddChoice(string label, string[] values, int selected, int row)
         {

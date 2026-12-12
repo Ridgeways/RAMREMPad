@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Linq;
@@ -151,17 +152,46 @@ public sealed class TrialParagraphChrome : UserControl
 
     internal void HostDocument(TrialDocumentEditor editor)
     {
-        if (documentEditor != null) documentEditor.NativeTextClientWidthChanged -= PositionRightRail;
+        DetachDocument();
         if (documentEditor != editor)
         {
             ClearRightHover();
+            left.ClearHover();
             rightAnchor = -1;
         }
         documentEditor = editor;
         editor.NativeTextClientWidthChanged += PositionRightRail;
+        editor.WritingFramePresented += PresentWritingRails;
+        editor.WritingMotionChanged += left.OnWritingMotionChanged;
         EditorHost.Controls.Add(editor);
         editor.BringToFront();
         PerformLayout();
+    }
+
+    private void DetachDocument()
+    {
+        if (documentEditor == null) return;
+        documentEditor.NativeTextClientWidthChanged -= PositionRightRail;
+        documentEditor.WritingFramePresented -= PresentWritingRails;
+        documentEditor.WritingMotionChanged -= left.OnWritingMotionChanged;
+        left.ResetScroll();
+    }
+
+    private void PresentWritingRails(int y)
+    {
+        left.SampleScroll(y, Stopwatch.GetTimestamp());
+        left.Update();
+        right.PresentOverview();
+        // The deferred layout pass still owns range/visibility changes. Only
+        // move the thumb here, against the frame that just finished painting.
+        if (!documentScrollbar.Visible || updatingDocumentScrollbar) return;
+        updatingDocumentScrollbar = true;
+        try
+        {
+            documentScrollbar.Value = Math.Clamp(y, 0, Math.Max(0, documentScrollbar.Maximum - documentScrollbar.LargeChange + 1));
+            documentScrollbar.Update();
+        }
+        finally { updatingDocumentScrollbar = false; }
     }
 
     internal void UpdateDocumentScrollbar()
@@ -243,7 +273,7 @@ public sealed class TrialParagraphChrome : UserControl
     {
         if (disposing)
         {
-            if (documentEditor != null) documentEditor.NativeTextClientWidthChanged -= PositionRightRail;
+            DetachDocument();
             copyFlash.Dispose();
         }
         base.Dispose(disposing);
@@ -301,6 +331,7 @@ public sealed class TrialParagraphChrome : UserControl
         visiblePositions = positions;
         if (metadataChanged)
         {
+            left.ResetFocus();
             if (viewed >= 0 && viewed < paragraphs.Length)
             {
                 long previousId = paragraphs[viewed].Id;
@@ -324,8 +355,12 @@ public sealed class TrialParagraphChrome : UserControl
 
         if (metadataChanged || activeChanged || selectionChanged) top.RefreshTargets();
         if (positionsChanged || activeChanged) left.RefreshTargets();
-        if (metadataChanged) right.RefreshTargets();
-        else if (previousRow != RightRowForIndex(rightAnchor)) right.Invalidate();
+        int nextRow = RightRowForIndex(rightAnchor);
+        if (metadataChanged || previousRow != nextRow)
+        {
+            right.MoveIndicator(previousRow, nextRow, bodyScrolled && !metadataChanged);
+            if (metadataChanged) right.RefreshTargets();
+        }
     }
 
     public void SetSourceLines(bool visible, IReadOnlyList<(int Line, int EditorY)> lines)
@@ -564,6 +599,29 @@ public sealed class TrialParagraphChrome : UserControl
 
     private Rectangle ParagraphMenuBounds(int y) => new Rectangle(0, y + Px(2), ParagraphMenuWidth, Px(22));
 
+    private Rectangle LeftViewport => documentEditor == null ? left.ClientRectangle :
+        new Rectangle(0, documentEditor.Top, left.Width, documentEditor.ClientSize.Height);
+
+    private int CopyFocusAt(Point point)
+    {
+        // Let the wave travel through the gaps. Only the real button is clickable.
+        Rectangle viewport = LeftViewport;
+        if (!viewport.Contains(point) || point.X < ParagraphMenuWidth || point.X >= ParagraphActionsWidth)
+            return -1;
+        int nearest = -1, distance = Px(48);
+        for (int index = firstPosition; index < PositionEnd; index++)
+        {
+            if (ParagraphY(index) is not int y) continue;
+            Rectangle bounds = LeftCopyBounds(y);
+            if (!bounds.IntersectsWith(viewport)) continue;
+            int dy = Math.Abs(point.Y - (bounds.Top + bounds.Height / 2));
+            if (dy >= distance) continue;
+            distance = dy;
+            nearest = index;
+        }
+        return nearest;
+    }
+
     private int RightTrackTop => Math.Max(Px(12), EditorHost.Padding.Top);
     private int RightStep => Px(14);
     private int RightCapacity => Math.Max(0, (right.Height - RightTrackTop - Px(8)) / RightStep);
@@ -707,9 +765,51 @@ public sealed class TrialParagraphChrome : UserControl
             require(firstTopItem == savedOffset && rightAnchor == 25 && !ParagraphY(24).HasValue &&
                 FindTarget(RailKind.Left, copyPoint) == new Target(ActionKind.Copy, transient[25].Id),
                 "同一文档连续滚动时残留了旧段落的操作位置");
+
+            // Replay viewport samples without a mouse event or a real-time wait.
+            left.ResetScroll();
+            int line = documentEditor.WritingLineHeight;
+            long frame = Stopwatch.Frequency / 120;
+            left.SampleScroll(0, frame);
+            left.SampleScroll(line * 80, frame * 2);
+            require(left.ScrollAmount == 0, "单次跳转误触发了复制图标动效");
+            for (int i = 1; i <= 16; i++) left.SampleScroll(line * (80 + i), frame * (2 + i));
+            bool animate = SystemInformation.IsMenuAnimationEnabled;
+            require(animate ? left.ScrollAmount > 0.9f && left.ScrollDirection > 0 : left.ScrollAmount == 0,
+                "复制图标未按系统动画设置响应正文快滚");
+            require(FindTarget(RailKind.Left, copyPoint) == new Target(ActionKind.Copy, transient[25].Id),
+                "滚动动效改变了复制按钮命中的段落");
+            left.SampleScroll(line * 95, frame * 19);
+            require(!animate || left.ScrollDirection < left.TailDirection, "飘带转向时没有缓动");
+            for (int i = 2; i <= 16; i++) left.SampleScroll(line * (96 - i), frame * (18 + i));
+            require(!animate || left.ScrollDirection < 0 && left.TailDirection < 0, "复制图标没有跟随正文反向");
+            left.ResetScroll();
+            require(left.ScrollAmount == 0 && left.ScrollDirection == 0 && left.TailDirection == 0,
+                "停止滚动后复制图标没有还原");
+            // Three lines per 100 ms is a normal wheel cadence, well below a fling.
+            left.SampleScroll(0, frame);
+            for (int i = 1; i <= 108; i++)
+            {
+                left.SampleScroll(line * i / 4, frame * (i + 1));
+                if (i >= 36) require(!animate || left.ScrollAmount > 0.95f, "连续滚动时飘带反复隐现");
+            }
+            left.UpdatePointer(copyPoint);
+            require(!left.ShowScrollCue && left.Hover == new Target(ActionKind.Copy, transient[25].Id),
+                "移到左栏时没有恢复当前段落的复制按钮");
+            left.ClearHover();
+            left.ResetScroll();
+            int topEdge = LeftViewport.Top;
+            UpdateViewport(transient, 25, new List<int?> { topEdge - Px(17) }, 0, selected, true);
+            require(FindTarget(RailKind.Left, new Point(copyPoint.X, topEdge - 1)) == default &&
+                FindTarget(RailKind.Left, new Point(copyPoint.X, topEdge + 1)) == new Target(ActionKind.Copy, transient[25].Id),
+                "段首移出正文时，复制按钮可见部分与点击范围不一致");
+            UpdateViewport(transient, 25, new List<int?> { topEdge - Px(30) }, 0, selected, true);
+            require(rightAnchor == 25 && FindTarget(RailKind.Left, copyPoint) == default,
+                "段首移出正文后仍有复制按钮，或丢失了当前段落的导航位置");
         }
         finally
         {
+            left.ResetScroll();
             paragraphs = previous;
             firstPosition = previousFirst;
             visiblePositions = previousPositions;
@@ -752,9 +852,10 @@ public sealed class TrialParagraphChrome : UserControl
         }
         else if (kind == RailKind.Left)
         {
+            if (!LeftViewport.Contains(point)) return default;
             for (int index = firstPosition; index < PositionEnd; index++)
             {
-                if (ParagraphY(index) is not int y || y < -Px(12)) continue;
+                if (ParagraphY(index) is not int y) continue;
                 TrialParagraphVisual paragraph = paragraphs[index];
                 if (LeftCopyBounds(y).Contains(point)) return new Target(ActionKind.Copy, paragraph.Id);
                 if (paragraph.Id == active && ParagraphMenuBounds(y).Contains(point))
@@ -976,27 +1077,13 @@ public sealed class TrialParagraphChrome : UserControl
 
     private void PaintLeft(Graphics graphics, Rail rail)
     {
-        for (int index = firstPosition; index < PositionEnd; index++)
-        {
-            if (ParagraphY(index) is not int y || y < -Px(12) || y >= rail.Height) continue;
-            TrialParagraphVisual item = paragraphs[index];
-            var bounds = LeftCopyBounds(y);
-            var target = new Target(ActionKind.Copy, item.Id);
-            bool hovered = rail.Hover == target;
-            if (copied == target)
-            {
-                DrawRounded(graphics, bounds, CopiedPaper, Color.Transparent, Px(6));
-                DrawCenteredCheck(graphics, bounds, CopiedInk);
-            }
-            else
-            {
-                if (hovered) DrawRounded(graphics, bounds, AccentWash, Color.Transparent, Px(6));
-                DrawCopy(graphics, bounds, hovered || item.Id == active ? Accent : QuietIcon);
-            }
-            if (item.Id == active) DrawParagraphMenuHandle(graphics, ParagraphMenuBounds(y),
-                rail.Hover == new Target(ActionKind.ParagraphMenu, item.Id));
-        }
-
+        Rectangle viewport = LeftViewport;
+        graphics.IntersectClip(viewport);
+        // Let the eye rest on a screen-space reference during continuous travel.
+        // A pointer entering this column always reveals the real copy targets.
+        float flow = rail.ShowScrollCue && viewport.Height >= Px(86) ? rail.ScrollAmount : 0;
+        if (flow < 1) PaintCopyButtons(graphics, rail, viewport, flow);
+        if (flow > 0) PaintScrollCopy(graphics, rail, viewport, flow);
         if (!sourceLinesVisible) return;
         int numberWidth = rail.Width - ParagraphRailWidth - Px(6);
         if (numberWidth <= 0) return;
@@ -1020,7 +1107,8 @@ public sealed class TrialParagraphChrome : UserControl
         if (count == 0) return;
         using var normal = new Pen(Color.FromArgb(57, Ink), Px(1) + 0.55f);
         var palette = DraftPalette.Current;
-        using var highlighted = new Pen(DraftPalette.Blend(rail.BackColor, palette.Accent, 0.84), normal.Width);
+        Color activeInk = DraftPalette.Blend(rail.BackColor, palette.Accent, 0.84);
+        using var highlighted = new Pen(activeInk, normal.Width);
         using var hover = new Pen(palette.Ink, normal.Width);
         using var reviewMark = new SolidBrush(DraftPalette.Blend(rail.BackColor, palette.CloudSignal, palette.IsDark ? 0.53 : 0.85));
         normal.StartCap = normal.EndCap = highlighted.StartCap = highlighted.EndCap =
@@ -1039,19 +1127,118 @@ public sealed class TrialParagraphChrome : UserControl
         float dotSize = Math.Max(2.5f, Px(3));
         for (int row = 0; row < count; row++)
         {
-            float length = Math.Max(row == activeRow ? Px(19) : Px(8), Px(8) + Px(18) * rail.RightFocusAt(row));
+            float emphasis = rail.IndicatorAt(row, activeRow);
+            float length = Px(8) + Math.Max(Px(11) * emphasis, Px(18) * rail.FocusAt(row));
             float y = RightTrackTop + RightStep * (row + 0.5f);
-            var pen = row == rail.FocusedRightRow ? hover : row == activeRow ? highlighted : normal;
+            if (emphasis > 0)
+                highlighted.Color = emphasis >= 1 ? activeInk :
+                    DraftPalette.Blend(DraftPalette.Blend(rail.BackColor, Ink, 0.22), activeInk, emphasis);
+            var pen = row == rail.FocusedRow ? hover : emphasis > 0 ? highlighted : normal;
             graphics.DrawLine(pen, rightEdge - length * widthScale, y, rightEdge, y);
             if (rightReviewRows[row])
                 graphics.FillEllipse(reviewMark, rightEdge + Px(2), y - dotSize / 2f, dotSize, dotSize);
         }
     }
 
-    private void DrawCopy(Graphics graphics, Rectangle box, Color color, bool selectionMark = false)
+    private readonly DraftScrollRibbon scrollRibbon = new();
+
+    private (long Id, int Y)? NearestCopy()
+    {
+        Rectangle viewport = LeftViewport;
+        int middle = viewport.Top + viewport.Height / 2;
+        int nearest = Math.Min(viewport.Height / 3, Px(34));
+        (long, int)? page = null;
+        for (int index = firstPosition; index < PositionEnd; index++)
+        {
+            if (ParagraphY(index) is not int y) continue;
+            Rectangle box = LeftCopyBounds(y);
+            int center = box.Top + box.Height / 2;
+            int distance = Math.Abs(center - middle);
+            if (distance >= nearest) continue;
+            nearest = distance;
+            page = (paragraphs[index].Id, center);
+        }
+        return page;
+    }
+
+    private void PaintScrollCopy(Graphics graphics, Rail rail, Rectangle viewport, float flow)
+    {
+        float size = Math.Min(Px(40), ParagraphActionsWidth * 0.88f);
+        Rectangle column = LeftCopyBounds(0);
+        float center = (column.Left + column.Width / 2) * (1 - flow) + ParagraphActionsWidth * 0.58f * flow;
+        float middle = viewport.Top + viewport.Height * 0.5f +
+            size * (0.04f + rail.ScrollSpeed * 0.09f) * rail.TailDirection;
+        Color from = rail.BackColor;
+        if (rail.TransitionPage is { } page)
+        {
+            middle = page.Y + (middle - page.Y) * flow;
+            from = page.Id == active ? Accent : QuietIcon;
+        }
+        scrollRibbon.Draw(graphics, viewport, center, middle, size, flow, rail.ScrollSpeed, rail.ScrollPhase);
+        var palette = DraftPalette.Current;
+        var state = graphics.Save();
+        graphics.TranslateTransform(center, middle);
+        float scale = 1 + (0.33f + 0.09f * rail.ScrollSpeed) * flow;
+        graphics.ScaleTransform(scale, scale);
+        // This is the same double-page glyph used by the real buttons.
+        DrawCopy(graphics, Rectangle.Empty, DraftPalette.Blend(from, palette.LocalSignal, flow),
+            backPage: DraftPalette.Blend(from, palette.CloudSignal, flow));
+        graphics.Restore(state);
+    }
+
+    private void PaintCopyButtons(Graphics graphics, Rail rail, Rectangle viewport, float fade)
+    {
+        for (int index = firstPosition; index < PositionEnd; index++)
+        {
+            if (ParagraphY(index) is not int y) continue;
+            TrialParagraphVisual item = paragraphs[index];
+            if (fade > 0 && item.Id == rail.TransitionPage?.Id) continue;
+            var bounds = LeftCopyBounds(y);
+            if (!bounds.IntersectsWith(viewport)) continue;
+            var target = new Target(ActionKind.Copy, item.Id);
+            bool hovered = rail.Hover == target;
+            if (copied == target && fade == 0)
+            {
+                DrawRounded(graphics, bounds, CopiedPaper, Color.Transparent, Px(6));
+                DrawCenteredCheck(graphics, bounds, CopiedInk);
+            }
+            else
+            {
+                float lift = rail.FocusAt(index) * (1 - fade);
+                float shift = Px(3) * lift;
+                if (hovered)
+                {
+                    var highlight = bounds;
+                    int inset = (int)Math.Round(shift * 2);
+                    highlight.X += inset;
+                    highlight.Width -= inset;
+                    DrawRounded(graphics, highlight, AccentWash, Color.Transparent, Px(6));
+                }
+                Color color = hovered || item.Id == active ? Accent : QuietIcon;
+                if (fade > 0) color = DraftPalette.Blend(color, rail.BackColor, fade);
+                GraphicsState state = null;
+                if (lift > 0)
+                {
+                    // Move only the ink. The paragraph baseline and click target stay fixed.
+                    float cx = bounds.Left + bounds.Width / 2f, cy = bounds.Top + bounds.Height / 2f;
+                    state = graphics.Save();
+                    graphics.TranslateTransform(cx + shift, cy);
+                    graphics.ScaleTransform(1 + 0.14f * lift, 1 + 0.14f * lift);
+                    graphics.TranslateTransform(-cx, -cy);
+                    color = DraftPalette.Blend(color, Accent, lift);
+                }
+                DrawCopy(graphics, bounds, color);
+                if (state != null) graphics.Restore(state);
+            }
+            if (item.Id == active) DrawParagraphMenuHandle(graphics, ParagraphMenuBounds(y),
+                rail.Hover == new Target(ActionKind.ParagraphMenu, item.Id), fade);
+        }
+    }
+
+    private void DrawCopy(Graphics graphics, Rectangle box, Color color, bool selectionMark = false, Color? backPage = null)
     {
         float stroke = Px(1) + 0.2f;
-        using var pen = new Pen(color, stroke) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
+        using var pen = new Pen(backPage ?? color, stroke) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
         int x = box.X + box.Width / 2 - Px(7), y = box.Y + box.Height / 2 - Px(7);
         graphics.DrawLines(pen, new[] { new Point(x + Px(2), y + Px(10)), new Point(x, y + Px(10)),
             new Point(x, y), new Point(x + Px(10), y), new Point(x + Px(10), y + Px(2)) });
@@ -1066,10 +1253,11 @@ public sealed class TrialParagraphChrome : UserControl
             });
     }
 
-    private void DrawParagraphMenuHandle(Graphics graphics, Rectangle box, bool hovered)
+    private void DrawParagraphMenuHandle(Graphics graphics, Rectangle box, bool hovered, float fade)
     {
         if (hovered) DrawRounded(graphics, box, AccentWash, Color.Transparent, Px(6));
-        using var pen = new Pen(hovered ? Accent : QuietIcon, Px(1) + 0.2f)
+        Color ink = hovered ? Accent : QuietIcon;
+        using var pen = new Pen(fade > 0 ? DraftPalette.Blend(ink, left.BackColor, fade) : ink, Px(1) + 0.2f)
             { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
         int x = box.X + box.Width / 2, y = box.Y + box.Height / 2;
         graphics.DrawLines(pen, new[] { new Point(x - Px(4), y - Px(2)),
@@ -1231,13 +1419,32 @@ public sealed class TrialParagraphChrome : UserControl
         private readonly TrialParagraphChrome owner;
         private readonly Timer hoverDelay = new Timer { Interval = 175 };
         private readonly Timer motion = new Timer { Interval = 15 };
-        private float[] rightFocus = Array.Empty<float>();
+        private float[] focus = Array.Empty<float>();
+        private int focusStart;
+        private bool trackingPointer;
         private long lastFrame;
+        private long scrollSample;
+        private int scrollY;
+        private double recentLines;
+        private double ribbonLinesPerSecond;
+        private double idleMilliseconds;
+        private bool scrolling;
+        private float scrollProgress;
+        internal bool ShowScrollCue => !trackingPointer;
+        internal (long Id, int Y)? TransitionPage { get; private set; }
+        internal float ScrollAmount => scrollProgress * scrollProgress * (3 - 2 * scrollProgress);
+        internal float ScrollSpeed { get; private set; }
+        internal double ScrollPhase { get; private set; }
+        internal float ScrollDirection { get; private set; }
+        internal float TailDirection { get; private set; }
+        private int outgoingRow = -1;
+        private float outgoingWeight;
         private Point lastMouse;
+        private Target pressedTarget;
         private Keys clickModifiers;
         public RailKind Kind { get; }
         public Target Hover { get; private set; }
-        internal int FocusedRightRow { get; private set; } = -1;
+        internal int FocusedRow { get; private set; } = -1;
 
         public Rail(TrialParagraphChrome owner, RailKind kind, string name)
         {
@@ -1253,39 +1460,157 @@ public sealed class TrialParagraphChrome : UserControl
                 hoverDelay.Stop();
                 if (Hover.Action == ActionKind.Toggle) owner.ShowParagraphPeek(this, lastMouse, Hover);
             };
-            motion.Tick += (_, _) => AnimateOverview();
+            motion.Tick += (_, _) =>
+            {
+                // During a scroll RefreshTargets already advances the left wave
+                // on the text frame. Let the timer finish the decay after it stops.
+                if (owner.documentEditor?.WritingWheelActive == true &&
+                    Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds < (ScrollAmount > 0 ? 32 : motion.Interval)) return;
+                if (ScrollAmount > 0) AdvanceScroll(0, Stopwatch.GetTimestamp());
+                AnimateOverview();
+            };
+        }
+
+        internal void OnWritingMotionChanged()
+        {
+            if (!owner.documentEditor.Visible) ResetScroll();
+            else if (owner.documentEditor.WritingWheelActive)
+            {
+                // Ignore any jump between gestures. The rail timer can finish
+                // its fade independently of the editor releasing its buffer.
+                if (scrollProgress == 0) ResetScroll();
+                scrollY = owner.documentEditor.GetViewport().Y;
+                scrollSample = Stopwatch.GetTimestamp();
+            }
+        }
+
+        internal void ResetScroll()
+        {
+            scrollSample = 0;
+            idleMilliseconds = recentLines = ribbonLinesPerSecond = 0;
+            scrolling = false;
+            ScrollDirection = TailDirection = ScrollSpeed = 0;
+            ScrollPhase = 0;
+            TransitionPage = null;
+            if (scrollProgress > 0) Invalidate();
+            scrollProgress = 0;
+        }
+
+        internal void MoveIndicator(int from, int to, bool animate)
+        {
+            // Crossfade adjacent marks only. Explicit navigation and large jumps
+            // must not travel through paragraphs that were never visible.
+            bool adjacent = animate && from >= 0 && to >= 0 && Math.Abs(from - to) == 1 &&
+                SystemInformation.IsMenuAnimationEnabled;
+            outgoingWeight = adjacent ? 1 - outgoingWeight : 0;
+            outgoingRow = adjacent ? from : -1;
+            if (adjacent) StartMotion();
+            Invalidate();
+        }
+
+        internal float IndicatorAt(int row, int current) =>
+            row == current ? 1 - outgoingWeight : row == outgoingRow ? outgoingWeight : 0;
+
+        internal void PresentOverview()
+        {
+            if (motion.Enabled) AnimateOverview();
+            Update();
+        }
+
+        internal void SampleScroll(int y, long now)
+        {
+            int delta = y - scrollY;
+            scrollY = y;
+            if (scrollSample == 0) scrollSample = now;
+            else if (delta != 0)
+            {
+                if (!SystemInformation.IsMenuAnimationEnabled)
+                {
+                    ResetScroll();
+                    return;
+                }
+                bool showing = scrollProgress > 0;
+                AdvanceScroll(delta, now);
+                if (scrollProgress > 0) StartMotion();
+                if (showing || scrollProgress > 0) Invalidate();
+            }
+        }
+
+        private void AdvanceScroll(int pixels, long now)
+        {
+            double ms = Math.Max(0.01, Stopwatch.GetElapsedTime(scrollSample, now).TotalMilliseconds);
+            scrollSample = now;
+            // Integrate travel in line heights. Two ordinary notches should
+            // engage the cue, but a single jump cannot. Separate thresholds
+            // keep it steady in the trough between successive wheel notches.
+            double decay = Math.Exp(-ms / 120);
+            double lines = pixels == 0 ? 0 : Math.Abs((double)pixels) / owner.documentEditor.WritingLineHeight;
+            recentLines = Math.Min(7, recentLines * decay + Math.Min(lines, 2.4) * (1 - decay) * 120 / ms);
+            idleMilliseconds = pixels == 0 ? idleMilliseconds + ms : 0;
+            if (idleMilliseconds >= 70) recentLines = 0;
+            bool next = recentLines >= (scrolling ? 1.4 : 2.85);
+            // Pick one real page at each end of the transition. Re-evaluating
+            // the nearest page every frame would pull the cue along with text.
+            if (next != scrolling && (scrollProgress == 0 || scrollProgress == 1))
+                TransitionPage = owner.NearestCopy();
+            scrolling = next;
+            if (pixels != 0)
+            {
+                int sign = Math.Sign(pixels);
+                ScrollDirection = ScrollAmount == 0 ? sign :
+                    ScrollDirection + (sign - ScrollDirection) * (float)(1 - Math.Exp(-ms / 22));
+                TailDirection = ScrollAmount == 0 ? sign :
+                    TailDirection + (sign - TailDirection) * (float)(1 - Math.Exp(-ms / 52));
+            }
+            float speed = (float)Math.Clamp((recentLines - 3) / 3.8, 0, 1);
+            ScrollSpeed += (speed - ScrollSpeed) * (float)(1 - Math.Exp(-ms / 105));
+            // The cue's activation score saturates early. Use actual viewport
+            // travel for rotation, filtering wheel pulses independently of frame rate.
+            double rate = Math.Min(150, lines * 1000 / ms);
+            ribbonLinesPerSecond += (rate - ribbonLinesPerSecond) * (1 - Math.Exp(-ms / 75));
+            if (scrolling)
+            {
+                double turnsPerSecond = 0.22 + 0.008 * ribbonLinesPerSecond;
+                ScrollPhase = (ScrollPhase + Math.Min(ms, 35) / 1000 * Math.Tau * turnsPerSecond *
+                    ScrollDirection) % Math.Tau;
+            }
+            scrollProgress = Math.Clamp(scrollProgress + (float)(ms / (scrolling ? 74 : -96)), 0, 1);
+            if (scrollProgress == 0 || scrollProgress == 1) TransitionPage = null;
         }
 
         public void RefreshTargets()
         {
-            if (Hover.Action != ActionKind.None)
+            if (Hover.Action != ActionKind.None || (Kind == RailKind.Left && trackingPointer))
             {
                 UpdatePointer(lastMouse);
                 if (Kind == RailKind.Right && Hover.Action == ActionKind.Navigate)
                     owner.ShowParagraphPeek(this, lastMouse, Hover);
             }
-            Invalidate();
+            if (Kind == RailKind.Left && motion.Enabled) AnimateOverview();
+            else Invalidate();
         }
 
         internal void ClearHover()
         {
-            if (Kind == RailKind.Right)
-            {
-                owner.ResetRightPrecision();
-                SetRightFocus(-1);
-            }
+            if (trackingPointer && ScrollAmount > 0) Invalidate();
+            trackingPointer = false;
+            if (Kind == RailKind.Right) owner.ResetRightPrecision();
+            if (Kind != RailKind.Top) SetFocusRow(-1);
             SetHover(default);
         }
 
         internal void UpdatePointer(Point point)
         {
+            if (!trackingPointer && ScrollAmount > 0) Invalidate();
             lastMouse = point;
+            trackingPointer = true;
             if (Kind == RailKind.Right)
             {
                 int row = owner.RightRowAt(point);
                 if (owner.preciseRightRow != row) owner.ResetRightPrecision();
-                SetRightFocus(row);
+                SetFocusRow(row);
             }
+            else if (Kind == RailKind.Left) SetFocusRow(owner.CopyFocusAt(point));
             SetHover(owner.FindTarget(Kind, point));
         }
 
@@ -1304,6 +1629,12 @@ public sealed class TrialParagraphChrome : UserControl
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left) clickModifiers = ModifierKeys;
+            if (Kind == RailKind.Left)
+            {
+                // Never treat a press on the direction cue as a copy action.
+                pressedTarget = ShowScrollCue && ScrollAmount > 0 ? default : owner.FindTarget(Kind, e.Location);
+                UpdatePointer(e.Location);
+            }
             base.OnMouseDown(e);
         }
 
@@ -1311,6 +1642,14 @@ public sealed class TrialParagraphChrome : UserControl
         {
             base.OnMouseLeave(e);
             ClearHover();
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            // Keep the same wheel trajectory when the pointer crosses the copy column.
+            if (message.Msg == 0x020A && Kind == RailKind.Left &&
+                owner.documentEditor?.ScrollWritingWheel(message) == true) return;
+            base.WndProc(ref message);
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
@@ -1328,7 +1667,11 @@ public sealed class TrialParagraphChrome : UserControl
             base.OnMouseClick(e);
             if (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right) return;
             Target target = owner.FindTarget(Kind, e.Location);
-            ClearHover();
+            if (Kind == RailKind.Left)
+            {
+                if (target != pressedTarget) return;
+            }
+            else ClearHover();
             if (e.Button == MouseButtons.Left) owner.Activate(target, clickModifiers);
             else if (target.Action is ActionKind.Copy or ActionKind.ParagraphMenu) owner.OpenParagraphMenu(target.Id);
         }
@@ -1349,54 +1692,79 @@ public sealed class TrialParagraphChrome : UserControl
             Invalidate();
         }
 
-        internal float RightFocusAt(int row) => row < rightFocus.Length ? rightFocus[row] : 0;
+        internal float FocusAt(int row) => (uint)(row - focusStart) < (uint)focus.Length ? focus[row - focusStart] : 0;
 
-        private void SetRightFocus(int row)
+        internal void ResetFocus()
         {
-            if (row == FocusedRightRow && rightFocus.Length == owner.RightItemCount) return;
-            FocusedRightRow = row;
-            if (rightFocus.Length != owner.RightItemCount) Array.Resize(ref rightFocus, owner.RightItemCount);
+            if (ScrollAmount == 0) motion.Stop();
+            FocusedRow = -1;
+            focus = Array.Empty<float>();
+        }
+
+        private void SetFocusRow(int row)
+        {
+            if (row < 0 && FocusedRow < 0 && !motion.Enabled) return;
+            int start = Kind == RailKind.Left ? owner.firstPosition : 0;
+            int count = Kind == RailKind.Left ? owner.PositionEnd - start : owner.RightItemCount;
+            if (row == FocusedRow && start == focusStart && count == focus.Length) return;
+            // Preserve the trailing edge by paragraph, even when the viewport
+            // crosses a paragraph boundary under a stationary pointer.
+            if (start != focusStart || count != focus.Length)
+            {
+                int first = Math.Max(start, focusStart);
+                int end = Math.Min(start + count, focusStart + focus.Length);
+                var visible = new float[count];
+                if (end > first) Array.Copy(focus, first - focusStart, visible, first - start, end - first);
+                focus = visible;
+                focusStart = start;
+            }
+            FocusedRow = row;
             if (!SystemInformation.IsMenuAnimationEnabled)
             {
-                for (int i = 0; i < rightFocus.Length; i++) rightFocus[i] = FocusTarget(i);
+                for (int i = 0; i < focus.Length; i++) focus[i] = FocusTarget(focusStart + i);
                 Invalidate();
                 return;
             }
-            if (row >= 0) rightFocus[row] = Math.Max(0.68f, rightFocus[row]);
-            if (!motion.Enabled)
-            {
-                lastFrame = Environment.TickCount64;
-                motion.Start();
-            }
+            if (row >= 0) focus[row - focusStart] = Math.Max(0.68f, FocusAt(row));
+            StartMotion();
             Invalidate();
+        }
+
+        private void StartMotion()
+        {
+            if (motion.Enabled) return;
+            lastFrame = Stopwatch.GetTimestamp();
+            motion.Start();
         }
 
         private float FocusTarget(int row)
         {
-            if (FocusedRightRow < 0) return 0;
-            return Math.Abs(row - FocusedRightRow) switch { 0 => 1f, 1 => 0.58f, 2 => 0.27f, 3 => 0.10f, _ => 0f };
+            if (FocusedRow < 0) return 0;
+            return Math.Abs(row - FocusedRow) switch { 0 => 1f, 1 => 0.58f, 2 => 0.27f, 3 => 0.10f, _ => 0f };
         }
 
         private void AnimateOverview()
         {
-            long now = Environment.TickCount64;
-            double elapsed = Math.Clamp(now - lastFrame, 1L, 70L);
+            long now = Stopwatch.GetTimestamp();
+            double elapsed = Math.Min(Stopwatch.GetElapsedTime(lastFrame, now).TotalMilliseconds, 70);
             lastFrame = now;
             float expand = (float)(1 - Math.Exp(-elapsed / 28));
             float shrink = (float)(1 - Math.Exp(-elapsed / 66));
+            outgoingWeight *= 1 - expand;
+            if (outgoingWeight < 0.015f) outgoingWeight = 0;
             bool remaining = false;
-            for (int i = 0; i < rightFocus.Length; i++)
+            for (int i = 0; i < focus.Length; i++)
             {
-                float target = FocusTarget(i);
-                float difference = target - rightFocus[i];
-                if (Math.Abs(difference) < 0.015f) rightFocus[i] = target;
+                float target = FocusTarget(focusStart + i);
+                float difference = target - focus[i];
+                if (Math.Abs(difference) < 0.015f) focus[i] = target;
                 else
                 {
-                    rightFocus[i] += difference * (difference > 0 ? expand : shrink);
+                    focus[i] += difference * (difference > 0 ? expand : shrink);
                     remaining = true;
                 }
             }
-            if (!remaining) motion.Stop();
+            if (!remaining && ScrollAmount == 0 && outgoingWeight == 0) motion.Stop();
             Invalidate();
         }
 

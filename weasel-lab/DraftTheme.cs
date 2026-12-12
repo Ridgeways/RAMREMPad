@@ -51,6 +51,8 @@ internal sealed class DraftPalette
     internal Color SourceInk { get; }
     internal Color Chrome { get; }
     internal Color TabStrip { get; }
+    internal Color TabCloseHover { get; }
+    internal Color TabCloseInk { get; }
     internal Color Sidebar { get; }
     internal Color Rule { get; }
     internal Color Hover { get; }
@@ -93,6 +95,8 @@ internal sealed class DraftPalette
         Accent = ReadableAccent(LocalSignal, Paper, Selected);
         Chrome = standard ? Rgb(250, 251, 252) : Blend(paper, ink, IsDark ? 0.045 : 0.035);
         TabStrip = standard ? Rgb(243, 245, 248) : Chrome;
+        TabCloseHover = Blend(Neutral(Paper), CloudSignal, IsDark ? 0.34 : 0.52);
+        TabCloseInk = Readable(CloudSignal, TabCloseHover, 4.5);
         Sidebar = standard ? Rgb(247, 248, 250) : Chrome;
         SourcePaper = standard ? Rgb(252, 252, 253) : Blend(paper, accent, 0.07);
         SourceInk = standard ? Rgb(56, 62, 70) : Readable(Blend(ink, accent, 0.2), SourcePaper, 4.5);

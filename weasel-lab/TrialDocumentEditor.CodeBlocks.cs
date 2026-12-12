@@ -82,8 +82,8 @@ public sealed partial class TrialDocumentEditor
         var viewport = Rectangle.Intersect(new Rectangle(margin, 0, right - margin, height), dirty);
         if (viewport.Width <= 0 || viewport.Height <= 0) return;
 
-        int first = GetCharIndexFromPosition(new Point(margin, 0));
-        int last = GetCharIndexFromPosition(new Point(right - 1, height - 1));
+        int first = GetCharIndexFromPosition(new Point(margin, viewport.Top));
+        int last = GetCharIndexFromPosition(new Point(right - 1, viewport.Bottom - 1));
         int index = Math.Max(0, DraftCodeBlock.FirstEndingAfter(codeBlocks, first) - 1);
         if (codeBlocks[index].Start > last) return;
         IntPtr document = OpenTextDocument();

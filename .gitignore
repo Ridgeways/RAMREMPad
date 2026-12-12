@@ -1,4 +1,9 @@
 .local/
+recovery/
+last-window.json
+settings.json
+*-settings.json
+local-service-launch.json
 /ramrempad/bin/
 /ramrempad/bin-next/
 /weasel-lab/input-data/

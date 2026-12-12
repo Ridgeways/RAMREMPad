@@ -49,7 +49,11 @@ internal class DraftScrollBar : ScrollBar
         }
     }
 
-    internal Rectangle ThumbBounds
+    // Keep fractional travel for drawing. On a long document a full wheel
+    // frame often moves the thumb less than one pixel.
+    internal Rectangle ThumbBounds => Rectangle.Round(ThumbGeometry);
+
+    private RectangleF ThumbGeometry
     {
         get
         {
@@ -58,9 +62,9 @@ internal class DraftScrollBar : ScrollBar
             int thumb = (int)Math.Round(length * (double)LargeChange / (Maximum - Minimum + 1d));
             thumb = Math.Clamp(thumb, Math.Min(Scale(28), length), length);
             int range = LastValue - Minimum;
-            int offset = range > 0 ? (int)Math.Round((length - thumb) * ((Value - Minimum) / (double)range)) : 0;
-            return Horizontal ? new Rectangle(track.Left + offset, track.Top, thumb, track.Height)
-                : new Rectangle(track.Left, track.Top + offset, track.Width, thumb);
+            float offset = range > 0 ? (length - thumb) * ((Value - Minimum) / (float)range) : 0;
+            return Horizontal ? new RectangleF(track.Left + offset, track.Top, thumb, track.Height)
+                : new RectangleF(track.Left, track.Top + offset, track.Width, thumb);
         }
     }
 
@@ -78,11 +82,11 @@ internal class DraftScrollBar : ScrollBar
             DrawPill(Track, Scale(7), DraftPalette.Blend(BackColor, palette.LocalSignal, 0.15));
         Color color = highContrast ? engaged ? SystemColors.Highlight : SystemColors.WindowText
             : DraftPalette.Blend(BackColor, palette.Accent, dragging ? 0.78 : engaged ? 0.59 : 0.34);
-        DrawPill(ThumbBounds, Scale(engaged || highContrast ? 7 : 5), color);
+        DrawPill(ThumbGeometry, Scale(engaged || highContrast ? 7 : 5), color);
 
-        void DrawPill(Rectangle bounds, int width, Color ink)
+        void DrawPill(RectangleF bounds, int width, Color ink)
         {
-            int length = Length(bounds);
+            float length = Horizontal ? bounds.Width : bounds.Height;
             if (length == 0) return;
             float stroke = Math.Min(width, length);
             float radius = stroke / 2;

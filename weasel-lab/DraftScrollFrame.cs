@@ -31,6 +31,7 @@ internal sealed class DraftScrollFrame : Panel
         observer = new ScrollObserver(RefreshScrollbars);
         content.HandleCreated += (_, _) => ObserveContent();
         content.HandleDestroyed += (_, _) => observer.Detach();
+        if (content is RichTextBox rich) rich.VScroll += (_, _) => RefreshScrollbars();
         content.BackColorChanged += (_, _) => RefreshScrollbars();
         Resize += (_, _) => RefreshScrollbars();
         if (content.IsHandleCreated) ObserveContent();
@@ -58,6 +59,16 @@ internal sealed class DraftScrollFrame : Panel
                     : new Point(-offset.X, bar.Value);
             }
             else if (content is ListBox list) list.TopIndex = bar.Value;
+            else if (content is RichTextBox rich && axis == VerticalBar && rich.IsHandleCreated)
+            {
+                // RichEdit can scale its scrollbar range for long documents. Convert
+                // its page units to client pixels without moving the selection.
+                int y = (int)Math.Round((bar.Value - bar.Minimum) * (double)rich.ClientSize.Height /
+                    Math.Max(1, bar.LargeChange));
+                var position = new Point(0, y);
+                const int EmSetScrollPos = 0x04DE;
+                SendMessage(rich.Handle, EmSetScrollPos, IntPtr.Zero, ref position);
+            }
             RefreshScrollbars();
         };
         return bar;
@@ -174,6 +185,9 @@ internal sealed class DraftScrollFrame : Panel
 
     [DllImport("user32.dll")]
     private static extern bool GetScrollInfo(IntPtr handle, int bar, ref ScrollInfo info);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern IntPtr SendMessage(IntPtr handle, int message, IntPtr wParam, ref Point position);
 
     [DllImport("user32.dll")]
     private static extern int GetSystemMetricsForDpi(int metric, uint dpi);

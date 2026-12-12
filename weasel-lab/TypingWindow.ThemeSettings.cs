@@ -10,9 +10,9 @@ public sealed partial class TypingWindow
     {
         private readonly DraftThemeSample sample;
         private readonly TableLayoutPanel colors;
-        private readonly Button background;
-        private readonly Button ink;
-        private readonly Button accent;
+        private readonly DraftSettingsButton background;
+        private readonly DraftSettingsButton ink;
+        private readonly DraftSettingsButton accent;
 
         public DraftThemeSettings Selection { get; private set; }
 
@@ -23,11 +23,12 @@ public sealed partial class TypingWindow
             Dock = DockStyle.Fill;
             Margin = Padding.Empty;
             ColumnCount = 1;
-            RowCount = 3;
+            RowCount = 4;
             ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             RowStyles.Add(new RowStyle(SizeType.AutoSize));
             RowStyles.Add(new RowStyle(SizeType.Absolute, px(66)));
             RowStyles.Add(new RowStyle(SizeType.Absolute, px(38)));
+            RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var preset = new DraftSettingsChoice(window, cloud: false, cycleWithArrow: true)
             {
@@ -59,17 +60,16 @@ public sealed partial class TypingWindow
             Controls.Add(colors, 0, 2);
             RefreshSample();
 
-            Button AddColor(string label, int column, Func<string> read, Func<string, DraftThemeSettings> update)
+            DraftSettingsButton AddColor(string label, int column, Func<string> read, Func<string, DraftThemeSettings> update)
             {
-                var button = new Button
+                var button = new DraftSettingsButton
                 {
-                    Text = label, Dock = DockStyle.Fill, FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
-                    Margin = new Padding(0, 0, column < 2 ? px(8) : 0, 0), UseVisualStyleBackColor = false
+                    Text = label, Dock = DockStyle.Fill, VisualStyle = DraftSettingsButtonStyle.Outline,
+                    Margin = new Padding(0, 0, column < 2 ? px(8) : 0, 0)
                 };
-                button.FlatAppearance.BorderColor = palette.Rule;
                 button.Click += (_, _) =>
                 {
-                    using var input = new ColorDialog { Color = ReadColor(read(), button.BackColor), FullOpen = true };
+                    using var input = new ColorDialog { Color = ReadColor(read(), button.Swatch ?? palette.Paper), FullOpen = true };
                     if (input.ShowDialog(FindForm()) != DialogResult.OK) return;
                     Selection = update($"#{input.Color.R:X2}{input.Color.G:X2}{input.Color.B:X2}");
                     RefreshSample();
@@ -94,10 +94,10 @@ public sealed partial class TypingWindow
         private static Color ReadColor(string value, Color fallback) =>
             DraftThemeSettings.TryParseColor(value, out Color color) ? color : fallback;
 
-        private static void SetSwatch(Button button, Color color)
+        private static void SetSwatch(DraftSettingsButton button, Color color)
         {
-            button.BackColor = color;
-            button.ForeColor = DraftPalette.Opposite(color);
+            button.Swatch = color;
+            button.Invalidate();
             button.AccessibleName = $"{button.Text} #{color.R:X2}{color.G:X2}{color.B:X2}";
         }
     }

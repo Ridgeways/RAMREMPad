@@ -18,6 +18,7 @@ public sealed partial class TypingWindow
     private long? draftTotalOutputTokens;
     private long? draftTotalReasoningTokens;
     private long? draftTotalCachedInputTokens;
+    private long? draftTotalCacheWriteTokens;
     private int draftCloudResponseCount;
     private int draftCloudReportedCount;
     private ToolStripDropDown draftCloudUsagePopup;
@@ -98,6 +99,7 @@ public sealed partial class TypingWindow
         string model, TrialCloudRequest request, CancellationToken cancellationToken)
     {
         bool recorded = false;
+        model = (request.Automatic ? "自动校对 · " : "手动改句 · ") + model;
         var response = await decoder.DecodeWithUsageAsync(request, cancellationToken, usage =>
         {
             recorded = true;
@@ -106,7 +108,7 @@ public sealed partial class TypingWindow
         if (!recorded)
         {
             var usage = new TrialCloudDecoder.CloudUsage(response.InputTokens, response.OutputTokens,
-                response.ReasoningTokens, response.CachedInputTokens);
+                response.ReasoningTokens, response.CachedInputTokens, response.CacheWriteTokens);
             Post(() => RecordDraftCloudUsage(model, usage));
         }
         return response;
@@ -117,12 +119,14 @@ public sealed partial class TypingWindow
         draftLastCloudModel = model;
         draftLastCloudUsage = usage;
         draftCloudResponseCount++;
-        if (usage.InputTokens.HasValue || usage.OutputTokens.HasValue || usage.ReasoningTokens.HasValue || usage.CachedInputTokens.HasValue)
+        if (usage.InputTokens.HasValue || usage.OutputTokens.HasValue || usage.ReasoningTokens.HasValue ||
+            usage.CachedInputTokens.HasValue || usage.CacheWriteTokens.HasValue)
             draftCloudReportedCount++;
         draftTotalInputTokens = AddTotal(draftTotalInputTokens, usage.InputTokens);
         draftTotalOutputTokens = AddTotal(draftTotalOutputTokens, usage.OutputTokens);
         draftTotalReasoningTokens = AddTotal(draftTotalReasoningTokens, usage.ReasoningTokens);
         draftTotalCachedInputTokens = AddTotal(draftTotalCachedInputTokens, usage.CachedInputTokens);
+        draftTotalCacheWriteTokens = AddTotal(draftTotalCacheWriteTokens, usage.CacheWriteTokens);
         UpdateDraftCloudFooter();
 
         static long? AddTotal(long? total, int? value) => value.HasValue ? total.GetValueOrDefault() + value.Value : total;
@@ -193,6 +197,8 @@ public sealed partial class TypingWindow
             AddMetric("输入", latest?.InputTokens, draftTotalInputTokens);
             if (draftTotalCachedInputTokens.HasValue)
                 AddMetric("缓存命中", latest?.CachedInputTokens, draftTotalCachedInputTokens, detail: true);
+            if (draftTotalCacheWriteTokens.HasValue)
+                AddMetric("缓存写入", latest?.CacheWriteTokens, draftTotalCacheWriteTokens, detail: true);
             AddMetric("输出", latest?.OutputTokens, draftTotalOutputTokens);
             if (draftTotalReasoningTokens.HasValue)
                 AddMetric("模型推理", latest?.ReasoningTokens, draftTotalReasoningTokens, detail: true);

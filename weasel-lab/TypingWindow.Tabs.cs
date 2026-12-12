@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
@@ -58,6 +59,13 @@ public sealed partial class TypingWindow
     private FlowLayoutPanel draftTabsFlow;
     private DraftCommandButton addDraftTab;
     private bool sizingDraftTabs;
+    private (Point Screen, int Time)? draftTabMouseActivation;
+    private DraftToolTip draftTabPathTip;
+    private Timer draftTabPathDelay;
+    private DraftTab draftTabPathTarget;
+
+    [DllImport("user32.dll")]
+    private static extern int GetMessageTime();
 
     private sealed class DraftTabStrip : Panel
     {
@@ -77,6 +85,27 @@ public sealed partial class TypingWindow
 
     private void InitializeDraftTabs()
     {
+        draftTabPathTip = new DraftToolTip { AutoPopDelay = 4000 };
+        draftTabPathDelay = new Timer { Interval = 2000 };
+        draftTabPathDelay.Tick += (_, _) =>
+        {
+            draftTabPathDelay.Stop();
+            var tab = draftTabPathTarget;
+            if (tab?.Path == null || !tab.SelectButton.Visible || !ContainsFocus) return;
+            var button = tab.SelectButton;
+            draftTabPathTip.Show(tab.Path, button, button.Padding.Left, button.Height + DraftPopupPixels(2),
+                draftTabPathTip.AutoPopDelay);
+        };
+        Deactivate += (_, _) =>
+        {
+            draftTabMouseActivation = null;
+            HideDraftTabPath();
+        };
+        Disposed += (_, _) =>
+        {
+            draftTabPathDelay.Dispose();
+            draftTabPathTip.Dispose();
+        };
         Color background = DraftPalette.Current.TabStrip;
         draftTabsStrip = new DraftTabStrip { BackColor = background, Margin = Padding.Empty };
         draftTabsFlow = new FlowLayoutPanel
@@ -84,6 +113,7 @@ public sealed partial class TypingWindow
             AutoScroll = true, WrapContents = false, BackColor = background,
             Margin = Padding.Empty, AccessibleName = "文档标签页"
         };
+        draftTabsFlow.Scroll += (_, _) => HideDraftTabPath();
         addDraftTab = DraftCommand("＋", "新建标签页（Ctrl+T）");
         addDraftTab.Dock = DockStyle.None;
         addDraftTab.Click += (_, _) => NewDraftFile();
@@ -152,6 +182,8 @@ public sealed partial class TypingWindow
 
     private void ActivateDraftTab(DraftTab tab)
     {
+        draftTabMouseActivation = null;
+        HideDraftTabPath();
         if (tab == null || tab == activeDraftTab) { editor.Focus(); return; }
         ApplyPendingDraftZoom();
         FinishDraftComposition();
@@ -191,24 +223,62 @@ public sealed partial class TypingWindow
         ApplyDraftReplies();
     }
 
+    private void HideDraftTabPath()
+    {
+        if (draftTabPathTarget == null) return;
+        draftTabPathDelay.Stop();
+        var button = draftTabPathTarget.SelectButton;
+        draftTabPathTarget = null;
+        if (button.IsHandleCreated) draftTabPathTip.Hide(button);
+    }
+
+    private static bool IsDraftTabDoubleClick((Point Screen, int Time) first, Point second, int time)
+    {
+        // Message timestamps wrap. Use time on the input queue even if a large file slowed the switch.
+        Size size = SystemInformation.DoubleClickSize;
+        return unchecked((uint)(time - first.Time)) <= SystemInformation.DoubleClickTime &&
+            Math.Abs(first.Screen.X - second.X) * 2 <= size.Width &&
+            Math.Abs(first.Screen.Y - second.Y) * 2 <= size.Height;
+    }
+
     private void AddDraftTabButton(DraftTab tab)
     {
         tab.View = new Panel { BackColor = DraftPalette.Current.TabStrip, Cursor = Cursors.Hand };
-        tab.SelectButton = DraftCommand("", tab.Name);
-        tab.SelectButton.Dock = DockStyle.None;
-        tab.CloseButton = DraftCommand("×", "关闭 " + tab.Name);
-        tab.CloseButton.Dock = DockStyle.None;
-        tab.View.MouseClick += (_, e) =>
+        tab.SelectButton = new DraftCommandButton { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        tab.CloseButton = new DraftCommandButton { Text = "×", IconKind = DraftCommandIcon.TabClose, Margin = Padding.Empty };
+        tab.SelectButton.MouseEnter += (_, _) =>
         {
-            if (e.Button == MouseButtons.Left) ActivateDraftTab(tab);
+            HideDraftTabPath();
+            if (tab.Path == null) return;
+            draftTabPathTarget = tab;
+            draftTabPathDelay.Start();
         };
-        tab.SelectButton.Click += (_, _) => ActivateDraftTab(tab);
-        tab.CloseButton.Click += (_, _) =>
+        tab.SelectButton.MouseLeave += (_, _) => { if (draftTabPathTarget == tab) HideDraftTabPath(); };
+        tab.SelectButton.MouseDown += (_, _) => HideDraftTabPath();
+        tab.CloseButton.MouseEnter += (_, _) => HideDraftTabPath();
+        tab.SelectButton.Click += (_, e) =>
         {
-            if (tab == activeDraftTab) CloseDraftTab(tab);
+            // Activation may scroll the strip and put a different HWND under the pointer.
+            (Point Screen, int Time)? click = tab != activeDraftTab && e is MouseEventArgs { Button: MouseButtons.Left } mouse
+                ? (tab.SelectButton.PointToScreen(mouse.Location), GetMessageTime()) : null;
+            ActivateDraftTab(tab);
+            draftTabMouseActivation = click;
         };
-        tab.View.Controls.Add(tab.SelectButton);
+        tab.CloseButton.Click += (_, e) =>
+        {
+            if (tab != activeDraftTab) return;
+            var first = draftTabMouseActivation;
+            draftTabMouseActivation = null;
+            if (first.HasValue && e is MouseEventArgs { Button: MouseButtons.Left } mouse &&
+                IsDraftTabDoubleClick(first.Value, tab.CloseButton.PointToScreen(mouse.Location), GetMessageTime()))
+            {
+                editor.Focus();
+                return;
+            }
+            CloseDraftTab(tab);
+        };
         tab.View.Controls.Add(tab.CloseButton);
+        tab.View.Controls.Add(tab.SelectButton);
         draftTabs.Add(tab);
         draftTabsFlow.Controls.Add(tab.View);
         tab.Document.TextChanged += (_, _) =>
@@ -228,15 +298,16 @@ public sealed partial class TypingWindow
         tab.SelectButton.Selected = active;
         tab.CloseButton.Visible = active;
         tab.SelectButton.AccessibleName = label;
+        if (tab == draftTabPathTarget && tab.SelectButton.AccessibleDescription != tab.Path) HideDraftTabPath();
+        tab.SelectButton.AccessibleDescription = tab.Path;
         tab.CloseButton.AccessibleName = "关闭 " + tab.Name;
-        draftTools.SetToolTip(tab.SelectButton, tab.Path ?? tab.Name);
-        draftTools.SetToolTip(tab.CloseButton, tab.CloseButton.AccessibleName);
         if (resized) SizeDraftTabs();
     }
 
     private void SizeDraftTabs()
     {
         if (draftTabsStrip == null || sizingDraftTabs) return;
+        HideDraftTabPath();
         sizingDraftTabs = true;
         draftTabsFlow.SuspendLayout();
         try { ArrangeDraftTabs(); }
@@ -253,27 +324,30 @@ public sealed partial class TypingWindow
         int gap = DraftPopupPixels(4);
         int stripWidth = draftTabsStrip.ClientSize.Width;
         int buttonWidth = Math.Min(DraftPopupPixels(34), stripWidth);
-        int closeWidth = DraftPopupPixels(22);
-        int closeHeight = Math.Min(height, DraftPopupPixels(22));
-        int closeInset = DraftPopupPixels(9);
-        int closeGap = DraftPopupPixels(10);
-        draftTabsFlow.Padding = new Padding(DraftPopupPixels(10), gap, gap, gap);
-        int totalWidth = draftTabsFlow.Padding.Horizontal;
-        foreach (DraftTab tab in draftTabs)
+        int closeWidth = height;
+        // Give every pixel of the row to a button. Keep the spacing inside its
+        // painted content, splitting the gap between adjacent hit targets.
+        int rowHeight = height + gap * 2;
+        int totalWidth = 0;
+        for (int i = 0; i < draftTabs.Count; i++)
         {
+            DraftTab tab = draftTabs[i];
             int label = TextRenderer.MeasureText(tab.SelectButton.Text, tab.SelectButton.Font).Width;
-            int width = Math.Clamp(label + DraftPopupPixels(52), DraftPopupPixels(116), DraftPopupPixels(212));
-            tab.View.Margin = new Padding(0, 0, gap, 0);
-            tab.View.Size = new Size(width, height);
-            int closeLeft = width - closeInset - closeWidth;
-            tab.SelectButton.SetBounds(0, 0, closeLeft - closeGap, height);
-            tab.CloseButton.SetBounds(closeLeft, (height - closeHeight) / 2, closeWidth, closeHeight);
-            totalWidth += width + tab.View.Margin.Horizontal;
+            int width = Math.Clamp(label + DraftPopupPixels(34), DraftPopupPixels(86), DraftPopupPixels(202));
+            int left = i == 0 ? DraftPopupPixels(10) : gap / 2;
+            int right = i == draftTabs.Count - 1 ? 2 * gap : gap - gap / 2;
+            tab.View.Margin = Padding.Empty;
+            tab.View.Size = new Size(left + width + right, rowHeight);
+            tab.SelectButton.Padding = new Padding(left, gap, right, gap);
+            tab.SelectButton.TabCloseSpace = closeWidth - DraftPopupPixels(5);
+            tab.CloseButton.SetBounds(left + width - closeWidth, gap, closeWidth, height);
+            totalWidth += tab.View.Width;
         }
         int flowWidth = Math.Min(totalWidth, stripWidth - buttonWidth);
-        int stripHeight = height + 2 * gap + (flowWidth < totalWidth ? DraftScrollFrame.HorizontalBarHeight(DeviceDpi) : 0);
+        int stripHeight = rowHeight + (flowWidth < totalWidth ? DraftScrollFrame.HorizontalBarHeight(DeviceDpi) : 0);
         draftTabsViewport.SetBounds(0, 0, flowWidth, stripHeight);
-        addDraftTab.SetBounds(flowWidth, gap, buttonWidth, height);
+        addDraftTab.Padding = new Padding(0, gap, 0, gap);
+        addDraftTab.SetBounds(flowWidth, 0, buttonWidth, rowHeight);
         draftTabsStrip.Height = stripHeight;
     }
 
@@ -308,6 +382,7 @@ public sealed partial class TypingWindow
     private void CloseDraftTab(DraftTab tab)
     {
         if (tab == null || !draftTabs.Contains(tab)) return;
+        HideDraftTabPath();
         DraftTab previous = activeDraftTab;
         if (tab == activeDraftTab || tab.Changed)
         {
@@ -345,6 +420,7 @@ public sealed partial class TypingWindow
             ActivateDraftTab(previous);
             return false;
         }
+        if (activeDraftTab != previous) ActivateDraftTab(previous);
         return true;
     }
 

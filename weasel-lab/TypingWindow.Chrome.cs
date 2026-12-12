@@ -289,12 +289,14 @@ public sealed partial class TypingWindow
     private void UpdateDraftCloudFooter()
     {
         if (draftStatus == null) return;
-        draftCloudSwitch.Checked = draftDecoder != null;
+        draftCloudSwitch.Checked = ReviewRunning;
         int waiting = draft.Reviews.Count(item => item.Request != null) + draftReplies.Count;
         int suggestions = draft.Reviews.Count(item => item.Proposal != null);
         var latest = LatestDraftCloudNotice(unread: true);
         draftStatus.Selected = waiting > 0 || suggestions > 0 || latest != null;
-        string summary = waiting > 0 ? (waiting == 1 ? "重选中" : $"{waiting} 句重选中") :
+        bool automatic = draft.Reviews.Any(item => item.Automatic && item.Request != null) ||
+            draftReplies.Any(reply => reply.Review.Automatic);
+        string summary = waiting > 0 ? (waiting == 1 ? (automatic ? "校对中" : "重选中") : $"{waiting} 句重选中") :
             suggestions > 0 ? (suggestions == 1 ? "建议" : $"{suggestions} 条建议") : latest?.Summary ?? "详情";
         if (draftStatus.Text != summary) draftStatus.Text = summary;
         string tooltip = "改句详情 · 建议、用量和模型设置";
@@ -345,6 +347,36 @@ public sealed partial class TypingWindow
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
+    private void InitializeDraftFirstPaint()
+    {
+        // Size the real window (including maximized layouts) without presenting
+        // an unpainted client area. Painting still works if DWM declines the cloak.
+        const int cloak = 13; // DWMWA_CLOAK
+        IntPtr held = IntPtr.Zero;
+        Load += (_, _) =>
+        {
+            int hide = 1;
+            if (OperatingSystem.IsWindowsVersionAtLeast(6, 2) &&
+                DwmSetWindowAttribute(Handle, cloak, ref hide, sizeof(int)) == 0) held = Handle;
+        };
+        Shown += (_, _) =>
+        {
+            // Shown runs before queued WM_PAINTs. Finish the entire child tree
+            // before recovery or opening a command-line file can block the UI.
+            try
+            {
+                RedrawDraftSurface(Handle);
+            }
+            finally
+            {
+                int show = 0;
+                if (held != IntPtr.Zero && IsHandleCreated && held == Handle)
+                    DwmSetWindowAttribute(held, cloak, ref show, sizeof(int));
+                held = IntPtr.Zero;
+            }
+        };
+    }
+
     private static void ApplyDraftCaptionColors(IntPtr window)
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) || SystemInformation.HighContrast) return;
@@ -357,7 +389,7 @@ public sealed partial class TypingWindow
         DwmSetWindowAttribute(window, textColor, ref text, sizeof(int));
     }
 
-    private enum DraftCommandIcon { None, File, ScrollToEnd }
+    private enum DraftCommandIcon { None, File, ScrollToEnd, TabClose }
 
     private sealed class DraftCommandButton : Button
     {
@@ -365,6 +397,7 @@ public sealed partial class TypingWindow
         private bool selected;
         private bool dropDownIndicator;
         public DraftCommandIcon IconKind { get; init; }
+        public int TabCloseSpace { get; set; }
         public bool Cloud { get; init; }
         public bool QuietCloud { get; init; }
         public bool DropDownIndicator
@@ -388,6 +421,11 @@ public sealed partial class TypingWindow
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            if (!Visible) hovered = false;
+            base.OnVisibleChanged(e);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -395,9 +433,27 @@ public sealed partial class TypingWindow
             var palette = DraftPalette.Current;
             Color accent = Cloud && !QuietCloud ? palette.CloudAccent : palette.Accent;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            graphics.Clear(Parent?.BackColor ?? TrialDocumentEditor.Chrome);
             float dpi = DeviceDpi / 96f * DraftControlUiScale(this);
-            var bounds = new RectangleF(dpi, dpi, Width - 2 * dpi, Height - 2 * dpi);
+            bool tabClose = IconKind == DraftCommandIcon.TabClose;
+            graphics.Clear(Parent?.BackColor ?? TrialDocumentEditor.Chrome);
+            int contentWidth = Width - Padding.Horizontal;
+            int labelWidth = contentWidth - (selected ? TabCloseSpace : 0);
+            var bounds = new RectangleF(Padding.Left + dpi, Padding.Top + dpi,
+                contentWidth - 2 * dpi, Height - Padding.Vertical - 2 * dpi);
+            if (tabClose)
+            {
+                // Continue the active tab's outline. Clip the left corners off the
+                // button so its warning fill meets the label along a straight edge.
+                bounds.X = -6 * dpi;
+                bounds.Width = Width - dpi - bounds.X;
+            }
+            else if (TabCloseSpace > 0 && !selected)
+            {
+                // The entire slot selects an inactive file, including the space
+                // where its close button will appear after activation.
+                bounds.X = 0;
+                bounds.Width = Width;
+            }
             if (bounds.Width <= 0 || bounds.Height <= 0) return;
             bool scrollToEnd = IconKind == DraftCommandIcon.ScrollToEnd;
             if (scrollToEnd)
@@ -405,10 +461,11 @@ public sealed partial class TypingWindow
                 float size = Math.Min(22 * dpi, Math.Min(bounds.Width, bounds.Height));
                 bounds = new RectangleF((Width - size) / 2, (Height - size) / 2, size, size);
             }
-            if (scrollToEnd || selected && !QuietCloud || hovered || Focused)
+            if (tabClose || scrollToEnd || selected && !QuietCloud || hovered || Focused)
             {
                 using var shape = DraftChromeShape(bounds, 6 * dpi);
-                Color background = QuietCloud ? palette.PopupPaper :
+                Color background = tabClose ? (hovered ? palette.TabCloseHover : palette.Selected) :
+                    QuietCloud ? palette.PopupPaper :
                     Cloud ? (selected ? palette.CloudSelected : palette.CloudPaper) :
                     (selected ? palette.Selected : palette.Hover);
                 if (scrollToEnd && !hovered && !Focused) background = palette.Segment;
@@ -420,7 +477,8 @@ public sealed partial class TypingWindow
                         { StartCap = LineCap.Round, EndCap = LineCap.Round };
                     float halfLength = Math.Min(8 * dpi, bounds.Width / 4);
                     float y = bounds.Bottom - 2 * dpi;
-                    graphics.DrawLine(marker, Width / 2f - halfLength, y, Width / 2f + halfLength, y);
+                    float center = Padding.Left + labelWidth / 2f;
+                    graphics.DrawLine(marker, center - halfLength, y, center + halfLength, y);
                 }
                 if (Focused && ShowFocusCues)
                 {
@@ -431,6 +489,11 @@ public sealed partial class TypingWindow
 
             Color ink = !QuietCloud && (Cloud || selected) ? accent : palette.SecondaryInk;
             if (hovered && !Cloud || QuietCloud && selected) ink = palette.Ink;
+            if (tabClose)
+            {
+                // Use the same typeface and stroke weight as the file name.
+                ink = hovered ? palette.TabCloseInk : palette.SecondaryInk;
+            }
             if (scrollToEnd)
             {
                 DrawChevron(graphics, ink, Width / 2f, Height / 2f - 2.25f * dpi, 4.5f * dpi, dpi);
@@ -438,7 +501,9 @@ public sealed partial class TypingWindow
             }
 
             using var brush = new SolidBrush(ink);
-            var label = new RectangleF(5 * dpi, 0, Width - 10 * dpi, Height);
+            var label = tabClose ? new RectangleF(0, 0, Width, Height) :
+                new RectangleF(Padding.Left + 5 * dpi, Padding.Top, labelWidth - 10 * dpi, Height - Padding.Vertical);
+            if (TabCloseSpace > 0 && !selected) label.X = (Width - label.Width) / 2;
             using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
                 FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
             if (IconKind == DraftCommandIcon.File)
