@@ -31,7 +31,7 @@ Set-RegistryValue $documentClass '' 'RAMREMPad Markdown 文档'
 Set-RegistryValue "$documentClass\DefaultIcon" '' "`"$fileIcon`",0"
 Set-RegistryValue "$documentClass\shell\open\command" '' $command
 Set-RegistryValue $capabilities 'ApplicationName' 'RAMREMPad'
-Set-RegistryValue $capabilities 'ApplicationDescription' '拉姆蕾姆记事本，内嵌 Rime 的 Markdown 编辑器。'
+Set-RegistryValue $capabilities 'ApplicationDescription' 'RAMREMPad，内嵌 Rime 的 Markdown 编辑器。'
 Set-RegistryValue $capabilities 'ApplicationIcon' $appIconValue
 foreach ($extension in '.md', '.markdown') {
     Set-RegistryValue "$applications\SupportedTypes" $extension ''
