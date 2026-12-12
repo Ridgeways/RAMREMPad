@@ -13,7 +13,7 @@ public sealed partial class TypingWindow
     private string draftRecoveryDirectory;
     private bool draftRecoveryWriteFailed;
 
-    private void InitializeDraftRecovery(string profileDirectory, bool confirmClose)
+    private void InitializeDraftRecovery(string profileDirectory, bool confirmClose, bool restoreDrafts)
     {
         draftRecoveryDirectory = Path.Combine(profileDirectory, "recovery");
         var timer = new Timer { Interval = 3000 };
@@ -24,7 +24,7 @@ public sealed partial class TypingWindow
         };
         Shown += (_, _) =>
         {
-            RestoreDraftRecovery();
+            if (restoreDrafts) RestoreDraftRecovery();
             timer.Start();
         };
         FormClosing += (_, e) =>

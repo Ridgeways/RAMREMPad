@@ -21,7 +21,7 @@ public sealed partial class TypingWindow
     private bool DraftAutoSaveEnabled { get; set; } = true;
     private bool DraftUsesXiaohe => lab.CurrentInputScheme == RimeLab.XiaoheSchema;
 
-    private void LoadDraftPreferences()
+    private void LoadDraftPreferences(bool includeLayout = true)
     {
         var preferences = new DraftPreferences();
         try
@@ -49,11 +49,12 @@ public sealed partial class TypingWindow
             applyShortcut = null;
         ApplyDraftCloudShortcuts(reviewShortcut, undoShortcut, applyShortcut);
         string scheme = lab.HasInputScheme(preferences.InputScheme) ? preferences.InputScheme : RimeLab.XiaoheSchema;
-        bool schemeChanged = lab.CurrentInputScheme != scheme;
+        bool schemeChanged = lab.CurrentInputScheme != scheme || DraftInputOptionsChanged(preferences.InputOptions, scheme);
         if (!lab.SelectInputScheme(scheme)) SetDraftStatus("无法加载已保存的输入方案");
         ApplyDraftInputOptions(preferences.InputOptions);
         ApplyDraftPreferences(preferences.VerticalCandidates, optionalDraftModel && schemeChanged);
         ApplyDraftTheme(preferences.Theme ?? DraftThemeSettings.Default);
+        if (!includeLayout) return;
         SetDraftUiZoom(preferences.UiZoom, persist: false);
         draftChrome.NavigationFraction = preferences.NavigationFraction;
     }
@@ -100,6 +101,7 @@ public sealed partial class TypingWindow
         ApplyDraftInputOptions(preferences.InputOptions);
         ApplyDraftPreferences(preferences.VerticalCandidates, schemeChanged || inputChanged);
         ApplyDraftTheme(preferences.Theme ?? DraftThemeSettings.Default);
+        foreach (var window in OtherDraftWindows) window.LoadDraftPreferences(includeLayout: false);
     }
 
     private void WriteDraftPreferences(DraftPreferences preferences, byte[] shapeTableChange = null)
@@ -150,11 +152,15 @@ public sealed partial class TypingWindow
     {
         try
         {
-            WriteDraftPreferences(new DraftPreferences(lab.CurrentInputScheme, popup.VerticalLayout, CurrentDraftTheme,
-                draftZoomPercent, draftChrome.NavigationFraction, DraftAutoSaveEnabled, draftCloudReviewShortcut,
-                draftCloudUndoShortcut, draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut));
+            // An older window's resize/close must never undo a change saved in another window.
+            var current = File.Exists(draftPreferencesPath)
+                ? JsonSerializer.Deserialize<DraftPreferences>(File.ReadAllText(draftPreferencesPath)) : null;
+            current ??= new DraftPreferences(lab.CurrentInputScheme, popup.VerticalLayout, CurrentDraftTheme,
+                AutoSave: DraftAutoSaveEnabled, CloudReviewShortcut: draftCloudReviewShortcut,
+                CloudUndoShortcut: draftCloudUndoShortcut, InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut);
+            WriteDraftPreferences(current with { UiZoom = draftZoomPercent, NavigationFraction = draftChrome.NavigationFraction });
         }
-        catch (Exception error) when (IsFileError(error)) { SetDraftStatus("无法保存界面布局"); }
+        catch (Exception error) when (IsFileError(error) || error is JsonException) { SetDraftStatus("无法保存界面布局"); }
     }
 
     private void FinishDraftLayoutSave()
@@ -245,6 +251,8 @@ public sealed partial class TypingWindow
             SaveDraftPreferences(configured with { InputScheme = scheme });
             DraftEditor.DocumentText = "";
             foreach (char key in first + second) require(DispatchEditorCharacter(key), "零声母或声调键未进入输入法");
+            require(CandidatePopup.FormatPreedit(lab.Preedit()) == "ān pái",
+                $"预编辑声调显示错误 · {scheme} · {lab.Preedit()}");
             require(DispatchEditorCharacter(' ') && draft.Text == "安排" && lab.CloudPinyin(first, scheme, null) == "an1" &&
                 lab.CloudPinyin(second, scheme, null) == "pai2", $"零声母或声调读音错误 · {scheme} · {draft.Text}");
         }

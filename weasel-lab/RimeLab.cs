@@ -7,6 +7,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 // librime's Windows C ABI. See src/rime_api.h in the 1.13.1 and 1.18.0 releases.
 public sealed class RimeLab : IDisposable
@@ -261,16 +262,37 @@ public sealed class RimeLab : IDisposable
 
     private static IntPtr libraryHandle;
     private static string libraryFingerprint;
+    // librime setup, deployment and finalization are process-wide. All live
+    // sessions (including short-lived previews) run on the owner's UI thread.
+    private static int engineInUse;
+    private readonly int ownerThread = Environment.CurrentManagedThreadId;
+    private readonly RimeLab root;
+    private readonly HashSet<RimeLab> children;
     private readonly GetInput getInput;
     private readonly Dictionary<string, string> auxiliaryShapeCodes;
     private readonly string shapeTablePath;
+    private int shapeTableCount;
+    private bool shapeTableRestartRequired;
     internal bool HasShapeTable => auxiliaryShapeCodes.Count != 0;
-    internal int ShapeTableCount { get; private set; }
-    internal bool ShapeTableRestartRequired { get; private set; }
-    private readonly HashSet<string> availableSchemes = new() { XiaoheSchema };
+    internal int ShapeTableCount => root.shapeTableCount;
+    internal bool ShapeTableRestartRequired => root.shapeTableRestartRequired;
+    private readonly HashSet<string> availableSchemes;
     private readonly Dictionary<(string Scheme, string Input), string> cloudReadings = new();
     private UIntPtr session;
     private bool initialized;
+    private bool disposed;
+
+    private void VerifyAccess()
+    {
+        if (disposed) throw new ObjectDisposedException(nameof(RimeLab));
+        if (Environment.CurrentManagedThreadId != ownerThread)
+            throw new InvalidOperationException("请在创建 Rime 引擎的线程访问输入会话。");
+    }
+
+    private UIntPtr Session
+    {
+        get { VerifyAccess(); return session; }
+    }
 
     public RimeLab(string libraryPath, string shared, string user, string staging, string logs, bool deploy)
         : this(libraryPath, shared, user, staging, logs, deploy, null, null)
@@ -280,49 +302,54 @@ public sealed class RimeLab : IDisposable
     internal RimeLab(string libraryPath, string shared, string user, string staging, string logs, bool deploy,
         string prebuilt, IEnumerable<string> additionalSchemas)
     {
-        shapeTablePath = Path.Combine(user, "lua", "aux_code", "flypy_full.txt");
-        CheckShapeTablePaths();
-        ApplyPendingShapeTable();
-        auxiliaryShapeCodes = ReadAuxiliaryShapeCodes(shapeTablePath);
-        ShapeTableCount = auxiliaryShapeCodes.Count;
-        if (libraryHandle == IntPtr.Zero)
-        {
-            using var library = File.OpenRead(libraryPath);
-            libraryFingerprint = Convert.ToHexString(SHA256.HashData(library));
-            libraryHandle = NativeLibrary.Load(libraryPath);
-            NativeLibrary.SetDllImportResolver(typeof(RimeLab).Assembly,
-                (name, _, _) => name == Library ? libraryHandle : IntPtr.Zero);
-        }
-
-        IntPtr api = rime_get_api();
-        // The API's first field is a versioning integer, followed by native
-        // pointers. get_input is the 70th pointer in librime 1.13.1 and 1.18.0.
-        const int InputPointerIndex = 69;
-        int offset = IntPtr.Size * (InputPointerIndex + 1);
-        if (api == IntPtr.Zero || Marshal.ReadInt32(api) + sizeof(int) < offset + IntPtr.Size)
-            throw new InvalidOperationException("This librime has no get_input API.");
-        getInput = Marshal.GetDelegateForFunctionPointer<GetInput>(Marshal.ReadIntPtr(api, offset));
-
-        var traits = new Traits
-        {
-            DataSize = DataSize<Traits>(),
-            SharedDirectory = shared,
-            UserDirectory = user,
-            DistributionName = "Weasel Project Lab",
-            DistributionCodeName = "Weasel",
-            DistributionVersion = "0.17.4-lab",
-            AppName = "rime.weasel-lab",
-            MinLogLevel = 2,
-            LogDirectory = logs,
-            StagingDirectory = staging,
-            PrebuiltDirectory = prebuilt
-        };
-
-        RimeSetup(ref traits);
-        RimeInitialize(ref traits);
-        initialized = true;
+        root = this;
+        children = new();
+        availableSchemes = new() { XiaoheSchema };
+        if (Interlocked.CompareExchange(ref engineInUse, 1, 0) != 0)
+            throw new InvalidOperationException("Rime 引擎已启动，请使用 CreateSession 创建输入会话。");
         try
         {
+            shapeTablePath = Path.Combine(user, "lua", "aux_code", "flypy_full.txt");
+            CheckShapeTablePaths();
+            ApplyPendingShapeTable();
+            auxiliaryShapeCodes = ReadAuxiliaryShapeCodes(shapeTablePath);
+            shapeTableCount = auxiliaryShapeCodes.Count;
+            if (libraryHandle == IntPtr.Zero)
+            {
+                using var library = File.OpenRead(libraryPath);
+                libraryFingerprint = Convert.ToHexString(SHA256.HashData(library));
+                libraryHandle = NativeLibrary.Load(libraryPath);
+                NativeLibrary.SetDllImportResolver(typeof(RimeLab).Assembly,
+                    (name, _, _) => name == Library ? libraryHandle : IntPtr.Zero);
+            }
+
+            IntPtr api = rime_get_api();
+            // The API's first field is a versioning integer, followed by native
+            // pointers. get_input is the 70th pointer in librime 1.13.1 and 1.18.0.
+            const int InputPointerIndex = 69;
+            int offset = IntPtr.Size * (InputPointerIndex + 1);
+            if (api == IntPtr.Zero || Marshal.ReadInt32(api) + sizeof(int) < offset + IntPtr.Size)
+                throw new InvalidOperationException("This librime has no get_input API.");
+            getInput = Marshal.GetDelegateForFunctionPointer<GetInput>(Marshal.ReadIntPtr(api, offset));
+
+            var traits = new Traits
+            {
+                DataSize = DataSize<Traits>(),
+                SharedDirectory = shared,
+                UserDirectory = user,
+                DistributionName = "Weasel Project Lab",
+                DistributionCodeName = "Weasel",
+                DistributionVersion = "0.17.4-lab",
+                AppName = "rime.weasel-lab",
+                MinLogLevel = 2,
+                LogDirectory = logs,
+                StagingDirectory = staging,
+                PrebuiltDirectory = prebuilt
+            };
+
+            RimeSetup(ref traits);
+            RimeInitialize(ref traits);
+            initialized = true;
             if (deploy)
             {
                 RimeDeployerInitialize(IntPtr.Zero);
@@ -368,18 +395,47 @@ public sealed class RimeLab : IDisposable
         }
     }
 
+    private RimeLab(RimeLab root)
+    {
+        this.root = root;
+        getInput = root.getInput;
+        shapeTablePath = root.shapeTablePath;
+        auxiliaryShapeCodes = root.auxiliaryShapeCodes;
+        availableSchemes = root.availableSchemes;
+        ResetSession();
+    }
+
+    internal RimeLab CreateSession()
+    {
+        VerifyAccess();
+        var child = new RimeLab(root);
+        root.children.Add(child);
+        return child;
+    }
+
     public void ResetSession()
     {
-        if (session != UIntPtr.Zero)
-            RimeDestroySession(session);
+        VerifyAccess();
+        UIntPtr previous = session;
         session = RimeCreateSession();
-        if (session == UIntPtr.Zero || RimeSelectSchema(session, CurrentInputScheme) == 0)
-            throw new InvalidOperationException("无法启动已选择的 Rime 输入方案。");
-        DisableMissingShapeTable();
+        try
+        {
+            if (session == UIntPtr.Zero || RimeSelectSchema(session, CurrentInputScheme) == 0)
+                throw new InvalidOperationException("无法启动已选择的 Rime 输入方案。");
+            DisableMissingShapeTable();
+        }
+        catch
+        {
+            if (session != UIntPtr.Zero) RimeDestroySession(session);
+            session = previous;
+            throw;
+        }
+        if (previous != UIntPtr.Zero) RimeDestroySession(previous);
     }
 
     internal bool SelectInputScheme(string id)
     {
+        VerifyAccess();
         if (!availableSchemes.Contains(id)) return false;
         if (id == CurrentInputScheme) return true;
         string[] sharedOptions = { "ascii_mode", "ascii_punct", "full_shape", "emoji_suggestion", "transcription" };
@@ -463,6 +519,7 @@ public sealed class RimeLab : IDisposable
 
     public string[] Schemas()
     {
+        VerifyAccess();
         if (RimeGetSchemaList(out SchemaList schemas) == 0)
             throw new InvalidOperationException("Cannot read deployed schemas.");
         try
@@ -482,18 +539,18 @@ public sealed class RimeLab : IDisposable
         }
     }
 
-    public void Clear() => RimeClearComposition(session);
+    public void Clear() => RimeClearComposition(Session);
     public bool Press(char key) => PressKey(key);
-    public bool PressKey(int key, int modifiers = 0) => RimeProcessKey(session, key, modifiers) != 0;
+    public bool PressKey(int key, int modifiers = 0) => RimeProcessKey(Session, key, modifiers) != 0;
     public bool SelectCandidate(int index) => index >= 0 &&
-        RimeSelectCandidateOnCurrentPage(session, (UIntPtr)(uint)index) != 0;
+        RimeSelectCandidateOnCurrentPage(Session, (UIntPtr)(uint)index) != 0;
 
     internal bool TryDeleteUserCandidate(int index, string expectedText)
     {
         if (index < 0 || string.IsNullOrEmpty(expectedText)) return false;
 
         var context = new Context { DataSize = DataSize<Context>() };
-        if (RimeGetContext(session, ref context) == 0) return false;
+        if (RimeGetContext(Session, ref context) == 0) return false;
         int absoluteIndex;
         try
         {
@@ -511,15 +568,15 @@ public sealed class RimeLab : IDisposable
         // The native delete API also removes user ranking for built-in words.
         // Check the candidate's source before calling it.
         const string resultProperty = "ramrempad_user_candidate";
-        RimeSetProperty(session, resultProperty, "");
-        RimeSetProperty(session, "ramrempad_probe_candidate", absoluteIndex.ToString(CultureInfo.InvariantCulture));
+        RimeSetProperty(Session, resultProperty, "");
+        RimeSetProperty(Session, "ramrempad_probe_candidate", absoluteIndex.ToString(CultureInfo.InvariantCulture));
         var result = new byte[2];
-        return RimeGetProperty(session, resultProperty, result, (UIntPtr)result.Length) != 0 &&
-            result[0] == (byte)'1' && RimeDeleteCandidateOnCurrentPage(session, (UIntPtr)(uint)index) != 0;
+        return RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) != 0 &&
+            result[0] == (byte)'1' && RimeDeleteCandidateOnCurrentPage(Session, (UIntPtr)(uint)index) != 0;
     }
 
-    public void SetOption(string option, bool enabled) => RimeSetOption(session, option, enabled ? 1 : 0);
-    public bool GetOption(string option) => RimeGetOption(session, option) != 0;
+    public void SetOption(string option, bool enabled) => RimeSetOption(Session, option, enabled ? 1 : 0);
+    public bool GetOption(string option) => RimeGetOption(Session, option) != 0;
     internal void SetDraftInputOptions(bool toneKeys, bool shapeCodes, bool inlineShapeCodes,
         string toneTriggers, string rearShapeTrigger, string inlineShapeTrigger)
     {
@@ -527,9 +584,9 @@ public sealed class RimeLab : IDisposable
         SetOption("ramrempad_no_tone_keys", !toneKeys);
         SetOption("ramrempad_no_shape_codes", !HasShapeTable || !shapeCodes);
         SetOption("ramrempad_no_inline_aux", !HasShapeTable || !inlineShapeCodes);
-        RimeSetProperty(session, "ramrempad_tone_triggers", toneTriggers);
-        RimeSetProperty(session, "ramrempad_rear_aux_trigger", rearShapeTrigger);
-        RimeSetProperty(session, "ramrempad_inline_aux_trigger", inlineShapeTrigger);
+        RimeSetProperty(Session, "ramrempad_tone_triggers", toneTriggers);
+        RimeSetProperty(Session, "ramrempad_rear_aux_trigger", rearShapeTrigger);
+        RimeSetProperty(Session, "ramrempad_inline_aux_trigger", inlineShapeTrigger);
     }
 
     internal bool AuxiliaryShapeEnabled => SupportsAuxiliaryShape(CurrentInputScheme) && !GetOption("ramrempad_no_shape_codes");
@@ -616,6 +673,7 @@ public sealed class RimeLab : IDisposable
 
     internal void SaveShapeTable(byte[] data)
     {
+        VerifyAccess();
         int count = data.Length == 0 ? 0 : DecodeShapeTable(data, strict: true).Count;
         CheckShapeTablePaths();
         string pending = shapeTablePath + ".pending";
@@ -634,8 +692,8 @@ public sealed class RimeLab : IDisposable
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
         else if (File.Exists(pending)) File.Delete(pending);
-        ShapeTableCount = count;
-        ShapeTableRestartRequired = changed;
+        root.shapeTableCount = count;
+        root.shapeTableRestartRequired = changed;
     }
 
     private static Dictionary<string, string> ReadAuxiliaryShapeCodes(string path)
@@ -679,14 +737,14 @@ public sealed class RimeLab : IDisposable
         return codes;
     }
 
-    public string Input() => ReadText(getInput(session));
+    public string Input() => ReadText(getInput(Session));
 
     internal (int Start, int Length)[] LearnedPhraseSpans()
     {
         const int nativeUserPhraseQuery = 0xffe0; // F35, handled by the project Lua processor.
         if (!PressKey(nativeUserPhraseQuery)) return Array.Empty<(int, int)>();
         byte[] value = new byte[1024];
-        if (RimeGetProperty(session, "ramrempad_learned_phrases", value, (UIntPtr)value.Length) == 0)
+        if (RimeGetProperty(Session, "ramrempad_learned_phrases", value, (UIntPtr)value.Length) == 0)
             return Array.Empty<(int, int)>();
         int end = Array.IndexOf(value, (byte)0);
         if (end <= 0) return Array.Empty<(int, int)>();
@@ -723,10 +781,10 @@ public sealed class RimeLab : IDisposable
                 int count = Math.Min(batchSize, characters.Length - start);
                 var text = new StringBuilder(count);
                 for (int i = 0; i < count; i++) text.Append(characters[start + i].ToString());
-                RimeSetProperty(session, "ramrempad_reverse_text", text.ToString());
-                RimeSetProperty(session, "ramrempad_reverse_readings", "");
+                RimeSetProperty(Session, "ramrempad_reverse_text", text.ToString());
+                RimeSetProperty(Session, "ramrempad_reverse_readings", "");
                 if (!PressKey(reverseLookupKey)) break;
-                if (RimeGetProperty(session, "ramrempad_reverse_readings", buffer, (UIntPtr)buffer.Length) == 0) continue;
+                if (RimeGetProperty(Session, "ramrempad_reverse_readings", buffer, (UIntPtr)buffer.Length) == 0) continue;
                 int length = Array.IndexOf(buffer, (byte)0);
                 if (length <= 0 || length == buffer.Length - 1) continue;
                 string[] lines = Encoding.UTF8.GetString(buffer, 0, length).Split('\n');
@@ -744,6 +802,7 @@ public sealed class RimeLab : IDisposable
 
     internal string CloudPinyin(string keys, string scheme, string recorded)
     {
+        VerifyAccess();
         if (string.IsNullOrEmpty(keys) || !HasInputScheme(scheme)) return null;
         int shape = AuxiliaryShapeStart(keys, scheme);
         string input = shape >= 0 ? keys[..shape] : keys;
@@ -778,7 +837,7 @@ public sealed class RimeLab : IDisposable
     private string ReadCloudCandidatePinyin(string code, string scheme)
     {
         var context = new Context { DataSize = DataSize<Context>() };
-        if (RimeGetContext(session, ref context) == 0) return null;
+        if (RimeGetContext(Session, ref context) == 0) return null;
         try
         {
             string preedit = NormalizeCloudPinyin(ReadText(context.Composition.Preedit));
@@ -869,7 +928,7 @@ public sealed class RimeLab : IDisposable
                 var word = FindModelWord(changed, first, characters, phonetic, separator, deadline);
                 if (word == null) continue;
                 int row = FindLexicalCandidate(word.Value.Input, word.Value.Text, deadline);
-                if (row < 0 || RimeSelectCandidate(session, (UIntPtr)(uint)row) == 0) continue;
+                if (row < 0 || RimeSelectCandidate(Session, (UIntPtr)(uint)row) == 0) continue;
                 _ = TakeCommit();
                 Clear();
                 first = word.Value.End;
@@ -905,8 +964,8 @@ public sealed class RimeLab : IDisposable
     private int FindLexicalCandidate(string input, string text, long deadline)
     {
         const int candidateLimit = 64;
-        if (Stopwatch.GetTimestamp() >= deadline || RimeSetInput(session, input) == 0 ||
-            RimeCandidateListBegin(session, out CandidateIterator iterator) == 0)
+        if (Stopwatch.GetTimestamp() >= deadline || RimeSetInput(Session, input) == 0 ||
+            RimeCandidateListBegin(Session, out CandidateIterator iterator) == 0)
             return -1;
         try
         {
@@ -915,10 +974,10 @@ public sealed class RimeLab : IDisposable
             {
                 if (ReadText(iterator.Candidate.Text) != text) continue;
                 const string resultProperty = "ramrempad_lexical_candidate";
-                RimeSetProperty(session, resultProperty, "");
-                RimeSetProperty(session, "ramrempad_probe_lexical", iterator.Index.ToString(CultureInfo.InvariantCulture));
+                RimeSetProperty(Session, resultProperty, "");
+                RimeSetProperty(Session, "ramrempad_probe_lexical", iterator.Index.ToString(CultureInfo.InvariantCulture));
                 var result = new byte[2];
-                if (RimeGetProperty(session, resultProperty, result, (UIntPtr)result.Length) != 0 && result[0] == (byte)'1')
+                if (RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) != 0 && result[0] == (byte)'1')
                     return iterator.Index;
             }
             return -1;
@@ -931,6 +990,7 @@ public sealed class RimeLab : IDisposable
 
     private T Preview<T>(string keys, string schema, T fallback, Func<T> result)
     {
+        VerifyAccess();
         if (!availableSchemes.Contains(schema)) return fallback;
         UIntPtr compositionSession = session;
         session = UIntPtr.Zero;
@@ -952,7 +1012,7 @@ public sealed class RimeLab : IDisposable
     public bool CaretAtEnd()
     {
         var context = new Context { DataSize = DataSize<Context>() };
-        if (RimeGetContext(session, ref context) == 0)
+        if (RimeGetContext(Session, ref context) == 0)
             return false;
         try { return context.Composition.Cursor == context.Composition.Length; }
         finally { RimeFreeContext(ref context); }
@@ -961,25 +1021,46 @@ public sealed class RimeLab : IDisposable
     public int HighlightedIndex()
     {
         var context = new Context { DataSize = DataSize<Context>() };
-        if (RimeGetContext(session, ref context) == 0)
+        if (RimeGetContext(Session, ref context) == 0)
             return -1;
         try { return context.Menu.Count > 0 ? context.Menu.Highlight : -1; }
         finally { RimeFreeContext(ref context); }
     }
 
-    public string Preedit()
+    public string Preedit() => Preedit(out _);
+
+    internal string Preedit(out string selected)
     {
+        selected = "";
         var context = new Context { DataSize = DataSize<Context>() };
-        if (RimeGetContext(session, ref context) == 0)
+        if (RimeGetContext(Session, ref context) == 0)
             return "";
-        try { return ReadText(context.Composition.Preedit); }
+        try
+        {
+            var composition = context.Composition;
+            if (composition.Preedit != IntPtr.Zero && composition.SelectionStart > 0 &&
+                composition.SelectionStart <= composition.Length)
+                selected = Marshal.PtrToStringUTF8(composition.Preedit, composition.SelectionStart);
+            return ReadText(composition.Preedit);
+        }
         finally { RimeFreeContext(ref context); }
+    }
+
+    internal int ConfirmedKeyCount()
+    {
+        const string property = "ramrempad_confirmed_keys";
+        RimeSetProperty(Session, property, "");
+        RimeSetProperty(Session, "ramrempad_probe_confirmed", "1");
+        byte[] value = new byte[16];
+        if (RimeGetProperty(Session, property, value, (UIntPtr)value.Length) == 0) return 0;
+        int length = Array.IndexOf(value, (byte)0);
+        return length > 0 && int.TryParse(value.AsSpan(0, length), out int count) ? count : 0;
     }
 
     public string TakeCommit()
     {
         var commit = new Commit { DataSize = DataSize<Commit>() };
-        if (RimeGetCommit(session, ref commit) == 0)
+        if (RimeGetCommit(Session, ref commit) == 0)
             return "";
         try
         {
@@ -994,7 +1075,7 @@ public sealed class RimeLab : IDisposable
     public string[] Candidates()
     {
         var context = new Context { DataSize = DataSize<Context>() };
-        if (RimeGetContext(session, ref context) == 0)
+        if (RimeGetContext(Session, ref context) == 0)
             return Array.Empty<string>();
         try
         {
@@ -1016,7 +1097,7 @@ public sealed class RimeLab : IDisposable
 
     private string[] FirstCandidates(int count)
     {
-        if (RimeCandidateListBegin(session, out CandidateIterator iterator) == 0)
+        if (RimeCandidateListBegin(Session, out CandidateIterator iterator) == 0)
             return Array.Empty<string>();
         try
         {
@@ -1033,16 +1114,25 @@ public sealed class RimeLab : IDisposable
 
     public void Dispose()
     {
+        if (disposed) return;
+        VerifyAccess();
+        disposed = true;
+        if (root == this)
+        {
+            foreach (var child in children.ToArray()) child.Dispose();
+        }
+        else
+        {
+            root.children.Remove(this);
+        }
         if (session != UIntPtr.Zero)
         {
             RimeDestroySession(session);
             session = UIntPtr.Zero;
         }
-        if (initialized)
-        {
-            RimeFinalize();
-            initialized = false;
-        }
+        if (root != this) return;
+        if (initialized) RimeFinalize();
+        Volatile.Write(ref engineInUse, 0);
     }
 
     private static string ReadText(IntPtr address) => Marshal.PtrToStringUTF8(address) ?? "";

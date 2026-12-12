@@ -61,7 +61,11 @@ local function init(env)
     local context = env.engine.context
     env.learning_connection = context.commit_notifier:connect(limit_learning)
     env.user_candidate_connection = context.property_update_notifier:connect(function(ctx, name)
-        if name == 'ramrempad_probe_candidate' then
+        if name == 'ramrempad_probe_confirmed' then
+            -- Selection offsets in the C API count UTF-8 preedit bytes, not keystrokes.
+            local pos = ctx.composition:toSegmentation():get_confirmed_position()
+            ctx:set_property('ramrempad_confirmed_keys', tostring(pos))
+        elseif name == 'ramrempad_probe_candidate' then
             local index = tonumber(ctx:get_property(name))
             local segment = ctx.composition:back()
             local candidate = segment and index and segment:get_candidate_at(index)

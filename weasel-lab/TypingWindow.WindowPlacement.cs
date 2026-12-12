@@ -10,6 +10,17 @@ public sealed partial class TypingWindow
     private DraftWindowPlacement draftWindowPlacement;
     private DraftWindowPlacement savedDraftWindowPlacement;
     private bool draftWindowPlacementInitialized;
+    private Rectangle? draftWindowOrigin;
+
+    internal void PlaceNewDraftWindow(TypingWindow source)
+    {
+        // A new window should be visible alongside the old one, even when the latter is maximized.
+        Rectangle bounds = source.WindowState == FormWindowState.Normal ? source.Bounds : source.RestoreBounds;
+        StartPosition = FormStartPosition.Manual;
+        Location = bounds.Location;
+        draftWindowOrigin = bounds;
+        draftWindowPlacement = source.draftWindowPlacement is { } size ? size with { Maximized = false } : null;
+    }
 
     internal void RestoreDraftWindowIfMinimized()
     {
@@ -19,15 +30,24 @@ public sealed partial class TypingWindow
     private void ApplyDraftWindowPlacement()
     {
         bool maximize = draftWindowPlacement?.Maximized == true;
-        Rectangle work = Screen.FromControl(this).WorkingArea;
+        Rectangle work = (draftWindowOrigin is { } origin ? Screen.FromRectangle(origin) : Screen.FromControl(this)).WorkingArea;
         if (work.Width <= 0 || work.Height <= 0) return;
         var minimum = new Size(Math.Min(MinimumSize.Width, work.Width), Math.Min(MinimumSize.Height, work.Height));
         Size preferred = ChooseDraftWindowSize(work.Size, minimum, draftWindowPlacement, DeviceDpi);
         if (MinimumSize != minimum) MinimumSize = minimum;
         StartPosition = FormStartPosition.Manual;
         WindowState = FormWindowState.Normal;
-        Bounds = new Rectangle(work.X + (work.Width - preferred.Width) / 2,
-            work.Y + (work.Height - preferred.Height) / 2, preferred.Width, preferred.Height);
+        int x = work.X + (work.Width - preferred.Width) / 2;
+        int y = work.Y + (work.Height - preferred.Height) / 2;
+        if (draftWindowOrigin is { } previous)
+        {
+            int offset = ScaleDraftWindowLength(28, DeviceDpi, 96);
+            x = Math.Clamp(previous.X + offset, work.Left, work.Right - preferred.Width);
+            y = Math.Clamp(previous.Y + offset, work.Top, work.Bottom - preferred.Height);
+            if (x == previous.X && y == previous.Y) { x = work.Left; y = work.Top; }
+            draftWindowOrigin = null;
+        }
+        Bounds = new Rectangle(x, y, preferred.Width, preferred.Height);
         draftWindowPlacementInitialized = true;
         CaptureDraftWindowPlacement();
         if (maximize) WindowState = FormWindowState.Maximized;

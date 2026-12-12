@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -20,7 +21,7 @@ internal static class RAMREMPadProgram
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new InvalidOperationException("RAMREMPad 需要 64 位 Windows。");
             if (args.Length > 1 || (!smoke && args.Length == 1 && args[0].StartsWith("--", StringComparison.Ordinal)))
-                throw new ArgumentException("请直接启动 RAMREMPad，或提供一个本地 Markdown 文件。");
+                throw new ArgumentException("请直接启动 RAMREMPad，或提供一个本地 Markdown 或纯文本文件。");
 
             string initialPath = smoke || args.Length == 0 ? null : Path.GetFullPath(args[0]);
             return Run(smoke, initialPath);
@@ -96,28 +97,18 @@ internal static class RAMREMPadProgram
             using var engine = OpenEngine();
             string launcher = Path.Combine(AppContext.BaseDirectory, "RAMREMPad.exe");
             using var appIcon = File.Exists(launcher) ? Icon.ExtractAssociatedIcon(launcher) : null;
-            using var window = new TypingWindow(engine);
-            if (appIcon != null)
-            {
-                window.Icon = appIcon;
-                window.ShowIcon = true;
-            }
-            window.InitializeDraftPersistence(profile, confirmClose: !smoke);
-            window.UseOptionalDraftModel();
-            if (initialPath != null) window.Shown += (_, _) => window.OpenDraftPath(initialPath);
-            if (smoke) return Smoke(window, local, smokeLog);
+            using var windows = new EditorWindows(engine, profile, appIcon, smoke);
+            if (smoke) return Smoke(windows, local, smokeLog);
             using var stopForwarding = new CancellationTokenSource();
-            window.Shown += (_, _) => _ = ListenForOpenRequests(openPipe, path =>
+            windows.Create().Shown += (_, _) =>
             {
-                if (window.IsDisposed || window.Disposing) return;
-                window.BeginInvoke((Action)(() =>
-                {
-                    window.RestoreDraftWindowIfMinimized();
-                    window.Activate();
-                    window.OpenDraftPath(path);
-                }));
-            }, stopForwarding.Token);
-            try { Application.Run(window); }
+                // Post to the UI thread, which outlives any individual editor window.
+                var ui = SynchronizationContext.Current;
+                _ = ListenForOpenRequests(openPipe, path =>
+                    ui.Post(_ => windows.Open(path), null), stopForwarding.Token);
+                if (initialPath != null) windows.Open(initialPath);
+            };
+            try { Application.Run(windows); }
             finally { stopForwarding.Cancel(); }
             return 0;
         }
@@ -127,19 +118,74 @@ internal static class RAMREMPadProgram
         }
     }
 
+    private sealed class EditorWindows(RimeLab engine, string profile, Icon icon, bool smoke) : ApplicationContext
+    {
+        private readonly List<TypingWindow> editors = new();
+        private TypingWindow active;
+
+        internal TypingWindow Create(TypingWindow source = null)
+        {
+            var session = engine.CreateSession();
+            TypingWindow window = null;
+            try
+            {
+                window = new TypingWindow(session);
+                if (icon != null) { window.Icon = icon; window.ShowIcon = true; }
+                if (smoke)
+                {
+                    window.ShowInTaskbar = false;
+                    window.Enabled = false;
+                    window.Opacity = 0;
+                }
+                window.AttachDraftWindows(editors, parent => Create(parent));
+                window.InitializeDraftPersistence(profile, confirmClose: !smoke, restoreDrafts: source == null);
+                window.UseOptionalDraftModel();
+                if (source != null) window.PlaceNewDraftWindow(source);
+                window.Activated += (_, _) => active = window;
+                window.FormClosed += (_, _) =>
+                {
+                    editors.Remove(window);
+                    if (active == window) active = editors.Count == 0 ? null : editors[^1];
+                    if (editors.Count == 0) ExitThread();
+                };
+                window.Disposed += (_, _) => session.Dispose();
+                editors.Add(window);
+                active = window;
+                window.Show();
+                return window;
+            }
+            catch
+            {
+                editors.Remove(window);
+                active = source;
+                window?.Dispose();
+                session.Dispose();
+                throw;
+            }
+        }
+
+        internal void Open(string path)
+        {
+            if (active == null) return;
+            if (path == null) Create(active);
+            else active.OpenDraftPath(path);
+        }
+    }
+
     private static FileStream LockProfile(string lockPath, string openPipe, string initialPath)
     {
         try { return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
         {
-            if (initialPath != null && TryForwardOpenRequest(openPipe, initialPath)) return null;
-            throw new InvalidOperationException("RAMREMPad 已经打开，请在现有窗口中继续。", error);
+            if (TryForwardOpenRequest(openPipe, initialPath)) return null;
+            throw new InvalidOperationException("无法联系已打开的 RAMREMPad，请稍后重试。", error);
         }
     }
 
     private static bool TryForwardOpenRequest(string name, string path)
     {
-        byte[] message = Encoding.Unicode.GetBytes(path);
+        // A single NUL cannot be a file path and represents a launch without a document.
+        byte[] message = Encoding.Unicode.GetBytes(path ?? "\0");
         if (message.Length > 65536) return false;
         using var pipe = new NamedPipeClientStream(".", name, PipeDirection.Out, PipeOptions.CurrentUserOnly);
         try
@@ -166,7 +212,8 @@ internal static class RAMREMPadProgram
                 int length = await pipe.ReadAsync(message, receive.Token).ConfigureAwait(false);
                 if (length < 2 || (length & 1) != 0 || !pipe.IsMessageComplete) continue;
                 string path = Encoding.Unicode.GetString(message, 0, length);
-                if (path.IndexOf('\0') < 0 && Path.IsPathFullyQualified(path)) publish(path);
+                if (path == "\0") publish(null);
+                else if (path.IndexOf('\0') < 0 && Path.IsPathFullyQualified(path)) publish(path);
             }
             catch (OperationCanceledException) { }
             catch (IOException) { }
@@ -226,7 +273,7 @@ internal static class RAMREMPadProgram
         catch (DirectoryNotFoundException) { }
     }
 
-    private static int Smoke(TypingWindow window, string local, string logPath)
+    private static int Smoke(EditorWindows windows, string local, string logPath)
     {
         using var report = new StreamWriter(logPath, append: true) { AutoFlush = true };
         using (var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
@@ -248,9 +295,7 @@ internal static class RAMREMPadProgram
             }
         }
         bool passed = false;
-        window.ShowInTaskbar = false;
-        window.Enabled = false;
-        window.Opacity = 0;
+        var window = windows.Create();
         window.Shown += (_, _) =>
         {
             if (window.HasDraftLocalModelService)
@@ -263,7 +308,7 @@ internal static class RAMREMPadProgram
             Report($"默认启动无模型服务 · 编辑器工作集 {process.WorkingSet64 / 1048576.0:F1} MiB");
             window.RunDraftSmoke(Report, result => { passed = result; window.Close(); });
         };
-        Application.Run(window);
+        Application.Run(windows);
         return passed ? 0 : 1;
 
         void Report(string line)

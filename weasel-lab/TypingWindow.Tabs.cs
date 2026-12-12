@@ -35,16 +35,50 @@ public sealed partial class TypingWindow
     }
 
     private readonly List<DraftTab> draftTabs = new();
+    private IReadOnlyList<TypingWindow> draftWindows = Array.Empty<TypingWindow>();
+    private Action<TypingWindow> createDraftWindow;
+    private IEnumerable<TypingWindow> OtherDraftWindows =>
+        draftWindows.Where(window => window != this && !window.IsDisposed && !window.Disposing);
+
+    internal void AttachDraftWindows(IReadOnlyList<TypingWindow> windows, Action<TypingWindow> create)
+    {
+        draftWindows = windows;
+        createDraftWindow = create;
+    }
+
+    private void NewDraftWindow()
+    {
+        FinishDraftComposition();
+        createDraftWindow(this);
+    }
+
     private DraftTab activeDraftTab;
     private Panel draftTabsStrip;
     private DraftScrollFrame draftTabsViewport;
     private FlowLayoutPanel draftTabsFlow;
     private DraftCommandButton addDraftTab;
+    private bool sizingDraftTabs;
+
+    private sealed class DraftTabStrip : Panel
+    {
+        // Compose the tab panels and their buttons together while their sizes change.
+        // Limit this to the strip so native text scrolling stays independent.
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                const int WsExComposited = 0x02000000;
+                var parameters = base.CreateParams;
+                parameters.ExStyle |= WsExComposited;
+                return parameters;
+            }
+        }
+    }
 
     private void InitializeDraftTabs()
     {
         Color background = DraftPalette.Current.TabStrip;
-        draftTabsStrip = new Panel { BackColor = background, Margin = Padding.Empty };
+        draftTabsStrip = new DraftTabStrip { BackColor = background, Margin = Padding.Empty };
         draftTabsFlow = new FlowLayoutPanel
         {
             AutoScroll = true, WrapContents = false, BackColor = background,
@@ -119,6 +153,7 @@ public sealed partial class TypingWindow
     private void ActivateDraftTab(DraftTab tab)
     {
         if (tab == null || tab == activeDraftTab) { editor.Focus(); return; }
+        ApplyPendingDraftZoom();
         FinishDraftComposition();
         CancelComposition();
         DraftTab previous = activeDraftTab;
@@ -138,6 +173,7 @@ public sealed partial class TypingWindow
         draft = tab.Session;
         popup.SetEditor(tab.Document);
         draftChrome.HostDocument(tab.Document);
+        tab.Document.SetDraftUiZoom(DraftUiScale);
         tab.Document.Show();
         tab.Document.BringToFront();
         tab.Document.ApplyCurrentTheme();
@@ -200,7 +236,19 @@ public sealed partial class TypingWindow
 
     private void SizeDraftTabs()
     {
-        if (draftTabsStrip == null) return;
+        if (draftTabsStrip == null || sizingDraftTabs) return;
+        sizingDraftTabs = true;
+        draftTabsFlow.SuspendLayout();
+        try { ArrangeDraftTabs(); }
+        finally
+        {
+            draftTabsFlow.ResumeLayout(true);
+            sizingDraftTabs = false;
+        }
+    }
+
+    private void ArrangeDraftTabs()
+    {
         int height = DraftPopupPixels(27);
         int gap = DraftPopupPixels(4);
         int stripWidth = draftTabsStrip.ClientSize.Width;
@@ -241,7 +289,7 @@ public sealed partial class TypingWindow
     {
         switch (keys)
         {
-            case Keys.Control | Keys.N:
+            case Keys.Control | Keys.N when createDraftWindow != null: NewDraftWindow(); return true;
             case Keys.Control | Keys.T: NewDraftFile(); return true;
             case Keys.Control | Keys.W: CloseDraftTab(activeDraftTab); return true;
             case Keys.Control | Keys.Tab: MoveDraftTab(1); return true;

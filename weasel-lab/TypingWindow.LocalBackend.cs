@@ -22,10 +22,10 @@ public sealed partial class TypingWindow
     private string draftCandidateError;
     private bool? draftCandidateEvaluated;
     private LocalServiceLaunch draftLocalServiceLaunch;
-    private Process draftLocalService;
+    private SharedLocalService draftLocalService;
     private CancellationTokenSource draftLocalServiceStartup;
     private bool draftLocalServiceFailed;
-    internal bool HasDraftLocalModelService => draftLocalService != null && !draftLocalService.HasExited;
+    internal bool HasDraftLocalModelService => draftLocalService?.OwnedProcess is { HasExited: false };
 
     private bool DraftLocalModelActive => enableModel.Checked &&
         (optionalDraftModel ? draftCandidateDecoder != null : draft == null || DraftUsesXiaohe);
@@ -49,9 +49,15 @@ public sealed partial class TypingWindow
     private async void SendDraftCandidateIfDue()
     {
         if (!requestPending || draftCandidateRequest != null || draftLocalServiceStartup != null || Environment.TickCount64 < requestAt) return;
+        // Another window may have started the service since this one connected without a launcher.
+        if (draftLocalService == null && !draftLocalServiceFailed && draftCandidateDecoder != null)
+        {
+            SynchronizeDraftLocalService(reuseOnly: true);
+            if (draftLocalServiceStartup != null) return;
+        }
         requestPending = false;
         if (draftLocalServiceFailed) return;
-        if (draftLocalService is { HasExited: true })
+        if (draftLocalService?.OwnedProcess is { HasExited: true })
         {
             StopDraftLocalService();
             draftLocalServiceFailed = true;
@@ -62,7 +68,15 @@ public sealed partial class TypingWindow
         }
         var decoder = draftCandidateDecoder;
         if (decoder == null || EligibleKeys() is not { } keys) return;
-        var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys, preeditText, ContextBeforeCaret(), nativeCandidates);
+        string context = ContextBeforeCaret();
+        string prefix = selectedPreeditPrefix;
+        // A manual selection remains part of Rime's input until the last segment
+        // commits. Its key count varies with schema, tones and auxiliary codes.
+        int offset = prefix.Length == 0 ? 0 : lab.ConfirmedKeyCount();
+        if (offset >= keys.Length || (prefix.Length != 0 && (offset <= 0 ||
+            !preeditText.StartsWith(prefix, StringComparison.Ordinal) || prefix.Length == preeditText.Length))) return;
+        var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys[offset..],
+            preeditText[prefix.Length..], context + prefix, nativeCandidates);
         int revision = draftCandidateRevision;
         // The local bridge waits up to five seconds for its worker and then reports a timeout.
         using var work = new CancellationTokenSource(TimeSpan.FromSeconds(6));
@@ -73,13 +87,17 @@ public sealed partial class TypingWindow
         {
             var result = await decoder.RefineCandidateAsync(request, work.Token);
             if (!IsCurrentCandidateRequest() || work.IsCancellationRequested ||
-                EligibleKeys() != keys || ContextBeforeCaret() != request.Context) return;
+                EligibleKeys() != keys || selectedPreeditPrefix != prefix || ContextBeforeCaret() != context) return;
             draftCandidateConnected = true;
             draftCandidateError = null;
             string candidate = result.Candidate;
+            // Ignore whole-word echoes (e.g. 公益 for pending yi0 after selecting 公).
+            if (candidate != null && prefix.Length > 0 &&
+                !HanText.TryHanOffsets(candidate, request.Preedit.Split(DraftSyllableSeparators,
+                    StringSplitOptions.RemoveEmptyEntries).Length, out _)) candidate = null;
             // A local model can reorder candidates but must honor explicitly entered inline shape codes.
-            if (candidate != null && RimeLab.UsesInlineAuxiliary(keys, request.Scheme) &&
-                !lab.MatchesInlineAuxiliary(keys, candidate)) candidate = null;
+            if (candidate != null && RimeLab.UsesInlineAuxiliary(request.Keys, request.Scheme) &&
+                !lab.MatchesInlineAuxiliary(request.Keys, candidate)) candidate = null;
             draftCandidateEvaluated = result.Evaluated;
             checkedMode = candidate == null ? "skip" : "whole";
             checkedMs = Environment.TickCount64 - started;
@@ -146,7 +164,75 @@ public sealed partial class TypingWindow
         return launch with { Endpoint = endpoint, Executable = executable, WorkingDirectory = directory };
     }
 
-    private async void SynchronizeDraftLocalService()
+    // All windows and connection tests run on the same WinForms thread. Reserve the
+    // listener before the first await so two open windows cannot both launch it.
+    private sealed class SharedLocalService
+    {
+        private static readonly Dictionary<(string Host, int Port), SharedLocalService> listeners = new();
+        private readonly (string Host, int Port) key;
+        private CancellationTokenSource startup;
+        private int users = 1;
+
+        private SharedLocalService((string Host, int Port) key) => this.key = key;
+        internal Process OwnedProcess { get; private set; }
+        internal Task Ready { get; private set; }
+
+        internal static SharedLocalService Acquire(TrialCloudDecoder decoder, LocalServiceLaunch launch, out bool first)
+        {
+            var endpoint = decoder.Endpoint;
+            var key = (endpoint.IdnHost == "localhost" ? "127.0.0.1" : endpoint.IdnHost, endpoint.Port);
+            first = false;
+            if (listeners.TryGetValue(key, out var current) && current.OwnedProcess is not { HasExited: true })
+            {
+                current.users++;
+                return current;
+            }
+            if (launch is not { Enabled: true }) return null;
+
+            first = true;
+            var service = new SharedLocalService(key);
+            listeners[key] = service;
+            service.Ready = service.StartAsync(decoder, launch);
+            return service;
+        }
+
+        private async Task StartAsync(TrialCloudDecoder decoder, LocalServiceLaunch launch)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            startup = timeout;
+            var token = timeout.Token;
+            try
+            {
+                bool existing = await LocalPortIsListeningAsync(decoder.Endpoint, token);
+                token.ThrowIfCancellationRequested();
+                if (existing) return;
+                OwnedProcess = StartDraftLocalServiceProcess(ValidateDraftLocalServiceLaunch(launch, launch.Endpoint));
+                await WaitForDraftLocalServiceAsync(OwnedProcess, decoder, token);
+            }
+            finally
+            {
+                startup = null;
+                // External listeners remain entirely under their original owner's control.
+                if (OwnedProcess == null) Unregister();
+            }
+        }
+
+        private void Unregister()
+        {
+            if (listeners.GetValueOrDefault(key) == this) listeners.Remove(key);
+        }
+
+        internal void Release()
+        {
+            if (--users != 0) return;
+            Unregister();
+            startup?.Cancel();
+            StopOwnedDraftLocalService(OwnedProcess);
+            OwnedProcess = null;
+        }
+    }
+
+    private async void SynchronizeDraftLocalService(bool reuseOnly = false)
     {
         var launch = draftLocalServiceLaunch;
         if (!DraftLocalModelActive)
@@ -155,27 +241,28 @@ public sealed partial class TypingWindow
             StopDraftLocalService();
             return;
         }
-        if (!Visible || draftLocalService != null || draftLocalServiceStartup != null || launch is not { Enabled: true } ||
-            !SameCloudEndpoint(launch.Endpoint, draftCandidatePreferences.Endpoint)) return;
+        if (!Visible || draftLocalService != null || draftLocalServiceStartup != null) return;
+        if (reuseOnly || launch is not { Enabled: true } ||
+            !SameCloudEndpoint(launch.Endpoint, draftCandidatePreferences.Endpoint)) launch = null;
 
-        var decoder = draftCandidateDecoder;
-        using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var token = startup.Token;
+        var service = SharedLocalService.Acquire(draftCandidateDecoder, launch, out _);
+        if (service == null) return;
+        draftLocalService = service;
+        using var startup = new CancellationTokenSource();
         draftLocalServiceStartup = startup;
         draftLocalServiceFailed = false;
         draftCandidateError = null;
         try
         {
             RenderStatus();
-            bool existing = await LocalPortIsListeningAsync(decoder.Endpoint, token);
-            token.ThrowIfCancellationRequested();
-            if (existing) return;
-
-            launch = ValidateDraftLocalServiceLaunch(launch, launch.Endpoint);
-            draftLocalService = StartDraftLocalServiceProcess(launch);
-            await WaitForDraftLocalServiceAsync(draftLocalService, decoder, token);
+            await service.Ready.WaitAsync(startup.Token);
+            if (draftLocalServiceStartup == startup && service.OwnedProcess == null)
+            {
+                draftLocalService = null;
+                service.Release();
+            }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             if (draftLocalServiceStartup == startup) SetDraftLocalServiceFailure("本地模型服务启动超时，可重新开启本地纠词重试");
         }
@@ -258,40 +345,34 @@ public sealed partial class TypingWindow
     private async Task<(string Status, bool Started)> TestDraftLocalConnectionAsync(LocalServiceLaunch launch,
         TrialCloudDecoder decoder, CancellationToken cancellationToken)
     {
-        if (launch is not { Enabled: true }) return (await decoder.TestConnectionAsync(cancellationToken), false);
+        cancellationToken.ThrowIfCancellationRequested();
+        var service = SharedLocalService.Acquire(decoder, launch, out bool first);
+        if (service == null) return (await decoder.TestConnectionAsync(cancellationToken), false);
 
-        Process service = null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(60));
         var token = timeout.Token;
         try
         {
-            while (draftLocalServiceStartup != null && SameCloudEndpoint(launch.Endpoint, draftCandidatePreferences.Endpoint))
-                await Task.Delay(100, token);
-            if (!await LocalPortIsListeningAsync(decoder.Endpoint, token))
-            {
-                token.ThrowIfCancellationRequested();
-                service = StartDraftLocalServiceProcess(ValidateDraftLocalServiceLaunch(launch, launch.Endpoint));
-                await WaitForDraftLocalServiceAsync(service, decoder, token);
-            }
-            return (await decoder.RefineCandidateAsync(request, token), service != null);
+            await service.Ready.WaitAsync(token);
+            return (await decoder.TestConnectionAsync(token), first && service.OwnedProcess != null);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new InvalidOperationException("本地模型服务启动或测试连接超时");
         }
-        finally { StopOwnedDraftLocalService(service); }
+        finally { service.Release(); }
     }
 
     private void StopDraftLocalService()
     {
         var startup = draftLocalServiceStartup;
         draftLocalServiceStartup = null;
-        startup?.Cancel();
         var service = draftLocalService;
         draftLocalService = null;
         draftLocalServiceFailed = false;
-        StopOwnedDraftLocalService(service);
+        startup?.Cancel();
+        service?.Release();
     }
 
     private static void StopOwnedDraftLocalService(Process service)
@@ -364,6 +445,35 @@ public sealed partial class TypingWindow
                 await waitUntil(() => draftModelActivity?.StartsWith(statusText, StringComparison.Ordinal) == true);
                 require(draft.Text == sample && correction == null, "候选状态回退时改变了正文或首选");
             }
+            foreach (var (scheme, input, reply, key) in new[]
+            {
+                (RimeLab.XiaoheSchema, "gsyi", "公益", ' '),
+                (RimeLab.XiaoheSchema, "gs7yi", "亦", ','),
+                (RimeLab.FullPinyinSchema, "gongyi", "益", '1')
+            })
+            {
+                CancelComposition();
+                require(lab.SelectInputScheme(scheme), "无法切换分段验收方案");
+                ApplyDraftInputOptions(draftInputOptions);
+                DraftEditor.DocumentText = sample;
+                DraftEditor.SetSourceSelection(sample.Length, 0);
+                foreach (char letter in input) require(DispatchEditorCharacter(letter), "分段选词输入失败");
+                for (int page = 0; page < 12 && !nativeCandidates.Contains("公"); page++)
+                    if (!SendNavigation(PageDownKey)) break;
+                int index = Array.IndexOf(nativeCandidates, "公");
+                require(index >= 0, "未找到可手选的「公」 · " + input);
+                Choose(("公", index), TrialDraftSession.Selection.Number);
+                fixture.PartialReply = reply;
+                require(DispatchEditorCharacter('0') && lab.Input() == input + "0" &&
+                    CandidatePopup.FormatPreedit(preeditText) == "公 yì", "分段选词声调显示错误 · " + preeditText);
+                string first = nativeCandidates[0];
+                await waitUntil(() => checkedMode != null);
+                require(!CandidateEntries().Any(item => item.Text == "公益") &&
+                    CurrentCandidate() == (reply == "公益" ? first : reply), "已选部分再次进入候选 · " + reply);
+                string expected = sample + "公" + CurrentCandidate() + (key == ',' ? "，" : "");
+                require(DispatchEditorCharacter(key) && lab.Input().Length == 0 && draft.Text == expected,
+                    "分段选词上屏丢失或重复已选文字 · " + draft.Text);
+            }
         }
         finally
         {
@@ -384,6 +494,7 @@ public sealed partial class TypingWindow
         private int requestCount;
 
         internal bool HeldRequestStarted => started.Task.IsCompleted;
+        internal string PartialReply { get; set; }
         internal int RequestCount => Volatile.Read(ref requestCount);
         internal void HoldNextRequest() => Interlocked.Exchange(ref holdNext, 1);
         internal void ReleaseHeldRequest() => release.TrySetResult(true);
@@ -395,11 +506,15 @@ public sealed partial class TypingWindow
             var envelope = body.RootElement;
             using var input = JsonDocument.Parse(envelope.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString());
             var payload = input.RootElement;
-            require(envelope.GetProperty("model").GetString() == "fixture" &&
-                payload.GetProperty("task").GetString() == "candidate" &&
-                payload.GetProperty("scheme").GetString() == RimeLab.FullPinyinSchema &&
-                payload.GetProperty("context").GetString() == context, "实时纠词未使用模型连接或方案语境");
             string keys = payload.GetProperty("keys").GetString();
+            require(envelope.GetProperty("model").GetString() == "fixture" &&
+                payload.GetProperty("task").GetString() == "candidate", "实时纠词未使用模型连接");
+            if (PartialReply != null)
+                require(keys == "yi0" && payload.GetProperty("preedit").GetString() == "yi0" &&
+                    payload.GetProperty("context").GetString() == context + "公", "已选的「公」未与待选音节分开");
+            else
+                require(payload.GetProperty("scheme").GetString() == RimeLab.FullPinyinSchema &&
+                    payload.GetProperty("context").GetString() == context, "实时纠词未使用方案语境");
             if (Interlocked.Exchange(ref holdNext, 0) != 0)
             {
                 started.TrySetResult(true);
@@ -407,7 +522,7 @@ public sealed partial class TypingWindow
             }
             if (keys == "zheli") return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             string candidate = keys == "shijie" &&
-                payload.GetProperty("candidates").EnumerateArray().Any(item => item.GetString() == "世界") ? "视界" : null;
+                payload.GetProperty("candidates").EnumerateArray().Any(item => item.GetString() == "世界") ? "视界" : PartialReply;
             string result = keys switch
             {
                 "shijie" => JsonSerializer.Serialize(new { candidate, evaluated = true }),

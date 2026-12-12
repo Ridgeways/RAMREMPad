@@ -205,8 +205,10 @@ public sealed partial class TypingWindow
         if (draftScrollToEnd == null) return;
         TrialDocumentEditor document = DraftEditor;
         Size viewport = document.ClientSize;
+        // The scroll range includes blank writing space below the final line.
+        // Keep the shortcut until the line itself is fully visible.
         bool show = viewport.Width > 0 && viewport.Height > 0 &&
-            document.WritingScrollMaximum - document.GetViewport().Y > viewport.Height;
+            document.WritingScrollMaximum - document.GetViewport().Y > document.WritingTailHeight;
         if (draftScrollToEnd.Visible == show) return;
         draftScrollToEnd.Visible = show;
         SizeDraftFooterContent();
@@ -230,6 +232,7 @@ public sealed partial class TypingWindow
         {
             draftFileMenu = CreateDraftPopupMenu();
             AddFileCommand("新建标签页", "Ctrl+T", NewDraftFile);
+            if (createDraftWindow != null) AddFileCommand("新建窗口", "Ctrl+N", () => Post(NewDraftWindow));
             AddFileCommand("打开…", "Ctrl+O", OpenDraftFile);
             AddFileCommand("保存", "Ctrl+S", () => SaveDraftFile());
             AddFileCommand("另存为…", "Ctrl+Shift+S", () => SaveDraftFileAs());
@@ -244,7 +247,7 @@ public sealed partial class TypingWindow
         void AddFileCommand(string text, string shortcut, Action run)
         {
             var entry = new ToolStripMenuItem(text) { ShortcutKeyDisplayString = shortcut };
-            entry.Click += (_, _) => { run(); editor.Focus(); };
+            entry.Click += (_, _) => { run(); if (ContainsFocus) editor.Focus(); };
             draftFileMenu.Items.Add(entry);
         }
     }

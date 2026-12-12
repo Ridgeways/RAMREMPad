@@ -38,9 +38,10 @@ public sealed partial class TypingWindow
     private bool draftCloudKeyUnavailable;
     private bool draftCandidateKeyUnavailable;
     private bool draftPersistenceReady;
+    private bool applyingDraftLocalSwitch;
     private int draftFileDialogDepth;
 
-    public void InitializeDraftPersistence(string profileDirectory, bool confirmClose = true)
+    public void InitializeDraftPersistence(string profileDirectory, bool confirmClose = true, bool restoreDrafts = true)
     {
         if (draft == null || draftPersistenceReady) return;
         draftPersistenceReady = true;
@@ -52,7 +53,7 @@ public sealed partial class TypingWindow
             draftCloudPrefsPath = Path.Combine(profileDirectory, "cloud-settings.json");
             draftCandidatePrefsPath = Path.Combine(profileDirectory, "candidate-model-settings.json");
             draftPreferencesPath = Path.Combine(profileDirectory, "settings.json");
-            InitializeDraftRecovery(profileDirectory, confirmClose);
+            InitializeDraftRecovery(profileDirectory, confirmClose, restoreDrafts);
         }
         activeDraftTab.SavedText = DraftEditor.DocumentText;
         if (confirmClose)
@@ -92,6 +93,12 @@ public sealed partial class TypingWindow
             WriteDraftAtomically(draftLocalModelPrefsPath,
                 JsonSerializer.SerializeToUtf8Bytes(new DraftLocalModelPreferences(enabled)),
                 DraftFileDigest(draftLocalModelPrefsPath));
+            foreach (var window in OtherDraftWindows)
+            {
+                window.applyingDraftLocalSwitch = true;
+                try { window.enableModel.Checked = enabled; }
+                finally { window.applyingDraftLocalSwitch = false; }
+            }
         }
         catch (Exception error) when (IsFileError(error))
         {
@@ -105,10 +112,12 @@ public sealed partial class TypingWindow
         try
         {
             string fullPath = Path.GetFullPath(path);
-            DraftTab alreadyOpen = DraftTabForPath(fullPath);
-            if (alreadyOpen != null)
+            TypingWindow target = OtherDraftWindows.FirstOrDefault(window => window.DraftTabForPath(fullPath) != null) ?? this;
+            target.RestoreDraftWindowIfMinimized();
+            if (!target.ContainsFocus) target.Activate();
+            if (target.DraftTabForPath(fullPath) is { } alreadyOpen)
             {
-                ActivateDraftTab(alreadyOpen);
+                target.ActivateDraftTab(alreadyOpen);
                 return;
             }
             if (!File.Exists(fullPath)) throw new FileNotFoundException();
@@ -125,7 +134,7 @@ public sealed partial class TypingWindow
             MessageBox.Show(this, "无法读取所选文件。请确认文件仍然存在，并有权打开它。", "打开失败",
                 MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
-        finally { DraftEditor.Focus(); }
+        finally { if (ContainsFocus) DraftEditor.Focus(); }
     }
 
     private void OpenDraftFile()
@@ -174,9 +183,9 @@ public sealed partial class TypingWindow
                 if (string.Equals(Path.GetExtension(path), ".txt", StringComparison.OrdinalIgnoreCase)) dialog.FilterIndex = 2;
                 if (dialog.ShowDialog(this) != DialogResult.OK) return false;
                 path = Path.GetFullPath(dialog.FileName);
-                if (DraftTabForPath(path) is { } other && other != tab)
+                if (DraftPathInUse(path, tab))
                 {
-                    MessageBox.Show(this, "这个文件已经在另一标签页打开。请选择其他保存位置。", "无法保存",
+                    MessageBox.Show(this, "这个文件已经在其他窗口或标签页打开。请选择其他保存位置。", "无法保存",
                         MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return false;
                 }
@@ -287,6 +296,10 @@ public sealed partial class TypingWindow
 
     private DraftTab DraftTabForPath(string path) =>
         draftTabs.Find(tab => string.Equals(path, tab.Path, StringComparison.OrdinalIgnoreCase));
+
+    private bool DraftPathInUse(string path, DraftTab owner) =>
+        (DraftTabForPath(path) is { } other && other != owner) ||
+        OtherDraftWindows.Any(window => window.DraftTabForPath(path) != null);
 
     private void RefreshDraftFileTitle()
     {
@@ -400,6 +413,7 @@ public sealed partial class TypingWindow
         try
         {
             draftCandidatePreferences = ReadDraftModelPreferences(draftCandidatePrefsPath) ?? draftCandidatePreferences;
+            if (optionalDraftModel) LoadDraftLocalServiceLaunch();
             draftCandidateKey = LoadDraftModelKey(draftCandidatePreferences, allowEnvironmentKey: false);
             ApplyDraftCandidateDecoder(CreateDraftCandidateDecoder(draftCandidatePreferences, draftCandidateKey));
         }
@@ -520,6 +534,7 @@ public sealed partial class TypingWindow
             SaveDraftCloudPreferences(next);
             draftCloudPreferences = next;
             if (enable) ApplyDraftCloudSettings(decoder);
+            foreach (var window in OtherDraftWindows) window.LoadDraftCloudSettings();
             SetDraftCloudStatus(DraftReviewSwitchLabel + (enable ? "已启用" : "已停用"), enable ? "已启用" : "已停用");
         }
         catch (InvalidOperationException error) { SetDraftCloudStatus(error.Message, "配置问题"); }
@@ -927,6 +942,7 @@ public sealed partial class TypingWindow
                         draftCandidateKeyUnavailable = false;
                         if (launcherChanged) launcher = savedLauncher = draftLocalServiceLaunch = change.Preferences.Launcher;
                         ApplyDraftCandidateDecoder(change.Decoder);
+                        foreach (var window in OtherDraftWindows) window.LoadDraftCandidateSettings();
                         if (change.Decoder == null) enableModel.Checked = false;
                         else if (enableAfterSave && requestedCandidate) enableModel.Checked = true;
                     }
@@ -937,6 +953,7 @@ public sealed partial class TypingWindow
                         draftCloudKey = change.Key;
                         draftCloudKeyUnavailable = false;
                         ApplyDraftCloudSettings(change.Preferences.Enabled == true ? change.Decoder : null);
+                        foreach (var window in OtherDraftWindows) window.LoadDraftCloudSettings();
                     }
                 }
                 dialog.DialogResult = DialogResult.OK;

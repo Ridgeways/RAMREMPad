@@ -41,6 +41,11 @@ public sealed class TrialParagraphChrome : UserControl
     private readonly DraftScrollBar documentScrollbar;
     private readonly Timer copyFlash = new Timer { Interval = 1250 };
     private TrialParagraphVisual[] paragraphs = Array.Empty<TrialParagraphVisual>();
+    private int firstPosition;
+    private List<int?> visiblePositions;
+    private int PositionEnd => visiblePositions == null ? paragraphs.Length : firstPosition + visiblePositions.Count;
+    private int? ParagraphY(int index) => visiblePositions == null ? paragraphs[index].EditorY :
+        index >= firstPosition && index < PositionEnd ? visiblePositions[index - firstPosition] : null;
     private (int Line, int EditorY)[] sourceLines = Array.Empty<(int, int)>();
     private bool sourceLinesVisible;
     private HashSet<long> selected = new HashSet<long>();
@@ -265,30 +270,62 @@ public sealed class TrialParagraphChrome : UserControl
     public void UpdateParagraphs(IReadOnlyList<TrialParagraphVisual> items, long? activeId, IReadOnlySet<long> selectedIds,
         bool bodyScrolled = false)
     {
+        var snapshot = items.ToArray();
+        int caret = activeId is long id ? Array.FindIndex(snapshot, item => item.Id == id) : -1;
+        ApplyParagraphs(snapshot, 0, null, activeId, caret, selectedIds, bodyScrolled);
+    }
+
+    // GetDraftChromeMetadata publishes a new immutable snapshot whenever text or review ranges change.
+    // Keep the viewport separate so a scroll only needs coordinates for the paragraphs on screen.
+    internal void UpdateViewport(TrialParagraphVisual[] metadata, int first, List<int?> positions,
+        int caret, IReadOnlySet<long> selectedIds, bool bodyScrolled)
+    {
+        long? activeId = caret >= 0 ? metadata[caret].Id : null;
+        ApplyParagraphs(metadata, first, positions, activeId, caret, selectedIds, bodyScrolled);
+    }
+
+    private void ApplyParagraphs(TrialParagraphVisual[] metadata, int first, List<int?> positions,
+        long? activeId, int caret, IReadOnlySet<long> selectedIds, bool bodyScrolled)
+    {
         bool activeChanged = active != activeId;
         bool selectionChanged = !selected.SetEquals(selectedIds);
-        bool paragraphsChanged = !paragraphs.SequenceEqual(items);
-        if (!activeChanged && !selectionChanged && !paragraphsChanged && !bodyScrolled &&
-            (rightAnchor >= 0 || items.Count == 0)) return;
-        long? viewedId = rightAnchor >= 0 && rightAnchor < paragraphs.Length ? paragraphs[rightAnchor].Id : null;
+        bool metadataChanged = !ReferenceEquals(paragraphs, metadata);
+        bool positionsChanged = metadataChanged || firstPosition != first || visiblePositions == null ||
+            positions == null || !visiblePositions.SequenceEqual(positions);
+        if (!activeChanged && !selectionChanged && !positionsChanged && !bodyScrolled &&
+            (rightAnchor >= 0 || metadata.Length == 0)) return;
 
-        int previousCount = paragraphs.Length;
-        if (paragraphsChanged)
+        int previousRow = RightRowForIndex(rightAnchor);
+        int viewed = rightAnchor;
+        firstPosition = first;
+        visiblePositions = positions;
+        if (metadataChanged)
         {
-            paragraphs = items as TrialParagraphVisual[] ?? items.ToArray();
+            if (viewed >= 0 && viewed < paragraphs.Length)
+            {
+                long previousId = paragraphs[viewed].Id;
+                viewed = Array.FindIndex(metadata, item => item.Id == previousId);
+            }
+            else viewed = -1;
+            bool countChanged = paragraphs.Length != metadata.Length;
+            paragraphs = metadata;
             rightReviewRowsDirty = true;
+            if (countChanged)
+            {
+                ResetRightPrecision();
+                ArrangeTopCommands(ClientSize.Width, top.Height);
+            }
         }
-        if (paragraphs.Length != previousCount) ResetRightPrecision();
-        if (paragraphs.Length != previousCount) ArrangeTopCommands(ClientSize.Width, top.Height);
         if (selectionChanged) selected = new HashSet<long>(selectedIds);
         active = activeId;
-        if (activeChanged) RevealActiveItem();
-        else ClampTopOffset();
-        FollowRightParagraph(viewedId, activeChanged, bodyScrolled);
+        if (activeChanged) RevealActiveItem(caret);
+        else if (metadataChanged) ClampTopOffset();
+        FollowRightParagraph(viewed, caret, activeChanged, bodyScrolled);
 
-        top.RefreshTargets();
-        left.RefreshTargets();
-        right.RefreshTargets();
+        if (metadataChanged || activeChanged || selectionChanged) top.RefreshTargets();
+        if (positionsChanged || activeChanged) left.RefreshTargets();
+        if (metadataChanged) right.RefreshTargets();
+        else if (previousRow != RightRowForIndex(rightAnchor)) right.Invalidate();
     }
 
     public void SetSourceLines(bool visible, IReadOnlyList<(int Line, int EditorY)> lines)
@@ -383,6 +420,9 @@ public sealed class TrialParagraphChrome : UserControl
         pendingBodyRepaint = queued ? Rectangle.Union(pendingBodyRepaint, dirty) : dirty;
         if (!queued) BeginInvoke((Action)RepaintEditorBody);
     }
+
+    // A synchronous redraw of the full layout already covers these old and new bounds.
+    internal void CancelPendingBodyRepaint() => pendingBodyRepaint = Rectangle.Empty;
 
     private void RepaintEditorBody()
     {
@@ -492,12 +532,11 @@ public sealed class TrialParagraphChrome : UserControl
 
     private void ClampTopOffset() => firstTopItem = Math.Clamp(firstTopItem, 0, MeasureTop().LastStart);
 
-    private void RevealActiveItem()
+    private void RevealActiveItem(int index)
     {
         ClampTopOffset();
         TopStrip strip = MeasureTop();
         if (!active.HasValue || strip.Count == 0) return;
-        int index = Array.FindIndex(paragraphs, item => item.Id == active.Value);
         if (index < 0) return;
         if (index < firstTopItem) firstTopItem = index;
         else if (index >= firstTopItem + strip.Count)
@@ -552,16 +591,15 @@ public sealed class TrialParagraphChrome : UserControl
         return (RightBucketStart(row) + RightBucketStart(row + 1) - 1) / 2;
     }
 
-    private void FollowRightParagraph(long? viewedId, bool activeChanged, bool bodyScrolled)
+    private void FollowRightParagraph(int viewed, int caret, bool activeChanged, bool bodyScrolled)
     {
-        int caret = active is long id ? Array.FindIndex(paragraphs, item => item.Id == id) : -1;
-        int viewed = viewedId is long previous ? Array.FindIndex(paragraphs, item => item.Id == previous) : -1;
         int next = viewed;
         if (activeChanged && caret >= 0) next = caret;
-        else if (viewed < 0 || (bodyScrolled && !paragraphs[viewed].EditorY.HasValue))
+        else if (viewed < 0 || (bodyScrolled && !ParagraphY(viewed).HasValue))
         {
-            int firstVisible = Array.FindIndex(paragraphs, item => item.EditorY.HasValue);
-            if (firstVisible >= 0) next = caret >= 0 && paragraphs[caret].EditorY.HasValue ? caret : firstVisible;
+            int firstVisible = firstPosition;
+            while (firstVisible < PositionEnd && !ParagraphY(firstVisible).HasValue) firstVisible++;
+            if (firstVisible < PositionEnd) next = caret >= 0 && ParagraphY(caret).HasValue ? caret : firstVisible;
             else if (next < 0) next = caret;
         }
         rightAnchor = next;
@@ -603,11 +641,15 @@ public sealed class TrialParagraphChrome : UserControl
     internal void VerifyRightOverview(Action<bool, string> require)
     {
         TrialParagraphVisual[] previous = paragraphs;
+        int previousFirst = firstPosition;
+        var previousPositions = visiblePositions;
         int anchor = rightAnchor;
         int topOffset = firstTopItem;
         long? previousActive = active;
         try
         {
+            firstPosition = 0;
+            visiblePositions = null;
             paragraphs = Enumerable.Range(1, 2500).Select(id => new TrialParagraphVisual(id, "段落", null)).ToArray();
             int count = RightCapacity;
             require(count >= 3 && count < paragraphs.Length, "长文导航没有独立的可滚动区域");
@@ -656,10 +698,22 @@ public sealed class TrialParagraphChrome : UserControl
                 "左侧段落工具未按菜单在左、复制在右排列");
             require(FindTarget(RailKind.Right, new Point(right.Width / 2, RightTrackTop + RightStep / 2)) ==
                 new Target(ActionKind.Navigate, active.Value), "段落复制改动影响了右侧预览导航");
+
+            int savedOffset = firstTopItem;
+            UpdateViewport(transient, 24, new List<int?> { RightTrackTop }, 0, selected, true);
+            require(rightAnchor == 24 && FindTarget(RailKind.Left, copyPoint) == new Target(ActionKind.Copy, transient[24].Id),
+                "滚动后段落复制位置与导航标记不一致");
+            UpdateViewport(transient, 25, new List<int?> { RightTrackTop }, 0, selected, true);
+            require(firstTopItem == savedOffset && rightAnchor == 25 && !ParagraphY(24).HasValue &&
+                FindTarget(RailKind.Left, copyPoint) == new Target(ActionKind.Copy, transient[25].Id),
+                "同一文档连续滚动时残留了旧段落的操作位置");
         }
         finally
         {
             paragraphs = previous;
+            firstPosition = previousFirst;
+            visiblePositions = previousPositions;
+            rightReviewRowsDirty = true;
             ArrangeTopCommands(ClientSize.Width, top.Height);
             firstTopItem = topOffset;
             rightAnchor = anchor;
@@ -698,9 +752,10 @@ public sealed class TrialParagraphChrome : UserControl
         }
         else if (kind == RailKind.Left)
         {
-            foreach (TrialParagraphVisual paragraph in paragraphs)
+            for (int index = firstPosition; index < PositionEnd; index++)
             {
-                if (paragraph.EditorY is not int y || y < -Px(12)) continue;
+                if (ParagraphY(index) is not int y || y < -Px(12)) continue;
+                TrialParagraphVisual paragraph = paragraphs[index];
                 if (LeftCopyBounds(y).Contains(point)) return new Target(ActionKind.Copy, paragraph.Id);
                 if (paragraph.Id == active && ParagraphMenuBounds(y).Contains(point))
                     return new Target(ActionKind.ParagraphMenu, paragraph.Id);
@@ -740,8 +795,8 @@ public sealed class TrialParagraphChrome : UserControl
 
     private void OpenParagraphMenu(long id)
     {
-        int index = Array.FindIndex(paragraphs, paragraph => paragraph.Id == id);
-        if (index < 0 || paragraphs[index].EditorY is not int y) return;
+        int index = Array.FindIndex(paragraphs, firstPosition, PositionEnd - firstPosition, paragraph => paragraph.Id == id);
+        if (index < 0 || ParagraphY(index) is not int y) return;
         Rectangle handle = LeftCopyBounds(y);
         var anchor = new Point(handle.Right + Px(3), Math.Max(0, handle.Top));
         ShowParagraphMenu?.Invoke(id, left.PointToScreen(anchor));
@@ -921,9 +976,10 @@ public sealed class TrialParagraphChrome : UserControl
 
     private void PaintLeft(Graphics graphics, Rail rail)
     {
-        foreach (TrialParagraphVisual item in paragraphs)
+        for (int index = firstPosition; index < PositionEnd; index++)
         {
-            if (item.EditorY is not int y || y < -Px(12) || y >= rail.Height) continue;
+            if (ParagraphY(index) is not int y || y < -Px(12) || y >= rail.Height) continue;
+            TrialParagraphVisual item = paragraphs[index];
             var bounds = LeftCopyBounds(y);
             var target = new Target(ActionKind.Copy, item.Id);
             bool hovered = rail.Hover == target;

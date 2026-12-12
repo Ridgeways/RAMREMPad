@@ -12,9 +12,11 @@ internal static class EmojiText
     private const int SetParagraphAlignmentSlot = 4;
     private const int SetWordWrappingSlot = 5;
     private const int GetMetricsSlot = 60;
+    private const int GetOverhangMetricsSlot = 61;
     private const int CreateDcRenderTargetSlot = 16;
     private const int CreateSolidColorBrushSlot = 8;
     private const int DrawTextLayoutSlot = 28;
+    private const int ClearSlot = 47;
     private const int BeginDrawSlot = 48;
     private const int EndDrawSlot = 49;
     private const int BindDcSlot = 57;
@@ -47,6 +49,9 @@ internal static class EmojiText
     private struct TextOrigin { public float X, Y; }
 
     [StructLayout(LayoutKind.Sequential)]
+    private struct Overhang { public float Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
     private struct TextMetrics
     {
         public float Left, Top, Width, WidthWithWhitespace, Height, LayoutWidth, LayoutHeight;
@@ -74,6 +79,9 @@ internal static class EmojiText
     private delegate int GetMetrics(IntPtr layout, out TextMetrics metrics);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GetOverhangMetrics(IntPtr layout, out Overhang metrics);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int CreateDcRenderTarget(IntPtr factory, in TargetProperties properties, out IntPtr target);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -86,6 +94,9 @@ internal static class EmojiText
     private delegate void BeginDraw(IntPtr target);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void ClearTarget(IntPtr target, in NativeColor color);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate void DrawTextLayout(IntPtr target, TextOrigin origin, IntPtr layout, IntPtr brush, int options);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -95,15 +106,28 @@ internal static class EmojiText
     {
         for (int index = 0; index < text.Length; index++)
         {
-            char character = text[index];
-            if (character is '\ufe0f' or '\u20e3' or '\u231a' or '\u231b' or '\u2614' or '\u2615' or '\u26a1'
-                or '\u26c4' or '\u26c5' or '\u26ce' or '\u26d4' or '\u26ea' or '\u26f5' or '\u26fa' or '\u26fd'
-                or '\u2705' or '\u2728' or '\u274c' or '\u274e' or '\u2757' or '\u27b0' or '\u27bf') return true;
-            if (character is >= '\ud83c' and <= '\ud83e' && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1]))
+            int code = text[index];
+            if (code is 0xfe0f or 0x20e3) return true;
+            if (code is >= 0xd83c and <= 0xd83e && index + 1 < text.Length && char.IsLowSurrogate(text[index + 1]))
             {
-                int code = char.ConvertToUtf32(character, text[index + 1]);
-                if (code is >= 0x1f1e6 and <= 0x1f1ff or >= 0x1f300 and <= 0x1faff) return true;
+                code = char.ConvertToUtf32(text[index], text[index + 1]);
+                index++;
             }
+            else if (code is < 0x231a or > 0x2b55) continue;
+            if (index + 1 < text.Length && text[index + 1] == '\ufe0e') continue;
+            // Unicode Emoji_Presentation below the pictograph blocks. Many IME
+            // candidates (including the red dragon tile) arrive without VS16.
+            if (code is 0x231a or 0x231b or >= 0x23e9 and <= 0x23ec or 0x23f0 or 0x23f3
+                or 0x25fd or 0x25fe or 0x2614 or 0x2615 or >= 0x2648 and <= 0x2653
+                or 0x267f or 0x2693 or 0x26a1 or 0x26aa or 0x26ab or 0x26bd or 0x26be
+                or 0x26c4 or 0x26c5 or 0x26ce or 0x26d4 or 0x26ea or 0x26f2 or 0x26f3
+                or 0x26f5 or 0x26fa or 0x26fd or 0x2705 or 0x270a or 0x270b or 0x2728
+                or 0x274c or 0x274e or >= 0x2753 and <= 0x2755 or 0x2757 or >= 0x2795 and <= 0x2797
+                or 0x27b0 or 0x27bf or 0x2b1b or 0x2b1c or 0x2b50 or 0x2b55
+                or 0x1f004 or 0x1f0cf or 0x1f18e or >= 0x1f191 and <= 0x1f19a
+                or >= 0x1f1e6 and <= 0x1f1ff or 0x1f201 or 0x1f21a or 0x1f22f
+                or >= 0x1f232 and <= 0x1f236 or >= 0x1f238 and <= 0x1f23a or 0x1f250 or 0x1f251
+                or >= 0x1f300 and <= 0x1faff) return true;
         }
         return false;
     }
@@ -122,7 +146,8 @@ internal static class EmojiText
         finally { Marshal.Release(layout); }
     }
 
-    internal static bool TryDraw(Graphics graphics, string text, Font font, Color color, Rectangle bounds, bool wrap, bool fit = false)
+    internal static bool TryDraw(Graphics graphics, string text, Font font, Color color, Rectangle bounds, bool wrap,
+        bool fit = false, Color? paper = null)
     {
         float size = PixelSize(graphics, font);
         if (bounds.Width <= 1 || bounds.Height <= 1 || !HasEmoji(text) ||
@@ -130,9 +155,13 @@ internal static class EmojiText
         IntPtr target = IntPtr.Zero, brush = IntPtr.Zero, dc = IntPtr.Zero;
         try
         {
-            if (fit && Method<GetMetrics>(layout, GetMetricsSlot)(layout, out var metrics) >= 0)
+            if (fit && Method<GetOverhangMetrics>(layout, GetOverhangMetricsSlot)(layout, out var ink) >= 0)
             {
-                float scale = Math.Min(Math.Min(bounds.Width / metrics.Width, bounds.Height / metrics.Height), 1);
+                // A centered tile can have a narrow visible glyph and wide bearings.
+                // Fit the ink, not the font's full advance, into the RichEdit cell.
+                float width = bounds.Width + 2 * Math.Max(0, Math.Max(ink.Left, ink.Right));
+                float height = bounds.Height + 2 * Math.Max(0, Math.Max(ink.Top, ink.Bottom));
+                float scale = Math.Min(bounds.Width / width, bounds.Height / height);
                 if (scale < 1)
                 {
                     Marshal.Release(layout);
@@ -153,6 +182,10 @@ internal static class EmojiText
                 Method<CreateSolidColorBrush>(target, CreateSolidColorBrushSlot)(target, new NativeColor(color), IntPtr.Zero, out brush) < 0)
                 return false;
             Method<BeginDraw>(target, BeginDrawSlot)(target);
+            // GetHdc on a GDI+ bitmap can return a write-only scratch surface.
+            // Blend antialiased edges against the actual editor cell in Direct2D.
+            if (paper is Color background)
+                Method<ClearTarget>(target, ClearSlot)(target, new NativeColor(background));
             const int clip = 2, enableColorFont = 4;
             Method<DrawTextLayout>(target, DrawTextLayoutSlot)(target, default, layout, brush, clip | enableColorFont);
             return Method<EndDraw>(target, EndDrawSlot)(target, IntPtr.Zero, IntPtr.Zero) >= 0;

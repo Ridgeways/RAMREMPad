@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -9,9 +10,13 @@ public sealed partial class TypingWindow
     private const int DraftZoomDefault = 100;
     private const int DraftZoomMaximum = 160;
     private const int DraftZoomStep = 10;
+    private const int DraftZoomSettleMs = 108;
     private int draftZoomPercent = DraftZoomDefault;
     private int draftZoomWheelDelta;
     private int? draftPendingZoom;
+    private int draftZoomPreview;
+    private long draftZoomInputTime;
+    private (int Index, int Y, bool AtEnd)? draftZoomAnchor;
     private Timer draftZoomTimer;
     private Font draftBaseUiFont;
     private Font draftScaledUiFont;
@@ -26,11 +31,18 @@ public sealed partial class TypingWindow
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool RedrawWindow(IntPtr window, IntPtr rectangle, IntPtr region, uint flags);
 
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetDraftWindowStyle(IntPtr window, int index);
+
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongW")]
+    private static extern int SetDraftWindowStyle(IntPtr window, int index, int value);
+
     private void InitializeDraftZoom()
     {
         draftBaseUiFont = Font;
-        draftZoomTimer = new Timer { Interval = 16 };
-        draftZoomTimer.Tick += (_, _) => ApplyPendingDraftZoom();
+        draftZoomTimer = new Timer { Interval = 12 };
+        draftZoomTimer.Tick += (_, _) => AdvanceDraftZoom();
+        Deactivate += (_, _) => ApplyPendingDraftZoom();
         Shown += (_, _) =>
         {
             draftZoomInput = new DraftZoomInput(this);
@@ -52,75 +64,145 @@ public sealed partial class TypingWindow
         return true;
     }
 
-    private void SetDraftUiZoom(int percent, bool persist = true)
+    private void AnchorDraftZoom()
     {
-        draftZoomTimer.Stop();
-        draftPendingZoom = null;
-        percent = Math.Clamp(percent, DraftZoomMinimum, DraftZoomMaximum);
-        if (percent == draftZoomPercent) return;
-
         var document = DraftEditor;
-        bool anchorViewport = document.IsHandleCreated && document.ClientSize.Height > 0;
-        int anchor = anchorViewport ? document.GetCharIndexFromPosition(Point.Empty) : 0;
-        int before = anchorViewport ? document.GetPositionFromSourceIndex(anchor).Y : 0;
-        float previousScale = DraftUiScale;
-        draftZoomPercent = percent;
-        var oldFont = draftScaledUiFont;
-        draftScaledUiFont = percent == DraftZoomDefault ? null : new Font(draftBaseUiFont.FontFamily,
-            draftBaseUiFont.SizeInPoints * DraftUiScale, draftBaseUiFont.Style, GraphicsUnit.Point);
+        document.StopWritingMotion();
+        HideDraftInlineForMotion();
+        if (!document.IsHandleCreated || document.ClientSize.Height <= 0) return;
+        int first = document.GetCharIndexFromPosition(Point.Empty);
+        int scroll = document.GetViewport().Y;
+        draftZoomAnchor = (first, document.GetPositionFromSourceIndex(first).Y,
+            scroll > 0 && scroll >= document.WritingScrollMaximum - 1);
+    }
 
+    private void SetDraftUiZoom(int percent, bool persist = true, bool preview = false)
+    {
+        percent = Math.Clamp(percent, DraftZoomMinimum, DraftZoomMaximum);
+        if (draftPendingZoom == null && percent == draftZoomPercent) return;
+        if (draftPendingZoom == null) AnchorDraftZoom();
+        if (!preview)
+        {
+            draftZoomTimer.Stop();
+            draftPendingZoom = null;
+        }
+        var document = DraftEditor;
+        // Keep the caption, commands, tabs and editor in one paint transaction
+        // while their individual child HWNDs move. Leave native frame styles alone.
+        var rows = draftTitleBar.Parent;
+        bool compose = !preview && percent != draftZoomPercent && rows.IsHandleCreated && rows.Visible;
+        const int extendedStyle = -20, composited = 0x02000000;
+        IntPtr surface = compose ? rows.Handle : IntPtr.Zero;
+        int style = compose ? GetDraftWindowStyle(surface, extendedStyle) : 0;
+        if (compose) SetDraftWindowStyle(surface, extendedStyle, style | composited);
+        try { ApplyDraftZoomLayout(document, percent, preview); }
+        finally
+        {
+            if (compose && rows.IsHandleCreated && rows.Handle == surface)
+            {
+                const uint invalidate = 0x0001, erase = 0x0004, allChildren = 0x0080, updateNow = 0x0100;
+                try
+                {
+                    if (RedrawWindow(surface, IntPtr.Zero, IntPtr.Zero, invalidate | erase | allChildren | updateNow))
+                        draftChrome.CancelPendingBodyRepaint();
+                }
+                finally { SetDraftWindowStyle(surface, extendedStyle, style); }
+            }
+        }
+        if (!preview && persist) QueueDraftLayoutSave();
+    }
+
+    private void ApplyDraftZoomLayout(TrialDocumentEditor document, int percent, bool preview)
+    {
+        document.SetZoomPreview(preview);
         const int SetRedraw = 0x000B;
         IntPtr redrawHandle = document.IsHandleCreated && document.Visible ? document.Handle : IntPtr.Zero;
         if (redrawHandle != IntPtr.Zero)
             SendDraftWindowMessage(redrawHandle, SetRedraw, IntPtr.Zero, IntPtr.Zero);
         try
         {
-            SuspendLayout();
-            draftChrome.SuspendLayout();
+            // Only the visible RichEdit needs to reflow on intermediate frames. Resize
+            // the strips and create their UI font once when the wheel settles.
+            document.BeginZoomLayout();
             try
             {
-                Font = draftScaledUiFont ?? draftBaseUiFont;
-                draftChrome.UiScale = DraftUiScale;
-                foreach (DraftTab tab in draftTabs)
-                {
-                    tab.Document.SetDraftUiZoom(DraftUiScale);
-                    if (tab != activeDraftTab)
-                        tab.Viewport = new Point(tab.Viewport.X, (int)Math.Round(tab.Viewport.Y * DraftUiScale / previousScale));
-                }
-                SizeDraftChrome();
-                SizeDraftTabs();
-                SizeDraftNavigation();
-                RefreshDraftPopupSizing();
+                document.SetDraftUiZoom(percent / 100f);
+                if (!preview && percent != draftZoomPercent) ResizeDraftWindowContent(percent);
             }
-            finally
-            {
-                draftChrome.ResumeLayout(true);
-                ResumeLayout(true);
-                oldFont?.Dispose();
-            }
+            finally { document.EndZoomLayout(); }
 
-            if (anchorViewport)
-            {
-                Point viewport = document.GetViewport();
-                int after = document.GetPositionFromSourceIndex(anchor).Y;
-                document.RestoreViewport(new Point(viewport.X, Math.Max(0, viewport.Y + after - before)));
-            }
+            RestoreDraftZoomAnchor(document);
         }
         finally
         {
             if (redrawHandle != IntPtr.Zero && document.IsHandleCreated && document.Handle == redrawHandle)
                 SendDraftWindowMessage(redrawHandle, SetRedraw, new IntPtr(1), IntPtr.Zero);
         }
+        draftZoomPreview = percent;
+        document.Invalidate();
+        if (!preview && redrawHandle != IntPtr.Zero && draftZoomAnchor.HasValue)
+        {
+            // RichEdit may move an unselected caret into view inside its first
+            // WM_PAINT after a resize. Finish that paint before settling the anchor.
+            document.Update();
+            RestoreDraftZoomAnchor(document);
+        }
         QueueDraftChrome();
+        if (preview) return;
+        draftZoomAnchor = null;
         QueueDraftInlineBar();
         popup.RefreshScale();
-        // Erase both the native editor and the managed rails once their bounds have settled.
-        if (IsHandleCreated && Visible)
+    }
+
+    private void RestoreDraftZoomAnchor(TrialDocumentEditor document)
+    {
+        if (draftZoomAnchor is not { } anchor) return;
+        Point viewport = document.GetViewport();
+        int after = document.GetPositionFromSourceIndex(anchor.Index).Y;
+        int y = anchor.AtEnd ? document.WritingScrollMaximum : Math.Max(0, viewport.Y + after - anchor.Y);
+        if (y != viewport.Y) document.RestoreViewport(new Point(viewport.X, y));
+    }
+
+    private void ResizeDraftWindowContent(int percent)
+    {
+        float previousScale = DraftUiScale;
+        draftZoomPercent = percent;
+        var oldFont = draftScaledUiFont;
+        draftScaledUiFont = percent == DraftZoomDefault ? null : new Font(draftBaseUiFont.FontFamily,
+            draftBaseUiFont.SizeInPoints * DraftUiScale, draftBaseUiFont.Style, GraphicsUnit.Point);
+        // SuspendLayout does not propagate into child tables. Batch the title and
+        // footer row changes, then arrange their children at the final size.
+        var rows = draftTitleBar.Parent;
+        SuspendLayout();
+        rows.SuspendLayout();
+        draftFooterBar.SuspendLayout();
+        draftChrome.SuspendLayout();
+        draftChrome.EditorHost.SuspendLayout();
+        draftTabsFlow.SuspendLayout();
+        draftInlineBar.SuspendLayout();
+        try
         {
-            const uint invalidate = 0x0001, erase = 0x0004, allChildren = 0x0080, frame = 0x0400;
-            RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, invalidate | erase | allChildren | frame);
+            Font = draftScaledUiFont ?? draftBaseUiFont;
+            draftChrome.UiScale = DraftUiScale;
+            foreach (DraftTab tab in draftTabs)
+                if (tab != activeDraftTab)
+                    tab.Viewport = new Point(tab.Viewport.X, (int)Math.Round(tab.Viewport.Y * DraftUiScale / previousScale));
+            SizeDraftChrome();
+            SizeDraftTabs();
+            SizeDraftNavigation();
+            RefreshDraftPopupSizing();
         }
-        if (persist) QueueDraftLayoutSave();
+        finally
+        {
+            rows.ResumeLayout(true);
+            draftChrome.ResumeLayout(true);
+            draftChrome.EditorHost.ResumeLayout(true);
+            draftTabsFlow.ResumeLayout(true);
+            draftFooterBar.ResumeLayout(true);
+            draftInlineBar.ResumeLayout(true);
+            ResumeLayout(true);
+            oldFont?.Dispose();
+        }
     }
 
     private void QueueDraftZoomSteps(int steps)
@@ -128,8 +210,30 @@ public sealed partial class TypingWindow
         int current = draftPendingZoom ?? draftZoomPercent;
         int next = Math.Clamp(current + steps * DraftZoomStep, DraftZoomMinimum, DraftZoomMaximum);
         if (next == current) return;
+        long now = Stopwatch.GetTimestamp();
+        if (draftPendingZoom == null)
+        {
+            AnchorDraftZoom();
+            draftZoomPreview = draftZoomPercent;
+        }
+        draftZoomInputTime = now;
         draftPendingZoom = next;
         if (!draftZoomTimer.Enabled) draftZoomTimer.Start();
+    }
+
+    private void AdvanceDraftZoom()
+    {
+        if (draftPendingZoom is not int target) { draftZoomTimer.Stop(); return; }
+        long now = Stopwatch.GetTimestamp();
+        double idle = Stopwatch.GetElapsedTime(draftZoomInputTime, now).TotalMilliseconds;
+        if (idle >= DraftZoomSettleMs || !SystemInformation.IsMenuAnimationEnabled)
+        {
+            ApplyPendingDraftZoom();
+            return;
+        }
+        // Present the latest requested text layout. Stretching a screenshot
+        // clips the right edge on enlargement and leaves empty paper on reduction.
+        if (target != draftZoomPreview) SetDraftUiZoom(target, preview: true);
     }
 
     private void ApplyPendingDraftZoom()
@@ -223,11 +327,17 @@ public sealed partial class TypingWindow
         {
             const int Wheel = 0x020A;
             const int ControlDown = 0x0008;
-            if (message.Msg != Wheel || Control.FromChildHandle(message.HWnd)?.FindForm() != window) return false;
+            if (message.Msg != Wheel && (window.draftPendingZoom == null ||
+                message.Msg is not (0x0100 or 0x0201 or 0x0204 or 0x00A1))) return false;
+            if (Control.FromChildHandle(message.HWnd)?.FindForm() != window) return false;
+            if (message.Msg != Wheel) { window.ApplyPendingDraftZoom(); return false; }
 
             int delta = unchecked((short)(message.WParam.ToInt64() >> 16));
             if ((message.WParam.ToInt64() & ControlDown) == 0)
+            {
+                window.ApplyPendingDraftZoom();
                 return window.draftChrome.ScrollRightWheelAt(CaptionMessagePoint(message.LParam), delta);
+            }
             window.draftZoomWheelDelta += delta;
             int steps = window.draftZoomWheelDelta / SystemInformation.MouseWheelScrollDelta;
             window.draftZoomWheelDelta %= SystemInformation.MouseWheelScrollDelta;

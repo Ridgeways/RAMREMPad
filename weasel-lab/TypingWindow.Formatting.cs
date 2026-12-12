@@ -17,6 +17,7 @@ public sealed partial class TypingWindow
     private ToolStripDropDown draftParagraphMenu;
     private ToolStrip draftInlineBar;
     private (int Start, string Text) draftInlineSelection;
+    private (int Length, int First, int Last) draftInlineRange;
     private bool draftInlinePending;
     private bool updatingDraftFormat;
 
@@ -62,10 +63,22 @@ public sealed partial class TypingWindow
 
     private void BindDraftInlineEditor(TrialDocumentEditor document)
     {
+        document.WritingMotionChanged += () =>
+        {
+            if (document != editor || IsDisposed || Disposing) return;
+            if (document.WritingWheelActive) HideDraftInlineForMotion();
+            else QueueDraftInlineBar();
+        };
+        document.TextChanged += (_, _) =>
+        {
+            if (document != editor || draftInlineSelection.Text == null) return;
+            // Surrounding Markdown can change even when the selection itself is identical.
+            draftInlineSelection = default;
+            QueueDraftInlineBar();
+        };
         document.SelectionChanged += (_, _) => QueueDraftInlineBar();
         document.MouseUp += (_, e) => { if (e.Button == MouseButtons.Left) QueueDraftInlineBar(); };
         document.VScroll += (_, _) => QueueDraftInlineBar();
-        document.MouseWheel += (_, _) => QueueDraftInlineBar();
         document.SizeChanged += (_, _) => QueueDraftInlineBar();
         document.LostFocus += (_, _) => Post(() =>
         {
@@ -457,30 +470,64 @@ public sealed partial class TypingWindow
         graphics.Restore(state);
     }
 
+    private bool PrepareDraftInlineBar(int start, int length)
+    {
+        // Text changes and tab switches clear draftInlineSelection. Cache source offsets
+        // and button states, never pixel positions or a reference to a previous document.
+        if (draftInlineSelection.Text != null && draftInlineSelection.Start == start && draftInlineRange.Length == length)
+            return draftInlineRange.First >= 0;
+
+        var bodies = DraftInlineBodies(start, length);
+        if (bodies.Count == 0)
+        {
+            draftInlineSelection = (start, string.Empty);
+            draftInlineRange = (length, -1, -1);
+            return false;
+        }
+        draftInlineSelection = (start, draft.Text.Substring(start, length));
+        draftInlineRange = (length, bodies[0].Start, bodies[^1].End);
+        foreach (DraftInlineButton button in draftInlineBar.Items.OfType<DraftInlineButton>())
+            button.Checked = button.Tag is ValueTuple<string, string> mark &&
+                bodies.All(body => FindDraftInlineMark(body.Start, body.End, mark.Item1, mark.Item2).HasValue);
+        return true;
+    }
+
+    private void HideDraftInlineForMotion()
+    {
+        if (draftInlineBar?.Visible != true) return;
+        Rectangle covered = DraftEditor.RectangleToClient(draftInlineBar.RectangleToScreen(draftInlineBar.ClientRectangle));
+        draftInlineBar.Hide();
+        // The next frame comes from RichEdit, never from the covered screen.
+        // Merge this damage with that frame instead of painting twice at wheel-down.
+        int line = DraftEditor.WritingLineHeight;
+        DraftEditor.Invalidate(new Rectangle(0, covered.Top - line, DraftEditor.Width, covered.Height + 2 * line));
+    }
+
     private void QueueDraftInlineBar()
     {
-        if (draftInlinePending || updatingDraftFormat || !IsHandleCreated || IsDisposed) return;
+        if (draftInlinePending || updatingDraftFormat || !IsHandleCreated || IsDisposed ||
+            DraftEditor.WritingWheelActive || draftPendingZoom != null) return;
         draftInlinePending = true;
         Post(() =>
         {
             draftInlinePending = false;
-            int start = DraftEditor.SourceSelectionStart;
-            int length = DraftEditor.SourceSelectionLength;
-            bool hideInline = !DraftEditor.Focused || length == 0 || lab.Input().Length != 0 ||
-                (Control.MouseButtons & MouseButtons.Left) != 0 || start > draft.Text.Length - length;
+            bool hideInline = !DraftEditor.Focused || DraftEditor.WritingWheelActive || draftPendingZoom != null ||
+                (Control.MouseButtons & MouseButtons.Left) != 0;
             if (hideInline)
             {
                 draftInlineBar.Hide();
                 return;
             }
-            var bodies = DraftInlineBodies(start, length);
-            if (bodies.Count == 0)
+            int start = DraftEditor.SourceSelectionStart;
+            int length = DraftEditor.SourceSelectionLength;
+            if (length == 0 || start > draft.Text.Length - length || lab.Input().Length != 0 ||
+                !PrepareDraftInlineBar(start, length))
             {
+                if (length == 0) draftInlineSelection = default;
                 draftInlineBar.Hide();
                 return;
             }
-            Point first = DraftEditor.GetPositionFromSourceIndex(bodies[0].Start);
-            Point last = DraftEditor.GetPositionFromSourceIndex(bodies[^1].End);
+            Point first = DraftEditor.GetPositionFromSourceIndex(draftInlineRange.First);
             int viewHeight = DraftEditor.ClientSize.Height;
             if (first.Y < 0 || first.Y >= viewHeight)
             {
@@ -492,10 +539,7 @@ public sealed partial class TypingWindow
                 }
                 first = DraftEditor.GetPositionFromSourceIndex(firstVisible);
             }
-            draftInlineSelection = (start, draft.Text.Substring(start, length));
-            foreach (DraftInlineButton button in draftInlineBar.Items.OfType<DraftInlineButton>())
-                button.Checked = button.Tag is ValueTuple<string, string> mark &&
-                    bodies.All(body => FindDraftInlineMark(body.Start, body.End, mark.Item1, mark.Item2).HasValue);
+            Point last = DraftEditor.GetPositionFromSourceIndex(draftInlineRange.Last);
 
             Rectangle viewport = RectangleToClient(editor.RectangleToScreen(editor.ClientRectangle));
             Size size = draftInlineBar.Size;
@@ -512,8 +556,11 @@ public sealed partial class TypingWindow
             }
             top = Math.Clamp(top, viewport.Top, Math.Max(viewport.Top, viewport.Bottom - size.Height - gap));
             draftInlineBar.Location = new Point(left, top);
-            draftInlineBar.Show();
-            draftInlineBar.BringToFront();
+            if (!draftInlineBar.Visible)
+            {
+                draftInlineBar.Show();
+                draftInlineBar.BringToFront();
+            }
         });
     }
 
@@ -729,6 +776,19 @@ public sealed partial class TypingWindow
 
     private void VerifyDraftInlineTransforms(Action<bool, string> require)
     {
+        DraftEditor.DocumentText = "前**重点**后";
+        var bold = draftInlineBar.Items.OfType<DraftInlineButton>().First();
+        require(PrepareDraftInlineBar(3, 2) && bold.Checked, "选区未识别两侧的加粗标记");
+        string cached = draftInlineSelection.Text;
+        require(PrepareDraftInlineBar(3, 2) && ReferenceEquals(cached, draftInlineSelection.Text),
+            "相同选区刷新时重复复制了正文");
+        DraftEditor.DocumentText = "前  重点  后";
+        require(PrepareDraftInlineBar(3, 2) && !bold.Checked, "同位置文字格式改变后仍复用了旧选区");
+        DraftEditor.SetSourceSelection(0, DraftEditor.TextLength);
+        UpdateDraftCharacterCount();
+        require(draftCharacterCount.Text == "选中 4 / 4 字符" && CountDraftCharacters("a\u0301 \t👩‍💻") == 2,
+            "全选或组合字符的非空白计数有误");
+
         DraftEditor.DocumentText = "*一*二*三*";
         draft.RecordCommit(1, "一", "yi", TrialDraftSession.Selection.None, "yi");
         draft.RecordCommit(3, "二", "er", TrialDraftSession.Selection.None, "er");

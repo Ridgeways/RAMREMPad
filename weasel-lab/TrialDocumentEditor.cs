@@ -456,12 +456,19 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     public void RestoreViewport(Point position)
     {
+        StopWritingMotion();
         if (!IsHandleCreated) return;
-        Point before = GetViewport();
+        SetWritingViewport(position, GetViewport());
+    }
+
+    private Point SetWritingViewport(Point position, Point before)
+    {
         var point = new NativePoint { X = position.X, Y = Math.Clamp(position.Y, 0, WritingScrollMaximum) };
-        if (point.X == before.X && point.Y == before.Y) return;
+        if (point.X == before.X && point.Y == before.Y) return before;
         SendMessage(Handle, SetScrollPosition, IntPtr.Zero, ref point);
-        if (GetViewport() != before) OnVScroll(EventArgs.Empty);
+        Point after = GetViewport();
+        if (after != before) OnVScroll(EventArgs.Empty);
+        return after;
     }
 
     public void SetReviewHighlights(IEnumerable<(int Start, int Length)> ranges)
@@ -487,7 +494,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     private void ApplyEditorMargins()
     {
-        if (!IsHandleCreated) return;
+        if (!IsHandleCreated || changingZoom) return;
+        motionViewport = null;
         writingDocumentBottom = -1;
         // RichEdit's formatting rectangle uses client pixels. Reserve the full rail width at every zoom level.
         float zoom = ZoomFactor;
@@ -498,6 +506,37 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     private int EditorMargin(float zoom) => Math.Min((int)(ClientSize.Width / (12 * zoom)),
         (int)Math.Round(DeviceDpi * (IsRendered ? 24.0 : 13.0) / 96));
+
+    private bool changingZoom;
+    private bool zoomPreview;
+    private bool zoomCaretHidden;
+
+    internal void SetZoomPreview(bool active)
+    {
+        if (zoomPreview == active) return;
+        zoomPreview = active;
+        if (active)
+        {
+            zoomCaretHidden = Focused && HideCaret(Handle);
+            return;
+        }
+        ReleaseMotionFrame();
+        if (zoomCaretHidden && IsHandleCreated) ShowCaret(Handle);
+        zoomCaretHidden = false;
+        if (!Disposing) Invalidate();
+    }
+
+    internal void BeginZoomLayout()
+    {
+        StopWritingMotion();
+        changingZoom = true;
+    }
+
+    internal void EndZoomLayout()
+    {
+        changingZoom = false;
+        ApplyEditorMargins();
+    }
 
     internal void SetDraftUiZoom(float scale)
     {
@@ -518,12 +557,15 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     protected override void OnTextChanged(EventArgs e)
     {
         if (formatting) return;
+        SetZoomPreview(false);
+        StopWritingMotion();
         RefreshFormatting(localEdit: true);
         base.OnTextChanged(e);
     }
 
     protected override void OnSelectionChanged(EventArgs e)
     {
+        motionViewport = null;
         if (formatting || adjustingCaret) return;
         // A text edit can move the native selection before TextChanged updates the source snapshot.
         if (TextLength == lastDocument.Length)
@@ -544,6 +586,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
+        StopWritingMotion();
         appendClickArea = Rectangle.Empty;
         if (e.Button == MouseButtons.Left && e.Clicks == 1 && ModifierKeys == Keys.None &&
             AppendParagraphRequested != null && IsBelowDocumentText(e.Location))
@@ -771,7 +814,23 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         const int PrintClientMessage = 0x0318;
         const int WindowPositionChangedMessage = 0x0047;
         const int NonClientPaintMessage = 0x0085;
+        if (WritingWheelActive && message.Msg == 0x0100) StopWritingMotion();
         if (ScrollWritingWheel(message)) return;
+        // A selection drag invalidates one cell at a time. Do not expose the
+        // native monochrome glyph between painting its selection and color layer.
+        if ((zoomPreview || WritingWheelActive || hasEmoji) && !formatting && ClientSize.Width > 0 && ClientSize.Height > 0)
+        {
+            if (message.Msg == 0x0014) // The buffered frame includes its own background.
+            {
+                message.Result = new IntPtr(1);
+                return;
+            }
+            if (message.Msg == PaintMessage && message.WParam == IntPtr.Zero)
+            {
+                PaintMotionFrame();
+                return;
+            }
+        }
         if (message.Msg == ContextMenuMessage && RequestContextMenu != null)
         {
             int coordinates = unchecked((int)message.LParam.ToInt64());
@@ -813,6 +872,99 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             lastNativeTextClientWidth = width;
             NativeTextClientWidthChanged?.Invoke();
         }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePaint
+    {
+        public IntPtr Dc;
+        public int Erase;
+        public NativeRectangle Bounds;
+        public int Restore, Update;
+        private long reserved1, reserved2, reserved3, reserved4;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr BeginPaint(IntPtr hwnd, out NativePaint paint);
+
+    [DllImport("user32.dll")]
+    private static extern bool EndPaint(IntPtr hwnd, ref NativePaint paint);
+
+    private BufferedGraphicsContext motionBuffer;
+    private BufferedGraphics motionFrame;
+    private Point? motionViewport;
+
+    private void ReleaseMotionFrame()
+    {
+        motionViewport = null;
+        motionFrame?.Dispose();
+        motionFrame = null;
+        motionBuffer?.Dispose();
+        motionBuffer = null;
+    }
+
+    private void PaintMotionFrame()
+    {
+        IntPtr window = Handle;
+        IntPtr target = BeginPaint(window, out NativePaint paint);
+        try
+        {
+            if (target == IntPtr.Zero || paint.Bounds.Left >= paint.Bounds.Right) return;
+            if (motionFrame == null || motionBuffer.MaximumBuffer != ClientSize)
+            {
+                ReleaseMotionFrame();
+                motionBuffer = new BufferedGraphicsContext { MaximumBuffer = ClientSize };
+                motionFrame = motionBuffer.Allocate(target, ClientRectangle);
+            }
+            if (zoomPreview || hasEmoji) DrawWritingFrame(motionFrame.Graphics);
+            else DrawScrollFrame(motionFrame.Graphics);
+            motionFrame.Render(target);
+        }
+        finally { EndPaint(window, ref paint); }
+    }
+
+    [DllImport("gdi32.dll")]
+    private static extern int SaveDC(IntPtr dc);
+    [DllImport("gdi32.dll")]
+    private static extern bool RestoreDC(IntPtr dc, int state);
+    [DllImport("gdi32.dll")]
+    private static extern int IntersectClipRect(IntPtr dc, int left, int top, int right, int bottom);
+
+    private void DrawScrollFrame(Graphics graphics)
+    {
+        Point viewport = GetViewport();
+        Point? previous = motionViewport;
+        motionViewport = viewport;
+        // Only reuse pixels from our own completed frame. The window itself may
+        // have been covered by the inline toolbar or another child control.
+        if (previous is Point old && old.X == viewport.X && old.Y != viewport.Y &&
+            (!IsRendered || (codeBlocks.Count == 0 && !mayHaveInlineCode)) &&
+            DrawScrollStrip(graphics, viewport.Y - old.Y)) return;
+        DrawWritingFrame(graphics);
+    }
+
+    private bool DrawScrollStrip(Graphics graphics, int delta)
+    {
+        int width = ClientSize.Width, height = ClientSize.Height;
+        int strip = Math.Abs(delta) + WritingLineHeight;
+        if (strip >= height) return false;
+        int top = delta > 0 ? height - strip : 0;
+        IntPtr dc = graphics.GetHdc();
+        try
+        {
+            int state = SaveDC(dc);
+            if (state == 0) return false;
+            try
+            {
+                if (!BitBlt(dc, 0, Math.Max(0, -delta), width, height - Math.Abs(delta),
+                    dc, 0, Math.Max(0, delta), CopyPixels)) return false;
+                if (IntersectClipRect(dc, 0, top, width, top + strip) == 0) return false;
+                SendMessage(Handle, 0x0318, dc, new IntPtr(4));
+                return true;
+            }
+            finally { RestoreDC(dc, state); }
+        }
+        finally { graphics.ReleaseHdc(dc); }
     }
 
     private void PaintEmoji(IntPtr dc)
@@ -858,11 +1010,14 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     {
         const int client = 256, allowOffClient = 512, start = 32, right = 2, bottom = 8;
         var point = TextDocumentMethod<GetRangePoint>(range, TextRangePointSlot);
+        // The range end is exclusive. Asking for its right edge consumes
+        // the next glyph too, which would make neighboring color tiles overlap.
         if (point(range, client | allowOffClient | start, out int left, out int top) != 0 ||
-            point(range, client | allowOffClient | right | bottom, out int end, out int lower) != 0 ||
-            end <= left || lower <= top)
+            point(range, client | allowOffClient | bottom, out int end, out int lower) != 0) return Rectangle.Empty;
+        // At a soft wrap the next insertion point can be on the following row.
+        if (end <= left && point(range, client | allowOffClient | start | right | bottom, out end, out lower) != 0)
             return Rectangle.Empty;
-        return Rectangle.FromLTRB(left, top, end, lower);
+        return end > left && lower > top ? Rectangle.FromLTRB(left, top, end, lower) : Rectangle.Empty;
     }
 
     private void PaintEmojiElement(Graphics graphics, string text, Font font, Rectangle bounds)
@@ -874,8 +1029,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             var tile = new Bitmap(bounds.Width, bounds.Height);
             using (var tileGraphics = Graphics.FromImage(tile))
             {
-                tileGraphics.Clear(paper);
-                if (!EmojiText.TryDraw(tileGraphics, text, font, ForeColor, new Rectangle(Point.Empty, bounds.Size), wrap: false, fit: true))
+                if (!EmojiText.TryDraw(tileGraphics, text, font, ForeColor, new Rectangle(Point.Empty, bounds.Size),
+                    wrap: false, fit: true, paper: paper))
                 {
                     tile.Dispose();
                     return;
@@ -928,14 +1083,22 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) ClearEmojiImages();
+        if (disposing)
+        {
+            SetZoomPreview(false);
+            ReleaseMotionFrame();
+            writingWheelTimer?.Dispose();
+            writingWheelTimer = null;
+            ClearEmojiImages();
+        }
         base.Dispose(disposing);
     }
 
     private void FormatEmoji(string document, int start, int end, bool localEdit)
     {
         bool affectsEmoji = EmojiText.HasEmoji(document.AsSpan(start, end - start));
-        hasEmoji = affectsEmoji || (localEdit && hasEmoji);
+        hasEmoji = affectsEmoji || (localEdit && hasEmoji && EmojiText.HasEmoji(document));
+        if (!hasEmoji && !WritingWheelActive && !zoomPreview) ReleaseMotionFrame();
         if (!affectsEmoji) return;
         for (int index = start; index < end;)
         {
@@ -992,6 +1155,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         bool modified = Modified;
         Point viewport = GetViewport();
         bool pauseRedraw = false;
+        motionViewport = null;
         formatting = true;
         IntPtr textDocument = IntPtr.Zero;
         UndoCommand undo = null;

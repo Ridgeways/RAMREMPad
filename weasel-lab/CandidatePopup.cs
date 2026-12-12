@@ -5,6 +5,8 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 /// <summary>A candidate surface owned by the current text field.</summary>
@@ -321,6 +323,42 @@ public sealed class CandidatePopup : IDisposable
 
     internal string FormatCandidate(int index, string text) => index < numberedRows ? $"{index + 1}  {text}" : text;
 
+    // Match a whole preedit syllable, leaving numeric input and /xx or ;xx shape codes alone.
+    private static readonly Regex TonedToken = new(
+        @"(?<![^\s'·`])\p{Ll}[\p{Ll}\p{M}]{0,9}[7890](?=$|[\s'·`;/])");
+    private static readonly Regex PinyinSpelling = new(
+        @"^(?:(?:[zcs]h|[bpmfdtnlgkhjqxrzcsyw])?(?:a|ai|an|ang|ao|e|ê|ei|en|eng|er|o|ong|ou|" +
+        @"i|ia|ian|iang|iao|ie|in|ing|iong|iu|u|ua|uai|uan|uang|ue|ui|un|uo|ü|üe)|h?(?:m|n|ng))$");
+
+    internal static string FormatPreedit(string preedit)
+    {
+        if (string.IsNullOrEmpty(preedit)) return preedit;
+        int start = 0;
+        while (start < preedit.Length && Rune.TryGetRuneAt(preedit, start, out var rune) && HanText.IsHan(rune.Value))
+            start += rune.Utf16SequenceLength;
+        if (start > 0 && start < preedit.Length && char.IsLower(preedit[start]))
+            preedit = preedit.Insert(start, " ");
+        return preedit.AsSpan().IndexOfAny("7890") < 0 ? preedit : TonedToken.Replace(preedit, MarkTone);
+    }
+
+    private static string MarkTone(Match token)
+    {
+        string text = token.Value;
+        string syllable = text[..^1];
+        // A schema may already supply a tone mark. Keep the diaeresis in ü and the circumflex in ê.
+        if (!Ascii.IsValid(syllable))
+            syllable = syllable.Normalize(NormalizationForm.FormD)
+                .Replace("\u0304", "").Replace("\u0301", "").Replace("\u030c", "").Replace("\u0300", "").Normalize();
+        syllable = syllable.Replace('v', syllable[0] is 'j' or 'q' or 'x' or 'y' ? 'u' : 'ü');
+        if (!PinyinSpelling.IsMatch(syllable)) return text;
+
+        int vowel = syllable.AsSpan().IndexOfAny("aeoê");
+        if (vowel < 0) vowel = syllable.AsSpan().LastIndexOfAny("iuü"); // liú, guì
+        if (vowel < 0) vowel = syllable.AsSpan().IndexOfAny('m', 'n');
+        string mark = text[^1] switch { '7' => "\u0304", '8' => "\u0301", '9' => "\u030c", _ => "\u0300" };
+        return syllable.Insert(vowel + 1, mark).Normalize();
+    }
+
     internal static void ClearRows(Control container)
     {
         var rows = new Control[container.Controls.Count];
@@ -341,7 +379,8 @@ public sealed class CandidatePopup : IDisposable
             Hide();
             return;
         }
-        var menu = new Menu(preedit, (string[])candidates.Clone(), highlight, choose,
+        // Only the view gets accents. Measurement, wrapping and accessibility all use the same text.
+        var menu = new Menu(FormatPreedit(preedit), (string[])candidates.Clone(), highlight, choose,
             shapeHints == null ? Array.Empty<string>() : (string[])shapeHints.Clone());
         if (pressed != null)
         {

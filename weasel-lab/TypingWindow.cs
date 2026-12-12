@@ -37,6 +37,7 @@ public sealed partial class TypingWindow : Form
     private string checkedMode;
     private bool optionalDraftModel;
     private string preeditText = "";
+    private string selectedPreeditPrefix = "";
     internal TypingWindow(RimeLab lab)
     {
         this.lab = lab;
@@ -123,7 +124,10 @@ public sealed partial class TypingWindow : Form
         optionalDraftModel = true;
         LoadDraftLocalServiceLaunch();
         enableModel.Checked = LoadDraftLocalModelEnabled();
-        enableModel.CheckedChanged += (_, _) => SaveDraftLocalModelEnabled(enableModel.Checked);
+        enableModel.CheckedChanged += (_, _) =>
+        {
+            if (!applyingDraftLocalSwitch) SaveDraftLocalModelEnabled(enableModel.Checked);
+        };
         Shown += (_, _) => SynchronizeDraftLocalService();
         draftTools.SetToolTip(enableModel, "启停本地纠词，可在模型设置中配置连接和自动启停");
     }
@@ -134,7 +138,7 @@ public sealed partial class TypingWindow : Form
         if (optionalDraftModel) SynchronizeDraftLocalService();
         RefreshComposition();
         EnqueueRefinement();
-        editor.Focus();
+        if (ContainsFocus) editor.Focus();
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -321,9 +325,14 @@ public sealed partial class TypingWindow : Form
         string nativeFirst = draft != null && correction == text ? nativeCandidates.FirstOrDefault() : null;
         int start = editor.SelectionStart;
         InvalidateRanking();
-        bool committedByRime = originalIndex >= 0 && lab.SelectCandidate(originalIndex) && lab.TakeCommit() == text;
-        if (!committedByRime) lab.Clear();
         string accepted = text;
+        string prefix = selectedPreeditPrefix;
+        string committed = originalIndex >= 0 && lab.SelectCandidate(originalIndex) ? lab.TakeCommit() : "";
+        bool committedByRime = committed.Length != 0;
+        if (!committedByRime) lab.Clear();
+        // Native commits already contain the manually selected prefix. A model-only
+        // response describes just the unselected part of the composition.
+        text = committedByRime ? committed : prefix + accepted;
         if (punctuation.HasValue)
         {
             char mark = punctuation.Value;
@@ -343,7 +352,7 @@ public sealed partial class TypingWindow : Form
         InsertCommit(text, ConsumedDraftCodes(input.Keys, text), choice, input.Preedit);
         if (!committedByRime && nativeFirst != null && nativeFirst != accepted)
         {
-            string[] syllables = draft.CodesFor(start, accepted.Length).Select(code => code.Keys).ToArray();
+            string[] syllables = draft.CodesFor(start + prefix.Length, accepted.Length).Select(code => code.Keys).ToArray();
             lab.LearnModelWords(nativeFirst, accepted, syllables);
         }
         RefreshComposition();
@@ -454,7 +463,7 @@ public sealed partial class TypingWindow : Form
     {
         nativeCandidates = lab.Candidates();
         string keys = lab.Input();
-        string preedit = lab.Preedit();
+        string preedit = lab.Preedit(out selectedPreeditPrefix);
         preeditText = string.IsNullOrEmpty(preedit) ? keys : preedit;
         if (draft != null)
         {

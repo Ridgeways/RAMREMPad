@@ -267,14 +267,19 @@ public sealed partial class TrialDocumentEditor
         finally { saved.ReleaseHdc(savedDc); }
     }
 
-    internal Bitmap CaptureCodeBlockTestFrame()
+    internal Bitmap CaptureWritingFrame()
     {
         var image = new Bitmap(ClientSize.Width, ClientSize.Height, PixelFormat.Format32bppRgb);
         using var graphics = Graphics.FromImage(image);
+        DrawWritingFrame(graphics);
+        return image;
+    }
+
+    private void DrawWritingFrame(Graphics graphics)
+    {
         graphics.Clear(BackColor);
         IntPtr dc = graphics.GetHdc();
         try { SendMessage(Handle, 0x0318, dc, new IntPtr(4)); } // WM_PRINTCLIENT / PRF_CLIENT
         finally { graphics.ReleaseHdc(dc); }
-        return image;
     }
 }

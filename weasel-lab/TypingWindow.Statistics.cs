@@ -10,6 +10,8 @@ public sealed partial class TypingWindow
     private Label draftCharacterCount;
     private string draftCountedText = "";
     private int draftDocumentCharacters;
+    private (int Start, int Length) draftCountedSelection;
+    private System.Windows.Forms.Timer draftSelectionCountTimer;
     private string draftLastCloudModel;
     private TrialCloudDecoder.CloudUsage draftLastCloudUsage;
     private long? draftTotalInputTokens;
@@ -29,6 +31,9 @@ public sealed partial class TypingWindow
             AccessibleName = "文档及选区字符数"
         };
         draftTools.SetToolTip(draftCharacterCount, "字符数含标点和 Markdown 符号，空白不计");
+        draftSelectionCountTimer = new System.Windows.Forms.Timer { Interval = 50 };
+        draftSelectionCountTimer.Tick += (_, _) => UpdateDraftCharacterCount();
+        draftCharacterCount.Disposed += (_, _) => draftSelectionCountTimer.Dispose();
         BindDraftCharacterCount(DraftEditor);
         RefreshDraftCharacterCount();
         return draftCharacterCount;
@@ -37,23 +42,44 @@ public sealed partial class TypingWindow
     private void BindDraftCharacterCount(TrialDocumentEditor document)
     {
         document.TextChanged += (_, _) => { if (document == editor) RefreshDraftCharacterCount(); };
-        document.SelectionChanged += (_, _) => { if (document == editor) UpdateDraftCharacterCount(); };
+        document.SelectionChanged += (_, _) =>
+        {
+            if (document != editor) return;
+            // Coalesce drag events without postponing the final count or keyboard selections.
+            if ((Control.MouseButtons & MouseButtons.Left) != 0) draftSelectionCountTimer.Start();
+            else UpdateDraftCharacterCount();
+        };
+        document.MouseUp += (_, e) =>
+        {
+            if (document == editor && e.Button == MouseButtons.Left && draftSelectionCountTimer.Enabled)
+                UpdateDraftCharacterCount();
+        };
     }
 
     private void RefreshDraftCharacterCount()
     {
         draftCountedText = DraftEditor.DocumentText;
         draftDocumentCharacters = CountDraftCharacters(draftCountedText);
+        draftCountedSelection = (-1, -1);
         UpdateDraftCharacterCount();
     }
 
     private void UpdateDraftCharacterCount()
     {
+        draftSelectionCountTimer.Stop();
         int start = Math.Clamp(DraftEditor.SourceSelectionStart, 0, draftCountedText.Length);
         int length = Math.Clamp(DraftEditor.SourceSelectionLength, 0, draftCountedText.Length - start);
-        draftCharacterCount.Text = length > 0
-            ? $"选中 {CountDraftCharacters(draftCountedText.AsSpan(start, length)):N0} / {draftDocumentCharacters:N0} 字符"
-            : $"{draftDocumentCharacters:N0} 字符";
+        if (length == 0) start = 0;
+        if (draftCountedSelection == (start, length)) return;
+        draftCountedSelection = (start, length);
+        if (length == 0)
+        {
+            draftCharacterCount.Text = $"{draftDocumentCharacters:N0} 字符";
+            return;
+        }
+        int count = length == draftCountedText.Length ? draftDocumentCharacters :
+            CountDraftCharacters(draftCountedText.AsSpan(start, length));
+        draftCharacterCount.Text = $"选中 {count:N0} / {draftDocumentCharacters:N0} 字符";
     }
 
     private static int CountDraftCharacters(ReadOnlySpan<char> value)

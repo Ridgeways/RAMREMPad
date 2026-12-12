@@ -86,8 +86,25 @@ public sealed partial class TypingWindow
             ApplyDraftCandidateDecoder(decoder);
 
             enableModel.Checked = true;
-            await waitUntil(() => draftLocalServiceStartup == null && HasDraftLocalModelService);
-            require(await decoder.ProbeLocalEndpointAsync(token), "开启本地纠词后服务没有就绪");
+            var second = SharedLocalService.Acquire(decoder, launch, out bool startedAgain);
+            try
+            {
+                require(!startedAgain && second != null && second == draftLocalService, "并发开启本地纠词重复启动了服务");
+                enableModel.Checked = false;
+                await second.Ready.WaitAsync(token);
+                require(!HasDraftLocalModelService && second.OwnedProcess is { HasExited: false } &&
+                    await decoder.ProbeLocalEndpointAsync(token), "发起窗口退出时中断了其他窗口的服务启动");
+
+                int processId = second.OwnedProcess.Id;
+                var (result, started) = await TestDraftLocalConnectionAsync(launch, decoder, token);
+                require(!started && result.Contains("已连通") && second.OwnedProcess.Id == processId && !second.OwnedProcess.HasExited,
+                    "测试连接重复启动或关闭了共享服务");
+                enableModel.Checked = true;
+                await waitUntil(() => draftLocalServiceStartup == null && HasDraftLocalModelService);
+                require(draftLocalService == second, "重新启用本地纠词未复用运行中的服务");
+            }
+            finally { second?.Release(); }
+            require(HasDraftLocalModelService && await decoder.ProbeLocalEndpointAsync(token), "其他窗口退出时关闭了共享服务");
             enableModel.Checked = false;
             require(!HasDraftLocalModelService && !await LocalPortIsListeningAsync(endpoint, token),
                 "关闭本地纠词后仍有应用拥有的服务在运行");
