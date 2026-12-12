@@ -119,18 +119,8 @@ public sealed partial class TypingWindow
         switch (message.Msg)
         {
             case CaptionHitTestMessage:
-                Point screenPoint = CaptionMessagePoint(message.LParam);
-                int resize = TopResizeHit(screenPoint);
-                if (resize != 0)
-                {
-                    message.Result = new IntPtr(resize);
-                    return true;
-                }
-                if (!ClientRectangle.Contains(PointToClient(screenPoint))) return false;
-                Point titlePoint = draftTitleBar.PointToClient(screenPoint);
-                // Windows 11 requests its Snap Layout menu for the top-level HTMAXBUTTON hit.
-                int hit = draftTitleBar.IsMaximizePoint(titlePoint) ? CaptionMaximize :
-                    draftTitleBar.IsDragPoint(titlePoint) ? CaptionDrag : CaptionClient;
+                int hit = DraftFrameHit(CaptionMessagePoint(message.LParam));
+                if (hit == 0) return false;
                 message.Result = new IntPtr(hit);
                 return true;
             case nonClientMove:
@@ -182,11 +172,22 @@ public sealed partial class TypingWindow
         return ResizeTop;
     }
 
+    private int DraftFrameHit(Point screen)
+    {
+        int resize = TopResizeHit(screen);
+        if (resize != 0) return resize;
+        if (!ClientRectangle.Contains(PointToClient(screen))) return 0;
+        Point titlePoint = draftTitleBar.PointToClient(screen);
+        // Windows handles caption drags, double-clicks, the system menu and Snap
+        // only when the top-level window owns the hit from the first press.
+        if (draftTitleBar.IsMaximizePoint(titlePoint)) return CaptionMaximize;
+        return draftTitleBar.IsDragPoint(titlePoint) ? CaptionDrag : CaptionClient;
+    }
+
     private bool PassFrameHitToWindow(ref Message message)
     {
-        if (message.Msg != CaptionHitTestMessage) return false;
-        Point screen = CaptionMessagePoint(message.LParam);
-        if (TopResizeHit(screen) == 0 && !IsMaximizeScreenPoint(screen)) return false;
+        if (message.Msg != CaptionHitTestMessage || draftTitleBar?.IsHandleCreated != true) return false;
+        if (DraftFrameHit(CaptionMessagePoint(message.LParam)) is 0 or CaptionClient) return false;
         message.Result = new IntPtr(CaptionTransparent);
         return true;
     }
@@ -225,6 +226,9 @@ public sealed partial class TypingWindow
         try
         {
             Enabled = true;
+            VerifyCaptionDoubleClick(true);
+            VerifyCaptionDoubleClick(false);
+            VerifyRestoredFrame();
             VerifyMinimize(false);
             RunDraftCaptionCommand(CaptionMaximize);
             // GetWindowRect includes Windows' invisible resize margins outside the work area.
@@ -257,6 +261,21 @@ public sealed partial class TypingWindow
                 TopResizeHit(new Point(top.X + ClientSize.Width - 1, top.Y)) == ResizeTopRight &&
                 TopResizeHit(new Point(draftTitleBar.MaximizeScreenCenter.X, top.Y)) == ResizeTop,
                 "普通窗口的顶边或顶角无法调整大小");
+        }
+
+        void VerifyCaptionDoubleClick(bool maximize)
+        {
+            const int nonClientDoubleClick = 0x00A3;
+            Point screen = draftTitleBar.PointToScreen(new Point(
+                draftTitleBar.MinimizeButton.Left * 2 / 3, draftTitleBar.Height / 2));
+            IntPtr packed = new IntPtr((screen.Y << 16) | (screen.X & 0xFFFF));
+            int Hit(Control control) =>
+                SendDraftWindowMessage(control.Handle, CaptionHitTestMessage, IntPtr.Zero, packed).ToInt32();
+            require(Hit(draftTitleBar) == CaptionTransparent && Hit(draftTitleBar.Parent) == CaptionTransparent &&
+                Hit(this) == CaptionDrag, "标题栏空白处的鼠标事件没有交给主窗口");
+            SendDraftWindowMessage(Handle, nonClientDoubleClick, new IntPtr(CaptionDrag), packed);
+            require(!IsIconic(Handle) && IsZoomed(Handle) == maximize,
+                maximize ? "双击标题栏没有最大化" : "双击标题栏没有还原");
         }
 
         void VerifyMinimize(bool maximized)
@@ -302,7 +321,7 @@ public sealed partial class TypingWindow
         public DraftTitleBar(TypingWindow owner)
         {
             this.owner = owner;
-            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.StandardDoubleClick, true);
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             TabStop = false;
             minimize = AddButton(CaptionMinimize, "最小化");
             maximize = AddButton(CaptionMaximize, "最大化");
@@ -354,28 +373,6 @@ public sealed partial class TypingWindow
             close.SetBounds(right - width, 0, width, height);
             maximize.SetBounds(right - width * 2, 0, width, height);
             minimize.SetBounds(right - width * 3, 0, width, height);
-        }
-
-        protected override void OnMouseDown(MouseEventArgs e)
-        {
-            base.OnMouseDown(e);
-            if (e.Button != MouseButtons.Left || !IsDragPoint(e.Location)) return;
-            if (e.Clicks > 1) owner.RunDraftCaptionCommand(CaptionMaximize);
-            else SendCaptionMouseMessage(0x00A1, e.Location);
-        }
-
-        protected override void OnMouseUp(MouseEventArgs e)
-        {
-            base.OnMouseUp(e);
-            if (e.Button == MouseButtons.Right && IsDragPoint(e.Location)) SendCaptionMouseMessage(0x00A5, e.Location);
-        }
-
-        private void SendCaptionMouseMessage(int message, Point location)
-        {
-            if (Capture) Capture = false;
-            Point screen = PointToScreen(location);
-            int packed = (screen.Y << 16) | (screen.X & 0xFFFF);
-            SendDraftWindowMessage(owner.Handle, message, new IntPtr(CaptionDrag), new IntPtr(packed));
         }
 
         protected override void OnPaint(PaintEventArgs e)
