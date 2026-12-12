@@ -152,7 +152,9 @@ try {
     if (!(Test-Path -LiteralPath (Join-Path $sourceDirectory.FullName 'RAMREMPad.exe') -PathType Leaf)) { throw '安装源缺少 RAMREMPad.exe。' }
     $entries = foreach ($file in $files) {
         $relative = [IO.Path]::GetRelativePath($sourceDirectory.FullName, $file.FullName).Replace('\', '/')
-        if ($relative -match '(^|/)\.(?:local|git)(/|$)' -or $relative -match '[^ -~]') {
+        if ($relative -match '(^|/)(\.local|\.git|profile|aux_code|.*\.userdb[^/]*|\.env[^/]*)(/|$)' -or
+            $relative -match '(^|/)(fly_Chaifen\..*|flypy_full\.txt.*|.*\.custom\.yaml|.*\.dpapi|.*\.pending|.*\.log)$' -or
+            $relative -match '[^ -~]') {
             throw "安装源包含不适合发布的路径：$relative"
         }
         $fileKey = Get-InstallerKey 'F' $relative

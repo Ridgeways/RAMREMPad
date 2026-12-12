@@ -25,13 +25,18 @@ public sealed class TrialParagraphChrome : UserControl
     private static Color CopiedPaper => DraftPalette.Current.CopiedPaper;
 
     private enum RailKind { Top, Left, Right }
-    private enum ActionKind { None, Toggle, Copy, ParagraphMenu, Navigate, CopySelection, ScrollBack, ScrollForward }
+    private enum ActionKind
+    {
+        None, Toggle, Copy, ParagraphMenu, Navigate, CopySelection, ScrollBack, ScrollForward, ScrollToFirst, ScrollToLast
+    }
     private readonly record struct Target(ActionKind Action, long Id = 0);
-    private readonly record struct TopStrip(int Start, int Count, int Step, int LeftArrow, int RightArrow);
+    private readonly record struct TopStrip(int Start, int Count, int Step, int LeftArrow, int RightArrow,
+        bool ShowEnds, int LastStart);
 
     private readonly Rail top;
     private readonly Rail left;
     private readonly Rail right;
+    private readonly ParagraphPeek paragraphPeek;
     private readonly Panel toolbarRule;
     private readonly DraftScrollBar documentScrollbar;
     private readonly Timer copyFlash = new Timer { Interval = 1250 };
@@ -41,9 +46,12 @@ public sealed class TrialParagraphChrome : UserControl
     private HashSet<long> selected = new HashSet<long>();
     private long? active;
     private int firstTopItem;
-    private int firstRightItem;
     private int rightAnchor = -1;
     private int rightWheelDelta;
+    private int preciseRightRow = -1;
+    private int preciseRightIndex = -1;
+    private bool[] rightReviewRows = Array.Empty<bool>();
+    private bool rightReviewRowsDirty = true;
     private Target copied;
     private TrialDocumentEditor documentEditor;
     private Control navigationPane;
@@ -130,6 +138,9 @@ public sealed class TrialParagraphChrome : UserControl
         toolbarRule = new Panel { BackColor = Rule, TabStop = false, Enabled = false };
         Controls.AddRange(new[] { EditorHost, FileCommandsHost, ViewCommandsHost, top, left, right, toolbarRule });
         right.BringToFront();
+        paragraphPeek = new ParagraphPeek(this);
+        Controls.Add(paragraphPeek);
+        right.SizeChanged += (_, _) => ResetRightPrecision();
         copyFlash.Tick += (_, _) => ClearCopyFeedback();
     }
 
@@ -138,7 +149,7 @@ public sealed class TrialParagraphChrome : UserControl
         if (documentEditor != null) documentEditor.NativeTextClientWidthChanged -= PositionRightRail;
         if (documentEditor != editor)
         {
-            firstRightItem = rightWheelDelta = 0;
+            ClearRightHover();
             rightAnchor = -1;
         }
         documentEditor = editor;
@@ -233,9 +244,8 @@ public sealed class TrialParagraphChrome : UserControl
         base.Dispose(disposing);
     }
 
-    internal static string BuildPreview(ReadOnlySpan<char> source)
+    internal static string BuildPreview(ReadOnlySpan<char> source, int limit = 38)
     {
-        const int limit = 38;
         var result = new StringBuilder(limit + 2);
         int count = 0;
         bool space = false;
@@ -262,7 +272,14 @@ public sealed class TrialParagraphChrome : UserControl
             (rightAnchor >= 0 || items.Count == 0)) return;
         long? viewedId = rightAnchor >= 0 && rightAnchor < paragraphs.Length ? paragraphs[rightAnchor].Id : null;
 
-        if (paragraphsChanged) paragraphs = items.ToArray();
+        int previousCount = paragraphs.Length;
+        if (paragraphsChanged)
+        {
+            paragraphs = items as TrialParagraphVisual[] ?? items.ToArray();
+            rightReviewRowsDirty = true;
+        }
+        if (paragraphs.Length != previousCount) ResetRightPrecision();
+        if (paragraphs.Length != previousCount) ArrangeTopCommands(ClientSize.Width, top.Height);
         if (selectionChanged) selected = new HashSet<long>(selectedIds);
         active = activeId;
         if (activeChanged) RevealActiveItem();
@@ -387,19 +404,7 @@ public sealed class TrialParagraphChrome : UserControl
         int topHeight = Math.Min(height, Px(44));
         int ruleHeight = Math.Min(topHeight, Px(1));
         int commandHeight = topHeight - ruleHeight;
-        int fileWidth = Math.Min(width, Px(108));
-        int navigationWidth = navigationCommandHost == null ? 0 : Math.Min(width - fileWidth, Px(54));
-        int commandLeft = fileWidth + navigationWidth;
-        int viewWidth = Math.Min(width - commandLeft, Px(144));
-        FileCommandsHost.SetBounds(0, 0, fileWidth, commandHeight);
-        if (navigationCommandHost != null)
-        {
-            int verticalPadding = Math.Min(commandHeight / 2, Px(5));
-            navigationCommandHost.Padding = new Padding(0, verticalPadding, 0, verticalPadding);
-            navigationCommandHost.SetBounds(fileWidth, 0, navigationWidth, commandHeight);
-        }
-        ViewCommandsHost.SetBounds(width - viewWidth, 0, viewWidth, commandHeight);
-        top.SetBounds(commandLeft, 0, width - commandLeft - viewWidth, commandHeight);
+        ArrangeTopCommands(width, commandHeight);
         toolbarRule.SetBounds(0, commandHeight, width, ruleHeight);
 
         tabStrip?.SetBounds(0, topHeight, width, tabStrip.Height);
@@ -429,7 +434,7 @@ public sealed class TrialParagraphChrome : UserControl
         if (Visible && FindForm()?.WindowState != FormWindowState.Minimized)
         {
             ClampTopOffset();
-            ClampRightOffset();
+            right.RefreshTargets();
         }
     }
 
@@ -440,41 +445,75 @@ public sealed class TrialParagraphChrome : UserControl
         PerformLayout();
     }
 
-    private TopStrip MeasureTop()
+    private void ArrangeTopCommands(int width, int height)
     {
-        int step = Px(32);
-        int first = Px(46);
-        int rightPadding = Px(8);
+        int fileWidth = Math.Min(width, Px(108));
+        int navigationWidth = navigationCommandHost == null ? 0 : Math.Min(width - fileWidth, Px(54));
+        int commandLeft = fileWidth + navigationWidth;
+        int remaining = width - commandLeft;
+        int chips = Math.Min(3, paragraphs.Length);
+        int railWidth = chips == 0 ? 0 : Px(46) + chips * Px(32) + Px(8);
+        if (paragraphs.Length > chips) railWidth += 2 * Px(22);
+        int viewWidth = remaining >= railWidth + Px(144) ? Px(144) : 0;
+
+        FileCommandsHost.SetBounds(0, 0, fileWidth, height);
+        if (navigationCommandHost != null)
+        {
+            int verticalPadding = Math.Min(height / 2, Px(5));
+            navigationCommandHost.Padding = new Padding(0, verticalPadding, 0, verticalPadding);
+            navigationCommandHost.SetBounds(fileWidth, 0, navigationWidth, height);
+        }
+        ViewCommandsHost.SetBounds(width - viewWidth, 0, viewWidth, height);
+        ViewCommandsHost.Visible = viewWidth > 0;
+        top.SetBounds(commandLeft, 0, remaining - viewWidth, height);
+    }
+
+    private TopStrip MeasureTop() => MeasureTop(firstTopItem);
+
+    private TopStrip MeasureTop(int offset)
+    {
+        int step = Px(32), first = Px(46), rightPadding = Px(8), arrow = Px(22);
         int available = Math.Max(0, top.Width - first - rightPadding);
-        if (paragraphs.Length <= available / step)
-            return new TopStrip(first, available / step, step, -1, -1);
+        int fullCount = available / step;
+        if (paragraphs.Length <= fullCount || available < 2 * arrow + step)
+            return new TopStrip(first, fullCount, step, -1, -1, false, Math.Max(0, paragraphs.Length - fullCount));
 
-        int arrow = Px(22);
-        int count = Math.Max(0, (available - 2 * arrow) / step);
-        return new TopStrip(first + arrow, count, step, first, top.Width - rightPadding - arrow);
+        // Only offer direct jumps when there are enough hidden items to make paging worthwhile.
+        bool showEnds = available >= 4 * arrow + 2 * step &&
+            paragraphs.Length > fullCount + Math.Max(1, fullCount / 2);
+        int side = showEnds ? 2 * arrow : arrow;
+        int lastStart = paragraphs.Length - (available - side) / step;
+        int left = offset > 0 ? side : 0;
+        int right = offset < lastStart ? side : 0;
+        int count = (available - left - right) / step;
+        return new TopStrip(first + left, count, step, left == 0 ? -1 : first + left - arrow,
+            right == 0 ? -1 : top.Width - rightPadding - right, showEnds, lastStart);
     }
 
-    private void ClampTopOffset()
-    {
-        int count = MeasureTop().Count;
-        firstTopItem = Math.Clamp(firstTopItem, 0, Math.Max(0, paragraphs.Length - count));
-    }
+    private void ClampTopOffset() => firstTopItem = Math.Clamp(firstTopItem, 0, MeasureTop().LastStart);
 
     private void RevealActiveItem()
     {
         ClampTopOffset();
-        int count = MeasureTop().Count;
-        if (!active.HasValue || count == 0) return;
+        TopStrip strip = MeasureTop();
+        if (!active.HasValue || strip.Count == 0) return;
         int index = Array.FindIndex(paragraphs, item => item.Id == active.Value);
         if (index < 0) return;
         if (index < firstTopItem) firstTopItem = index;
-        else if (index >= firstTopItem + count) firstTopItem = index - count + 1;
+        else if (index >= firstTopItem + strip.Count)
+        {
+            int offset = Math.Min(strip.LastStart, index - strip.Count + 1);
+            firstTopItem = Math.Clamp(index - MeasureTop(offset).Count + 1, offset, strip.LastStart);
+        }
         top.Invalidate();
     }
 
-    private void ScrollTop(int direction)
+    private void ScrollTop(int direction) =>
+        SetTopOffset(firstTopItem + direction * Math.Max(1, MeasureTop().Count / 2));
+
+    private void SetTopOffset(int offset)
     {
-        firstTopItem += direction * Math.Max(1, MeasureTop().Count / 2);
+        firstTopItem = offset;
         ClampTopOffset();
         top.RefreshTargets();
     }
@@ -489,9 +528,29 @@ public sealed class TrialParagraphChrome : UserControl
     private int RightTrackTop => Math.Max(Px(12), EditorHost.Padding.Top);
     private int RightStep => Px(14);
     private int RightCapacity => Math.Max(0, (right.Height - RightTrackTop - Px(8)) / RightStep);
+    private int RightItemCount => Math.Min(RightCapacity, paragraphs.Length);
 
-    private void ClampRightOffset() =>
-        firstRightItem = Math.Clamp(firstRightItem, 0, Math.Max(0, paragraphs.Length - RightCapacity));
+    private int RightRowAt(Point point)
+    {
+        int offset = point.Y - RightTrackTop;
+        if (offset < 0 || !right.ClientRectangle.Contains(point)) return -1;
+        int row = offset / RightStep;
+        return row < RightItemCount ? row : -1;
+    }
+
+    private int RightBucketStart(int row) => (int)((long)row * paragraphs.Length / RightItemCount);
+
+    private int RightRowForIndex(int index) => index < 0 || RightItemCount == 0
+        ? -1 : (int)(((long)(index + 1) * RightItemCount - 1) / paragraphs.Length);
+
+    private int RightTargetIndex(int row)
+    {
+        if (row < 0 || row >= RightItemCount) return -1;
+        if (row == preciseRightRow && preciseRightIndex >= 0) return preciseRightIndex;
+        if (row == 0) return 0;
+        if (row == RightItemCount - 1) return paragraphs.Length - 1;
+        return (RightBucketStart(row) + RightBucketStart(row + 1) - 1) / 2;
+    }
 
     private void FollowRightParagraph(long? viewedId, bool activeChanged, bool bodyScrolled)
     {
@@ -505,47 +564,46 @@ public sealed class TrialParagraphChrome : UserControl
             if (firstVisible >= 0) next = caret >= 0 && paragraphs[caret].EditorY.HasValue ? caret : firstVisible;
             else if (next < 0) next = caret;
         }
-        if (next != rightAnchor || viewed < 0) RevealRightParagraph(next);
-        ClampRightOffset();
+        rightAnchor = next;
     }
 
-    private void RevealRightParagraph(int index)
-    {
-        rightAnchor = index;
-        int capacity = RightCapacity;
-        if (index >= 0 && capacity > 0 && (index < firstRightItem || index >= firstRightItem + capacity))
-            firstRightItem = index - capacity / 2;
-        ClampRightOffset();
-    }
-
-    internal bool ScrollRightWheelAt(Point screen, int delta) =>
-        right.Visible && right.ClientRectangle.Contains(right.PointToClient(screen)) && ScrollRightWheel(delta);
+    internal bool ScrollRightWheelAt(Point screen, int delta) => ScrollRightWheel(delta, right.PointToClient(screen));
 
     internal void ClearRightHover()
     {
         if (!right.IsDisposed) right.ClearHover();
+        if (!top.IsDisposed) top.ClearHover();
+        ResetRightPrecision();
     }
 
-    private bool ScrollRightWheel(int delta)
+    private void ResetRightPrecision()
     {
-        int capacity = RightCapacity;
-        if (delta == 0 || capacity == 0 || paragraphs.Length <= capacity) return false;
+        rightWheelDelta = 0;
+        preciseRightRow = preciseRightIndex = -1;
+    }
+
+    private bool ScrollRightWheel(int delta, Point point)
+    {
+        int row = RightRowAt(point);
+        if (delta == 0 || row < 0 || !right.Visible || paragraphs.Length < 2) return false;
+        if (preciseRightRow != row)
+        {
+            preciseRightIndex = RightTargetIndex(row);
+            preciseRightRow = row;
+        }
         rightWheelDelta += delta;
         int steps = rightWheelDelta / SystemInformation.MouseWheelScrollDelta;
         rightWheelDelta %= SystemInformation.MouseWheelScrollDelta;
         if (steps != 0)
-        {
-            firstRightItem -= steps * Math.Min(3, capacity);
-            ClampRightOffset();
-            right.RefreshTargets();
-        }
+            preciseRightIndex = Math.Clamp(preciseRightIndex - steps, 0, paragraphs.Length - 1);
+        right.UpdatePointer(point);
         return true;
     }
 
     internal void VerifyRightOverview(Action<bool, string> require)
     {
         TrialParagraphVisual[] previous = paragraphs;
-        int offset = firstRightItem, anchor = rightAnchor, wheel = rightWheelDelta;
+        int anchor = rightAnchor;
         int topOffset = firstTopItem;
         long? previousActive = active;
         try
@@ -553,40 +611,40 @@ public sealed class TrialParagraphChrome : UserControl
             paragraphs = Enumerable.Range(1, 2500).Select(id => new TrialParagraphVisual(id, "段落", null)).ToArray();
             int count = RightCapacity;
             require(count >= 3 && count < paragraphs.Length, "长文导航没有独立的可滚动区域");
-            firstRightItem = rightWheelDelta = 0;
+            ResetRightPrecision();
             int notch = SystemInformation.MouseWheelScrollDelta;
-            require(ScrollRightWheel(-notch / 2) && firstRightItem == 0 &&
-                ScrollRightWheel(-notch / 2) && firstRightItem == 3, "导航未响应高精度滚轮");
+            var first = new Point(right.Width / 2, RightTrackTop + RightStep / 2);
+            require(ScrollRightWheel(-notch / 2, first) && RightTargetIndex(0) == 0 &&
+                ScrollRightWheel(-notch / 2, first) && RightTargetIndex(0) == 1, "导航未逐段响应高精度滚轮");
+            ResetRightPrecision();
             for (int i = 0; i < count; i++)
             {
                 var point = new Point(right.Width / 2, RightTrackTop + i * RightStep + RightStep / 2);
                 Target target = FindTarget(RailKind.Right, point);
-                require(target == new Target(ActionKind.Navigate, i + 4), "导航标记未逐段命中");
+                require(target.Action == ActionKind.Navigate && target.Id > RightBucketStart(i) &&
+                    target.Id <= RightBucketStart(i + 1), "导航标记未命中文档对应区段");
             }
-            RevealRightParagraph(paragraphs.Length - 1);
-            require(firstRightItem + count == paragraphs.Length, "导航无法定位文末");
+            require(RightTargetIndex(0) == 0 && RightTargetIndex(count - 1) == paragraphs.Length - 1,
+                "导航没有覆盖全文首尾");
 
             int caret = paragraphs.Length * 2 / 3;
             active = paragraphs[caret].Id;
             paragraphs[caret] = paragraphs[caret] with { EditorY = RightTrackTop };
-            RevealRightParagraph(caret);
-            ScrollRightWheel(-notch);
-            int browsingOffset = firstRightItem;
+            rightAnchor = caret;
             firstTopItem = 0;
             PerformLayout();
-            require(firstTopItem == 0 && firstRightItem == browsingOffset, "重排窗口时导航跳回了光标");
+            require(firstTopItem == 0 && rightAnchor == caret, "重排窗口时丢失了当前定位");
 
             TrialParagraphVisual[] transient = paragraphs.ToArray();
             transient[caret] = transient[caret] with { EditorY = null, ReviewReady = true };
             transient[24] = transient[24] with { EditorY = 0 };
             UpdateParagraphs(transient, active, selected);
-            require(rightAnchor == caret && firstRightItem == browsingOffset, "光标未动却被临时正文坐标重置了导航");
+            require(rightAnchor == caret, "光标未动却被临时正文坐标重置了导航");
             UpdateParagraphs(transient, active, selected, bodyScrolled: true);
             require(rightAnchor == 24, "正文实际滚动后，导航没有跟随可见段落");
             UpdateParagraphs(transient, transient[caret - 1].Id, selected);
             require(rightAnchor == caret - 1, "光标换段后，导航没有跟随新段落");
 
-            firstRightItem = 0;
             paragraphs[0] = paragraphs[0] with { EditorY = RightTrackTop };
             active = paragraphs[0].Id;
             Rectangle menuBounds = ParagraphMenuBounds(RightTrackTop);
@@ -602,10 +660,10 @@ public sealed class TrialParagraphChrome : UserControl
         finally
         {
             paragraphs = previous;
-            firstRightItem = offset;
+            ArrangeTopCommands(ClientSize.Width, top.Height);
             firstTopItem = topOffset;
             rightAnchor = anchor;
-            rightWheelDelta = wheel;
+            ClearRightHover();
             active = previousActive;
             top.RefreshTargets();
             left.RefreshTargets();
@@ -620,10 +678,20 @@ public sealed class TrialParagraphChrome : UserControl
             if (paragraphs.Length > 0 && TopCopyBounds().Contains(point)) return new Target(ActionKind.CopySelection);
             TopStrip strip = MeasureTop();
             if (point.Y < Px(6) || point.Y >= Px(37)) return default;
-            if (strip.LeftArrow >= 0 && point.X >= strip.LeftArrow && point.X < strip.Start && firstTopItem > 0)
-                return new Target(ActionKind.ScrollBack);
-            if (strip.RightArrow >= 0 && point.X >= strip.RightArrow && point.X < strip.RightArrow + Px(22) && firstTopItem + strip.Count < paragraphs.Length)
-                return new Target(ActionKind.ScrollForward);
+            int arrow = Px(22);
+            if (strip.LeftArrow >= 0 && firstTopItem > 0)
+            {
+                if (point.X >= strip.LeftArrow && point.X < strip.Start) return new Target(ActionKind.ScrollBack);
+                if (strip.ShowEnds && point.X >= strip.LeftArrow - arrow && point.X < strip.LeftArrow)
+                    return new Target(ActionKind.ScrollToFirst);
+            }
+            if (strip.RightArrow >= 0 && firstTopItem + strip.Count < paragraphs.Length)
+            {
+                int next = strip.RightArrow + arrow;
+                if (point.X >= strip.RightArrow && point.X < next) return new Target(ActionKind.ScrollForward);
+                if (strip.ShowEnds && point.X >= next && point.X < next + arrow)
+                    return new Target(ActionKind.ScrollToLast);
+            }
             int offset = point.X - strip.Start;
             if (offset >= 0 && offset < strip.Count * strip.Step && firstTopItem + offset / strip.Step < paragraphs.Length)
                 return new Target(ActionKind.Toggle, paragraphs[firstTopItem + offset / strip.Step].Id);
@@ -638,15 +706,10 @@ public sealed class TrialParagraphChrome : UserControl
                     return new Target(ActionKind.ParagraphMenu, paragraph.Id);
             }
         }
-        else if (right.ClientRectangle.Contains(point))
+        else
         {
-            int offset = point.Y - RightTrackTop;
-            if (offset >= 0)
-            {
-                int row = offset / RightStep;
-                int index = firstRightItem + row;
-                if (row < RightCapacity && index < paragraphs.Length) return new Target(ActionKind.Navigate, paragraphs[index].Id);
-            }
+            int index = RightTargetIndex(RightRowAt(point));
+            if (index >= 0) return new Target(ActionKind.Navigate, paragraphs[index].Id);
         }
         return default;
     }
@@ -662,13 +725,16 @@ public sealed class TrialParagraphChrome : UserControl
             case ActionKind.ParagraphMenu: OpenParagraphMenu(target.Id); break;
             case ActionKind.Navigate:
                 int index = Array.FindIndex(paragraphs, item => item.Id == target.Id);
-                RevealRightParagraph(index);
+                if (index < 0) break;
+                rightAnchor = index;
                 right.Invalidate();
                 NavigateParagraph?.Invoke(target.Id);
                 break;
             case ActionKind.CopySelection: if (selected.Count > 0) CopySelectedParagraphs?.Invoke(); break;
             case ActionKind.ScrollBack: ScrollTop(-1); break;
             case ActionKind.ScrollForward: ScrollTop(1); break;
+            case ActionKind.ScrollToFirst: SetTopOffset(0); break;
+            case ActionKind.ScrollToLast: SetTopOffset(paragraphs.Length); break;
         }
     }
 
@@ -681,15 +747,117 @@ public sealed class TrialParagraphChrome : UserControl
         ShowParagraphMenu?.Invoke(id, left.PointToScreen(anchor));
     }
 
-    private string ParagraphPreview(Target target)
+    private void ShowParagraphPeek(Rail rail, Point point, Target target)
     {
-        int index = Array.FindIndex(paragraphs, paragraph => paragraph.Id == target.Id);
-        if (index < 0) return null;
+        int row = rail.Kind == RailKind.Right ? RightRowAt(point) : -1;
+        int index = row >= 0 ? RightTargetIndex(row) : Array.FindIndex(paragraphs, item => item.Id == target.Id);
+        int gap = Px(8), inset = Px(6);
+        Rectangle area = Rectangle.Inflate(EditorHost.Bounds, -inset, -inset);
+        int width = Math.Min(Px(306), rail.Kind == RailKind.Right ? rail.Left - gap - area.Left : area.Width);
+        if (index < 0 || !Visible || width < Px(125) || area.Height < Px(58))
+        {
+            HideParagraphPeek(rail);
+            return;
+        }
+
         TrialParagraphVisual item = paragraphs[index];
         string title = $"第 {index + 1} 段";
         if (target.Action == ActionKind.Toggle && selected.Contains(item.Id)) title += " · 已选";
         if (target.Action == ActionKind.Navigate && item.ReviewReady) title += " · 云端结果";
-        return string.IsNullOrEmpty(item.Preview) ? title : title + Environment.NewLine + item.Preview;
+        int height = string.IsNullOrEmpty(item.Preview) ? Px(35) : Math.Min(Px(85), area.Height);
+        int x = rail.Kind == RailKind.Right ? rail.Left - gap - width : rail.Left + point.X - Px(12);
+        float rowCenter = rail.Top + RightTrackTop + RightStep * (row + 0.5f);
+        int y = row >= 0 ? (int)Math.Round(rowCenter - height / 2f) : area.Top;
+        var bounds = new Rectangle(Math.Clamp(x, area.Left, area.Right - width),
+            Math.Clamp(y, area.Top, area.Bottom - height), width, height);
+        paragraphPeek.SetPreview(rail, bounds, title, item.Preview);
+    }
+
+    private void HideParagraphPeek(Rail rail)
+    {
+        if (paragraphPeek != null && paragraphPeek.Source == rail) paragraphPeek.Hide();
+    }
+
+    private sealed class ParagraphPeek : Control
+    {
+        private readonly TrialParagraphChrome owner;
+        private string title = "", preview = "";
+        internal Rail Source { get; private set; }
+
+        internal ParagraphPeek(TrialParagraphChrome owner)
+        {
+            this.owner = owner;
+            Visible = false;
+            TabStop = false;
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, false);
+        }
+
+        internal void SetPreview(Rail source, Rectangle bounds, string title, string preview)
+        {
+            bool needsRegion = Size != bounds.Size || Region == null;
+            bool needsPaint = this.title != title || this.preview != preview;
+            Source = source;
+            this.title = title;
+            this.preview = preview;
+            Bounds = bounds;
+            if (needsRegion)
+            {
+                using var outline = DraftPopupOutline(ClientRectangle);
+                var previous = Region;
+                Region = new Region(outline);
+                previous?.Dispose();
+            }
+            if (!Visible)
+            {
+                BringToFront();
+                Show();
+            }
+            if (needsPaint) Invalidate();
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x0084) // WM_NCHITTEST
+            {
+                message.Result = new IntPtr(-1); // HTTRANSPARENT
+                return;
+            }
+            base.WndProc(ref message);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var graphics = e.Graphics;
+            var palette = DraftPalette.Current;
+            graphics.Clear(palette.PopupPaper);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using var frame = DraftPopupOutline(new Rectangle(0, 0, Width - 1, Height - 1));
+            using var edge = new Pen(palette.Border);
+            graphics.DrawPath(edge, frame);
+            int inset = owner.Px(12);
+            int width = Math.Max(0, Width - 2 * inset);
+            using var heading = new Font(Font, FontStyle.Bold);
+            const TextFormatFlags shared = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
+            TextRenderer.DrawText(graphics, title, heading, new Rectangle(inset, owner.Px(8), width, owner.Px(19)),
+                palette.Ink, shared | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(graphics, preview, Font,
+                new Rectangle(inset, owner.Px(30), width, Math.Max(0, Height - owner.Px(40))),
+                palette.SecondaryInk, shared | TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+        }
+
+        private GraphicsPath DraftPopupOutline(Rectangle bounds)
+        {
+            int diameter = Math.Max(1, Math.Min(owner.Px(20), Math.Min(bounds.Width, bounds.Height)));
+            var path = new GraphicsPath();
+            path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+            path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+            path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+            path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+            path.CloseFigure();
+            return path;
+        }
     }
 
     private void PaintRail(Graphics graphics, Rail rail)
@@ -716,10 +884,21 @@ public sealed class TrialParagraphChrome : UserControl
         else DrawCopy(graphics, copy, selected.Count > 0 ? Accent : QuietIcon, selectionMark: true);
 
         TopStrip strip = MeasureTop();
-        if (strip.LeftArrow >= 0)
+        if (strip.LeftArrow >= 0 || strip.RightArrow >= 0)
         {
-            if (firstTopItem > 0) DrawArrow(graphics, strip.LeftArrow, false, rail.Hover.Action == ActionKind.ScrollBack);
-            if (firstTopItem + strip.Count < paragraphs.Length) DrawArrow(graphics, strip.RightArrow, true, rail.Hover.Action == ActionKind.ScrollForward);
+            int arrow = Px(22);
+            if (firstTopItem > 0)
+            {
+                DrawArrow(graphics, strip.LeftArrow, false, rail.Hover.Action == ActionKind.ScrollBack);
+                if (strip.ShowEnds)
+                    DrawArrow(graphics, strip.LeftArrow - arrow, false, rail.Hover.Action == ActionKind.ScrollToFirst, endpoint: true);
+            }
+            if (firstTopItem + strip.Count < paragraphs.Length)
+            {
+                DrawArrow(graphics, strip.RightArrow, true, rail.Hover.Action == ActionKind.ScrollForward);
+                if (strip.ShowEnds)
+                    DrawArrow(graphics, strip.RightArrow + arrow, true, rail.Hover.Action == ActionKind.ScrollToLast, endpoint: true);
+            }
         }
 
         for (int offset = 0; offset < strip.Count && firstTopItem + offset < paragraphs.Length; offset++)
@@ -781,35 +960,34 @@ public sealed class TrialParagraphChrome : UserControl
 
     private void PaintRight(Graphics graphics, Rail rail)
     {
-        int end = Math.Min(paragraphs.Length, firstRightItem + RightCapacity);
-        if (end <= firstRightItem) return;
+        int count = RightItemCount;
+        if (count == 0) return;
         using var normal = new Pen(Color.FromArgb(57, Ink), Px(1) + 0.55f);
-        using var faded = new Pen(Color.FromArgb(32, Ink), normal.Width);
         var palette = DraftPalette.Current;
         using var highlighted = new Pen(DraftPalette.Blend(rail.BackColor, palette.Accent, 0.84), normal.Width);
-        using var hover = new Pen(DraftPalette.Blend(rail.BackColor, palette.Accent, 0.49), normal.Width);
+        using var hover = new Pen(palette.Ink, normal.Width);
         using var reviewMark = new SolidBrush(DraftPalette.Blend(rail.BackColor, palette.CloudSignal, palette.IsDark ? 0.53 : 0.85));
-        normal.StartCap = normal.EndCap = faded.StartCap = faded.EndCap =
-            highlighted.StartCap = highlighted.EndCap = hover.StartCap = hover.EndCap = LineCap.Round;
-        int hovered = rail.Hover.Action == ActionKind.Navigate
-            ? Array.FindIndex(paragraphs, firstRightItem, end - firstRightItem, item => item.Id == rail.Hover.Id) : -1;
+        normal.StartCap = normal.EndCap = highlighted.StartCap = highlighted.EndCap =
+            hover.StartCap = hover.EndCap = LineCap.Round;
+        int activeRow = RightRowForIndex(rightAnchor);
+        if (rightReviewRowsDirty || rightReviewRows.Length != count)
+        {
+            if (rightReviewRows.Length != count) rightReviewRows = new bool[count];
+            else Array.Clear(rightReviewRows);
+            for (int i = 0; i < paragraphs.Length; i++)
+                if (paragraphs[i].ReviewReady) rightReviewRows[RightRowForIndex(i)] = true;
+            rightReviewRowsDirty = false;
+        }
         float rightEdge = rail.Width - Px(7);
         float widthScale = Math.Clamp((rightEdge - Px(4)) / Px(26), 0f, 1f);
         float dotSize = Math.Max(2.5f, Px(3));
-        for (int index = firstRightItem; index < end; index++)
+        for (int row = 0; row < count; row++)
         {
-            bool edge = (firstRightItem > 0 && index == firstRightItem) || (end < paragraphs.Length && index == end - 1);
-            int length = index == rightAnchor ? 26 : (rightAnchor < 0 ? 4 : Math.Abs(index - rightAnchor)) switch
-            {
-                1 => 21,
-                2 => 16,
-                3 => 12,
-                _ => 8
-            };
-            float y = RightTrackTop + RightStep * (index - firstRightItem + 0.5f);
-            var pen = index == rightAnchor ? highlighted : index == hovered ? hover : edge ? faded : normal;
-            graphics.DrawLine(pen, rightEdge - Px(length) * widthScale, y, rightEdge, y);
-            if (paragraphs[index].ReviewReady)
+            float length = Math.Max(row == activeRow ? Px(19) : Px(8), Px(8) + Px(18) * rail.RightFocusAt(row));
+            float y = RightTrackTop + RightStep * (row + 0.5f);
+            var pen = row == rail.FocusedRightRow ? hover : row == activeRow ? highlighted : normal;
+            graphics.DrawLine(pen, rightEdge - length * widthScale, y, rightEdge, y);
+            if (rightReviewRows[row])
                 graphics.FillEllipse(reviewMark, rightEdge + Px(2), y - dotSize / 2f, dotSize, dotSize);
         }
     }
@@ -842,13 +1020,21 @@ public sealed class TrialParagraphChrome : UserControl
             new Point(x, y + Px(2)), new Point(x + Px(4), y - Px(2)) });
     }
 
-    private void DrawArrow(Graphics graphics, int x, bool next, bool hovered)
+    private void DrawArrow(Graphics graphics, int x, bool next, bool hovered, bool endpoint = false)
     {
         if (hovered) DrawRounded(graphics, new Rectangle(x, Px(9), Px(22), Px(24)), AccentWash, Color.Transparent, Px(6));
         using var pen = new Pen(hovered ? Accent : QuietInk, Px(1) + 0.35f)
             { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
-        int center = x + Px(11), point = center + Px(next ? 2 : -2), sides = center + Px(next ? -2 : 2);
+        int direction = next ? 1 : -1;
+        int center = x + Px(11);
+        int chevron = endpoint ? center - direction * Px(2) : center;
+        int point = chevron + direction * Px(2), sides = chevron - direction * Px(2);
         graphics.DrawLines(pen, new[] { new Point(sides, Px(17)), new Point(point, Px(21)), new Point(sides, Px(25)) });
+        if (endpoint)
+        {
+            int stop = center + direction * Px(4);
+            graphics.DrawLine(pen, stop, Px(17), stop, Px(25));
+        }
     }
 
     private void DrawCheck(Graphics graphics, Rectangle bounds, Color color)
@@ -987,12 +1173,15 @@ public sealed class TrialParagraphChrome : UserControl
     private sealed class Rail : Control
     {
         private readonly TrialParagraphChrome owner;
-        private readonly ToolTip tooltip = new ToolTip { ShowAlways = true, OwnerDraw = true };
-        private readonly Timer hoverDelay = new Timer { Interval = 250 };
+        private readonly Timer hoverDelay = new Timer { Interval = 175 };
+        private readonly Timer motion = new Timer { Interval = 15 };
+        private float[] rightFocus = Array.Empty<float>();
+        private long lastFrame;
         private Point lastMouse;
         private Keys clickModifiers;
         public RailKind Kind { get; }
         public Target Hover { get; private set; }
+        internal int FocusedRightRow { get; private set; } = -1;
 
         public Rail(TrialParagraphChrome owner, RailKind kind, string name)
         {
@@ -1003,18 +1192,46 @@ public sealed class TrialParagraphChrome : UserControl
             TabStop = false;
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             SetStyle(ControlStyles.Selectable, false);
-            hoverDelay.Tick += (_, _) => ShowHint();
-            tooltip.Popup += (_, e) => e.ToolTipSize = new Size(owner.Px(246), owner.Px(72));
-            tooltip.Draw += (_, e) => DrawHint(e);
+            hoverDelay.Tick += (_, _) =>
+            {
+                hoverDelay.Stop();
+                if (Hover.Action == ActionKind.Toggle) owner.ShowParagraphPeek(this, lastMouse, Hover);
+            };
+            motion.Tick += (_, _) => AnimateOverview();
         }
 
         public void RefreshTargets()
         {
-            if (Hover.Action != ActionKind.None) SetHover(owner.FindTarget(Kind, lastMouse));
+            if (Hover.Action != ActionKind.None)
+            {
+                UpdatePointer(lastMouse);
+                if (Kind == RailKind.Right && Hover.Action == ActionKind.Navigate)
+                    owner.ShowParagraphPeek(this, lastMouse, Hover);
+            }
             Invalidate();
         }
 
-        internal void ClearHover() => SetHover(default);
+        internal void ClearHover()
+        {
+            if (Kind == RailKind.Right)
+            {
+                owner.ResetRightPrecision();
+                SetRightFocus(-1);
+            }
+            SetHover(default);
+        }
+
+        internal void UpdatePointer(Point point)
+        {
+            lastMouse = point;
+            if (Kind == RailKind.Right)
+            {
+                int row = owner.RightRowAt(point);
+                if (owner.preciseRightRow != row) owner.ResetRightPrecision();
+                SetRightFocus(row);
+            }
+            SetHover(owner.FindTarget(Kind, point));
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -1025,8 +1242,7 @@ public sealed class TrialParagraphChrome : UserControl
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
-            lastMouse = e.Location;
-            SetHover(owner.FindTarget(Kind, lastMouse));
+            UpdatePointer(e.Location);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
@@ -1038,13 +1254,13 @@ public sealed class TrialParagraphChrome : UserControl
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            SetHover(default);
+            ClearHover();
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             if (Kind == RailKind.Top && e.Delta != 0) owner.ScrollTop(e.Delta > 0 ? -1 : 1);
-            else if (Kind == RailKind.Right && owner.ScrollRightWheel(e.Delta))
+            else if (Kind == RailKind.Right && owner.ScrollRightWheel(e.Delta, e.Location))
             {
                 if (e is HandledMouseEventArgs handled) handled.Handled = true;
             }
@@ -1056,8 +1272,7 @@ public sealed class TrialParagraphChrome : UserControl
             base.OnMouseClick(e);
             if (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right) return;
             Target target = owner.FindTarget(Kind, e.Location);
-            hoverDelay.Stop();
-            tooltip.Hide(this);
+            ClearHover();
             if (e.Button == MouseButtons.Left) owner.Activate(target, clickModifiers);
             else if (target.Action is ActionKind.Copy or ActionKind.ParagraphMenu) owner.OpenParagraphMenu(target.Id);
         }
@@ -1067,40 +1282,66 @@ public sealed class TrialParagraphChrome : UserControl
             if (Hover == target) return;
             Hover = target;
             hoverDelay.Stop();
-            tooltip.Hide(this);
             Cursor = target.Action == ActionKind.None || (target.Action == ActionKind.CopySelection && owner.selected.Count == 0)
                 ? Cursors.Default : Cursors.Hand;
-            if (target.Action is ActionKind.Navigate or ActionKind.Toggle) hoverDelay.Start();
+            if (target.Action == ActionKind.Navigate) owner.ShowParagraphPeek(this, lastMouse, target);
+            else
+            {
+                owner.HideParagraphPeek(this);
+                if (target.Action == ActionKind.Toggle) hoverDelay.Start();
+            }
             Invalidate();
         }
 
-        private void ShowHint()
+        internal float RightFocusAt(int row) => row < rightFocus.Length ? rightFocus[row] : 0;
+
+        private void SetRightFocus(int row)
         {
-            hoverDelay.Stop();
-            if (Kind == RailKind.Right && (!Visible || Form.ActiveForm != owner.FindForm())) return;
-            string hint = owner.ParagraphPreview(Hover);
-            if (string.IsNullOrEmpty(hint) || !ClientRectangle.Contains(PointToClient(MousePosition))) return;
-            int x = Kind == RailKind.Right ? -owner.Px(252) : lastMouse.X + owner.Px(8);
-            tooltip.Show(hint, this, new Point(x, lastMouse.Y + owner.Px(16)), 4200);
+            if (row == FocusedRightRow && rightFocus.Length == owner.RightItemCount) return;
+            FocusedRightRow = row;
+            if (rightFocus.Length != owner.RightItemCount) Array.Resize(ref rightFocus, owner.RightItemCount);
+            if (!SystemInformation.IsMenuAnimationEnabled)
+            {
+                for (int i = 0; i < rightFocus.Length; i++) rightFocus[i] = FocusTarget(i);
+                Invalidate();
+                return;
+            }
+            if (row >= 0) rightFocus[row] = Math.Max(0.68f, rightFocus[row]);
+            if (!motion.Enabled)
+            {
+                lastFrame = Environment.TickCount64;
+                motion.Start();
+            }
+            Invalidate();
         }
 
-        private void DrawHint(DrawToolTipEventArgs e)
+        private float FocusTarget(int row)
         {
-            e.Graphics.Clear(Paper);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            DrawRounded(e.Graphics, Rectangle.Inflate(e.Bounds, -1, -1), DraftPalette.Current.PopupPaper, Border, owner.Px(8));
-            int split = e.ToolTipText.IndexOf('\n');
-            string title = split < 0 ? e.ToolTipText : e.ToolTipText[..split].TrimEnd('\r');
-            string body = split < 0 ? "" : e.ToolTipText[(split + 1)..];
-            var titleArea = new RectangleF(owner.Px(11), owner.Px(6), e.Bounds.Width - owner.Px(22), owner.Px(20));
-            using var titleInk = new SolidBrush(Accent);
-            using var titleFormat = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
-            e.Graphics.DrawString(title, Font, titleInk, titleArea, titleFormat);
-            var bodyArea = new RectangleF(titleArea.X, owner.Px(28), titleArea.Width,
-                Math.Min(owner.Px(39), (float)Math.Ceiling(Font.GetHeight(e.Graphics) * 2)));
-            using var bodyInk = new SolidBrush(Ink);
-            using var bodyFormat = new StringFormat { FormatFlags = StringFormatFlags.LineLimit, Trimming = StringTrimming.EllipsisCharacter };
-            e.Graphics.DrawString(body, Font, bodyInk, bodyArea, bodyFormat);
+            if (FocusedRightRow < 0) return 0;
+            return Math.Abs(row - FocusedRightRow) switch { 0 => 1f, 1 => 0.58f, 2 => 0.27f, 3 => 0.10f, _ => 0f };
+        }
+
+        private void AnimateOverview()
+        {
+            long now = Environment.TickCount64;
+            double elapsed = Math.Clamp(now - lastFrame, 1L, 70L);
+            lastFrame = now;
+            float expand = (float)(1 - Math.Exp(-elapsed / 28));
+            float shrink = (float)(1 - Math.Exp(-elapsed / 66));
+            bool remaining = false;
+            for (int i = 0; i < rightFocus.Length; i++)
+            {
+                float target = FocusTarget(i);
+                float difference = target - rightFocus[i];
+                if (Math.Abs(difference) < 0.015f) rightFocus[i] = target;
+                else
+                {
+                    rightFocus[i] += difference * (difference > 0 ? expand : shrink);
+                    remaining = true;
+                }
+            }
+            if (!remaining) motion.Stop();
+            Invalidate();
         }
 
         protected override void Dispose(bool disposing)
@@ -1108,7 +1349,7 @@ public sealed class TrialParagraphChrome : UserControl
             if (disposing)
             {
                 hoverDelay.Dispose();
-                tooltip.Dispose();
+                motion.Dispose();
             }
             base.Dispose(disposing);
         }

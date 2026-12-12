@@ -280,18 +280,18 @@ internal sealed class TrialDraftSession : IDisposable
     {
         using var sample = new TrialDraftSession();
         const string text = "上网课。";
-        const string keys = "uhwh9/kxke";
+        const string keys = "uhwh9/qbke";
         require(RimeLab.UsesInlineAuxiliary(keys, RimeLab.XiaoheSchema) &&
             !RimeLab.UsesInlineAuxiliary("/symbols", RimeLab.XiaoheSchema) &&
             !RimeLab.UsesInlineAuxiliary("https://example.org", RimeLab.XiaoheSchema) &&
-            !RimeLab.UsesInlineAuxiliary("ve;zw/kx", RimeLab.XiaoheSchema) &&
+            !RimeLab.UsesInlineAuxiliary("ve;qc/qb", RimeLab.XiaoheSchema) &&
             !RimeLab.UsesInlineAuxiliary(keys, RimeLab.FullPinyinSchema), "斜杠标点、网址或后辅筛误识别为间接辅码");
         sample.Update(text);
-        sample.RecordCommit(0, text, keys, Selection.None, "shang wang9/kx ke");
+        sample.RecordCommit(0, text, keys, Selection.None, "shang wang9/qb ke");
         Code[] recorded = sample.CodesFor(0, text.Length);
         require(recorded.Select(code => (code.Keys, code.Choice)).SequenceEqual(new[]
         {
-            ("uh", Selection.None), ("wh9/kx", Selection.Shape), ("ke", Selection.None)
+            ("uh", Selection.None), ("wh9/qb", Selection.Shape), ("ke", Selection.None)
         }), "间接辅码未与单字上屏键序对齐");
         require(recorded.Select(code => lab.CloudPinyin(code.Keys, code.Scheme, code.Pinyin))
             .SequenceEqual(new[] { "shang", "wang3", "ke" }), "间接辅码干扰了改句拼音");

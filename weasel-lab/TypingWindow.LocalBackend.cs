@@ -17,6 +17,7 @@ public sealed partial class TypingWindow
         Dictionary<string, string> Environment = null, bool Enabled = true, string CommandLine = null);
     private TrialCloudDecoder draftCandidateDecoder;
     private CancellationTokenSource draftCandidateRequest;
+    private int draftCandidateRevision;
     private bool draftCandidateConnected;
     private string draftCandidateError;
     private bool? draftCandidateEvaluated;
@@ -62,17 +63,19 @@ public sealed partial class TypingWindow
         var decoder = draftCandidateDecoder;
         if (decoder == null || EligibleKeys() is not { } keys) return;
         var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys, preeditText, ContextBeforeCaret(), nativeCandidates);
-        using var work = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        int revision = draftCandidateRevision;
+        // The local bridge waits up to five seconds for its worker and then reports a timeout.
+        using var work = new CancellationTokenSource(TimeSpan.FromSeconds(6));
         draftCandidateRequest = work;
         RenderStatus();
         long started = Environment.TickCount64;
         try
         {
             var result = await decoder.RefineCandidateAsync(request, work.Token);
-            if (draftCandidateRequest != work) return;
+            if (!IsCurrentCandidateRequest() || work.IsCancellationRequested ||
+                EligibleKeys() != keys || ContextBeforeCaret() != request.Context) return;
             draftCandidateConnected = true;
             draftCandidateError = null;
-            if (work.IsCancellationRequested || EligibleKeys() != keys || ContextBeforeCaret() != request.Context) return;
             string candidate = result.Candidate;
             // A local model can reorder candidates but must honor explicitly entered inline shape codes.
             if (candidate != null && RimeLab.UsesInlineAuxiliary(keys, request.Scheme) &&
@@ -85,7 +88,7 @@ public sealed partial class TypingWindow
         }
         catch (OperationCanceledException) when (work.IsCancellationRequested)
         {
-            if (draftCandidateRequest == work)
+            if (IsCurrentCandidateRequest())
             {
                 draftCandidateConnected = false;
                 draftCandidateError = "本地纠词请求超时";
@@ -93,7 +96,7 @@ public sealed partial class TypingWindow
         }
         catch (InvalidOperationException error)
         {
-            if (draftCandidateRequest == work)
+            if (IsCurrentCandidateRequest())
             {
                 draftCandidateConnected = false;
                 draftCandidateError = "本地纠词 · " + error.Message;
@@ -107,6 +110,8 @@ public sealed partial class TypingWindow
                 RenderCandidates();
             }
         }
+
+        bool IsCurrentCandidateRequest() => draftCandidateRequest == work && draftCandidateRevision == revision;
     }
 
     private void LoadDraftLocalServiceLaunch()
@@ -312,7 +317,8 @@ public sealed partial class TypingWindow
         string originalScheme = lab.CurrentInputScheme;
         var originalDecoder = draftCandidateDecoder;
         bool originallyEnabled = enableModel.Checked;
-        using var transport = new HttpClient(new CandidateFixture(sample, require));
+        using var fixture = new CandidateFixture(sample, require);
+        using var transport = new HttpClient(fixture, disposeHandler: false);
         var decoder = new TrialCloudDecoder(new Uri("http://127.0.0.1:1/v1/chat/completions"), "fixture", "", transport);
         try
         {
@@ -329,6 +335,22 @@ public sealed partial class TypingWindow
             foreach (char key in "shijie") require(DispatchEditorCharacter(key), "停用纠词后无法继续打字");
             require(DispatchEditorCharacter(' ') && draft.Text == sample + "视界世界", "停用后未回到 Rime 候选");
             enableModel.Checked = true;
+            DraftEditor.DocumentText = sample;
+            DraftEditor.SetSourceSelection(sample.Length, 0);
+            fixture.HoldNextRequest();
+            foreach (char key in "shijie") require(DispatchEditorCharacter(key), "并发验收未进入首次组词");
+            await waitUntil(() => fixture.HeldRequestStarted);
+            int sent = fixture.RequestCount;
+            CancelComposition();
+            foreach (char key in "qibu") require(DispatchEditorCharacter(key), "并发验收未进入最新组词");
+            await Task.Delay(DebounceMs * 3);
+            require(fixture.RequestCount == sent && lab.Input() == "qibu" && correction == null,
+                "上一条本地纠词仍在运行时发出了新请求");
+            fixture.ReleaseHeldRequest();
+            await waitUntil(() => fixture.RequestCount == sent + 1 &&
+                draftModelActivity?.StartsWith("本地模型已校对 · 首选未变", StringComparison.Ordinal) == true);
+            require(lab.Input() == "qibu" && draft.Text == sample && correction == null,
+                "上一条拼音的返回结果干扰了最新候选");
             foreach (var (keys, statusText) in new[]
             {
                 ("qibu", "本地模型已校对 · 首选未变"), ("nihao", "本地模型跳过"),
@@ -345,6 +367,7 @@ public sealed partial class TypingWindow
         }
         finally
         {
+            fixture.ReleaseHeldRequest();
             CancelComposition();
             lab.SelectInputScheme(originalScheme);
             ApplyDraftInputOptions(draftInputOptions);
@@ -355,8 +378,19 @@ public sealed partial class TypingWindow
 
     private sealed class CandidateFixture(string context, Action<bool, string> require) : HttpMessageHandler
     {
+        private readonly TaskCompletionSource<bool> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int holdNext;
+        private int requestCount;
+
+        internal bool HeldRequestStarted => started.Task.IsCompleted;
+        internal int RequestCount => Volatile.Read(ref requestCount);
+        internal void HoldNextRequest() => Interlocked.Exchange(ref holdNext, 1);
+        internal void ReleaseHeldRequest() => release.TrySetResult(true);
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            Interlocked.Increment(ref requestCount);
             using var body = JsonDocument.Parse(await request.Content.ReadAsStringAsync(cancellationToken));
             var envelope = body.RootElement;
             using var input = JsonDocument.Parse(envelope.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString());
@@ -366,6 +400,11 @@ public sealed partial class TypingWindow
                 payload.GetProperty("scheme").GetString() == RimeLab.FullPinyinSchema &&
                 payload.GetProperty("context").GetString() == context, "实时纠词未使用模型连接或方案语境");
             string keys = payload.GetProperty("keys").GetString();
+            if (Interlocked.Exchange(ref holdNext, 0) != 0)
+            {
+                started.TrySetResult(true);
+                await release.Task.WaitAsync(cancellationToken);
+            }
             if (keys == "zheli") return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             string candidate = keys == "shijie" &&
                 payload.GetProperty("candidates").EnumerateArray().Any(item => item.GetString() == "世界") ? "视界" : null;

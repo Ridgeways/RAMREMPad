@@ -404,7 +404,9 @@ public sealed partial class TypingWindow : Form
 
     private void InvalidateRanking()
     {
-        CancelDraftCandidateRequest();
+        // A cancelled HTTP request can leave the loopback worker computing its old candidate.
+        // Let that request drain while the latest composition replaces the pending one.
+        draftCandidateRevision++;
         requestPending = false;
         correction = null;
         checkedMs = null;
@@ -543,7 +545,7 @@ public sealed partial class TypingWindow : Form
         if (queuedConfirmation.HasValue) current = "确认当前首选";
         else if (!DraftLocalModelActive) current = enableModel.Checked ? "请在模型设置中配置本地纠词" : "原生候选";
         else if (optionalDraftModel && draftLocalServiceStartup != null) current = "正在启动本地模型";
-        else if (optionalDraftModel && draftCandidateRequest != null) current = "正在请求本地纠词";
+        else if (optionalDraftModel && draftCandidateRequest != null && lab.Input().Length > 0) current = "正在请求本地纠词";
         else if (optionalDraftModel && draftCandidateError != null) current = draftCandidateError;
         else if (optionalDraftModel && checkedMode != null)
         {

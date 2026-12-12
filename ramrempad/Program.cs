@@ -82,8 +82,18 @@ internal static class RAMREMPadProgram
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
             Application.EnableVisualStyles();
 
-            using var engine = new RimeLab(rime, shared, user, inputBuild, smoke ? "" : logs, false, staged,
+            RimeLab OpenEngine() => new RimeLab(rime, shared, user, inputBuild, smoke ? "" : logs, false, staged,
                 RAMREMPadInputAssets.Prepare(user, inputBuild, CheckRegularPath));
+            string smokeLog = Path.Combine(local, "smoke.log");
+            if (smoke)
+            {
+                CheckRegularPath(smokeLog);
+                using var report = new StreamWriter(smokeLog) { AutoFlush = true };
+                using var initial = OpenEngine();
+                try { TypingWindow.VerifyPrivateShapeTable(initial, report.WriteLine); }
+                catch (Exception error) { report.WriteLine(error); throw; }
+            }
+            using var engine = OpenEngine();
             string launcher = Path.Combine(AppContext.BaseDirectory, "RAMREMPad.exe");
             using var appIcon = File.Exists(launcher) ? Icon.ExtractAssociatedIcon(launcher) : null;
             using var window = new TypingWindow(engine);
@@ -95,14 +105,14 @@ internal static class RAMREMPadProgram
             window.InitializeDraftPersistence(profile, confirmClose: !smoke);
             window.UseOptionalDraftModel();
             if (initialPath != null) window.Shown += (_, _) => window.OpenDraftPath(initialPath);
-            if (smoke) return Smoke(window, local);
+            if (smoke) return Smoke(window, local, smokeLog);
             using var stopForwarding = new CancellationTokenSource();
             window.Shown += (_, _) => _ = ListenForOpenRequests(openPipe, path =>
             {
                 if (window.IsDisposed || window.Disposing) return;
                 window.BeginInvoke((Action)(() =>
                 {
-                    if (window.WindowState == FormWindowState.Minimized) window.WindowState = FormWindowState.Normal;
+                    window.RestoreDraftWindowIfMinimized();
                     window.Activate();
                     window.OpenDraftPath(path);
                 }));
@@ -183,9 +193,16 @@ internal static class RAMREMPadProgram
         CheckRegularPath(destination);
         Directory.CreateDirectory(destination);
         foreach (string file in Directory.EnumerateFiles(source))
+        {
+            // Ignore optional input data left by an older installation.
+            if (Path.GetFileNameWithoutExtension(file).Equals("fly_Chaifen", StringComparison.OrdinalIgnoreCase)) continue;
             CopyFile(file, Path.Combine(destination, Path.GetFileName(file)));
+        }
         foreach (string directory in Directory.EnumerateDirectories(source))
+        {
+            if (Path.GetFileName(directory).Equals("aux_code", StringComparison.OrdinalIgnoreCase)) continue;
             CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
+        }
     }
 
     private static void CopyFile(string source, string destination)
@@ -209,11 +226,9 @@ internal static class RAMREMPadProgram
         catch (DirectoryNotFoundException) { }
     }
 
-    private static int Smoke(TypingWindow window, string local)
+    private static int Smoke(TypingWindow window, string local, string logPath)
     {
-        string logPath = Path.Combine(local, "smoke.log");
-        CheckRegularPath(logPath);
-        using var report = new StreamWriter(logPath) { AutoFlush = true };
+        using var report = new StreamWriter(logPath, append: true) { AutoFlush = true };
         using (var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
         {
             string name = "RAMREMPad.Open.Smoke." + Guid.NewGuid().ToString("N");

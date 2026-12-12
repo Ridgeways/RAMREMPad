@@ -100,7 +100,15 @@ try {
     $short = Invoke-Keys '世界' 'uijp' '.'
     $short | Add-Member -NotePropertyName context_committed -NotePropertyValue $leadIn.commit
     $comma = Invoke-Keys '小鹤/逗号' 'xnhe' ','
-    $aux = Invoke-Keys '；形码' 'ji;pv' ''
+    $shapePath = Join-Path $user 'lua/aux_code/flypy_full.txt'
+    $hasAuxiliary = Test-Path -LiteralPath $shapePath -PathType Leaf
+    $shapes = @{}
+    if ($hasAuxiliary) {
+        foreach ($line in [IO.File]::ReadLines($shapePath)) {
+            if ($line -cmatch '^([几网])=([a-z]{2})$') { $shapes[$Matches[1]] = $Matches[2] }
+            if ($shapes.Count -eq 2) { break }
+        }
+    }
     $wubi = Invoke-Keys 'Uw 五笔反查' 'Uwggll' ''
     $radical = Invoke-Keys 'Uu 部件反查' 'Uuhg' ''
     $stroke = Invoke-Keys 'Ui 笔画反查' 'Uih' ''
@@ -108,12 +116,11 @@ try {
     $longKeys = 'woxiji' * 40
     $long = Invoke-Keys '240 连续键与句号' $longKeys '.'
 
-    $cases = @($short, $comma, $aux, $wubi, $radical, $stroke, $english, $long)
+    $cases = @($short, $comma, $wubi, $radical, $stroke, $english, $long)
     $tests = [ordered] @{
         period_commits = $short.commit.EndsWith('。')
         lead_in_commits = ($leadIn.commit -eq '你好')
         comma_commits = $comma.commit.EndsWith('，')
-        aux_returns_ji = ($aux.candidates -contains '几')
         wubi_returns_yi = ($wubi.candidates -contains '一')
         components_return_yi = ($radical.candidates -contains '一')
         strokes_return_yi = ($stroke.candidates -contains '一')
@@ -121,12 +128,27 @@ try {
         holds_240_keys = ($long.raw_keys -eq 240 -and -not $long.early_commit -and $long.unhandled_keys -eq 0)
         commits_long_with_period = ($long.commit.EndsWith('。') -and $long.commit.Length -eq 121)
     }
+    if ($shapes.ContainsKey('几')) {
+        $aux = Invoke-Keys '；形码' ('ji;' + $shapes['几']) ''
+        $cases += $aux
+        $tests.aux_returns_ji = ($aux.candidates -contains '几')
+    } elseif ($Tone -and !$hasAuxiliary) {
+        $aux = Invoke-Keys '未导入形码表时分号上屏' 'xnhe;' ''
+        $slash = Invoke-Keys '未导入形码表时斜线标点' 'xnhe/' ''
+        $cases += $aux, $slash
+        $tests.no_table_semicolon_commits = ($aux.early_commit.EndsWith('；') -and $aux.raw_keys -eq 0)
+        $tests.no_table_slash_punctuation = ($slash.candidates -contains '/')
+    }
     if ($Tone) {
         $midTone = Invoke-Keys '带声调的 ing 后续打' 'jkjk0xlgr' '.'
         $cases += $midTone
         $tests.toned_ing_continues_to_commit = ($midTone.raw_keys -eq 9 -and !$midTone.early_commit -and
             $midTone.unhandled_keys -eq 0 -and $midTone.commit.EndsWith('相关。') -and $midTone.commit.Length -eq 5)
-        $inline = @('wh9/kxye', 'wh/kx9ye', 'wh/k9xye') | ForEach-Object { Invoke-Keys '带声调的间接辅后续打' $_ '.' }
+    }
+    if ($Tone -and $shapes.ContainsKey('网')) {
+        $code = $shapes['网']
+        $inline = @("wh9/$($code)ye", "wh/$($code)9ye", "wh/$($code[0])9$($code[1])ye") |
+            ForEach-Object { Invoke-Keys '带声调的间接辅后续打' $_ '.' }
         $cases += $inline
         $tests.inline_aux_tone_placements_commit = @($inline | Where-Object {
             $_.raw_keys -eq 8 -and !$_.early_commit -and $_.unhandled_keys -eq 0 -and $_.commit -eq '网页。'

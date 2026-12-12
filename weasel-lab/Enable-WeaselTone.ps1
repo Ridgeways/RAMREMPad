@@ -6,8 +6,48 @@ function Add-WeaselLearningFilter([string] $Schema) {
     return $emoji.Replace($Schema, ($filter + "`n" + '$1'))
 }
 
+function Remove-WeaselChaifenFilter([string] $Schema) {
+    # Keep the separate Uu radical lookup. Only the optional OpenCC comment filter uses this table.
+    $schema = [regex]::Replace($Schema, '(?m)^  - name: chaifen\b[^\r\n]*\r?\n(?:    [^\r\n]*\r?\n)+', '')
+    $schema = [regex]::Replace($schema, '(?m)^    - "?simplifier@chaifen_cc\b[^\r\n]*\r?\n', '')
+    $schema = [regex]::Replace($schema, '(?m)^    - \{[^\r\n]*toggle: chaifen\b[^\r\n]*\r?\n', '')
+    $schema = [regex]::Replace($schema, '(?m)^(?:# 鹤形拆字辅助滤镜\r?\n)?chaifen_cc:\r?\n(?:  [^\r\n]*\r?\n)+', '')
+    if ($schema -match 'chaifen') { throw '小鹤方案仍引用拆字滤镜，请检查上游配置。' }
+    return $schema
+}
+
+function Set-WeaselOptionalAuxiliaryFilter([string] $Path) {
+    $filter = [IO.File]::ReadAllText($Path)
+    if ($filter.Contains('-- RAMREMPad: optional user dictionary')) { return }
+    $openFile = [regex] "(?ms)^    local defaultFile = .*?(?=^    local auxCodes = \{\})"
+    $initialize = '    AuxFilter.aux_code = AuxFilter.readAuxTxt(env.name_space)'
+    $condition = 'if not string.find(inputCode, env.trigger_key_string) and env.show_aux_notice ~= "always" then'
+    if ($openFile.Matches($filter).Count -ne 1 -or !$filter.Contains($initialize) -or !$filter.Contains($condition)) {
+        throw '薄荷辅助码滤镜与预期不符。'
+    }
+    $filter = $openFile.Replace($filter, @'
+    -- RAMREMPad: optional user dictionary, with no shared or alternate fallback.
+    local path = rime_api.get_user_data_dir() .. "/lua/aux_code/" .. txtpath .. ".txt"
+    local file = io.open(path, "r")
+    if not file then return {} end
+
+'@)
+    $filter = $filter.Replace($initialize, @'
+    AuxFilter.aux_code = AuxFilter.readAuxTxt(env.name_space)
+    if not next(AuxFilter.aux_code) then
+        env.engine.context:set_option("ramrempad_no_shape_codes", true)
+        env.engine.context:set_option("ramrempad_no_inline_aux", true)
+        return
+    end
+'@)
+    $filter = $filter.Replace($condition, 'if not env.trigger_key or (not string.find(inputCode, env.trigger_key_string) and env.show_aux_notice ~= "always") then')
+    $filter = $filter.Replace('    env.notifier:disconnect()', '    if env.notifier then env.notifier:disconnect() end')
+    $filter = $filter.Replace('clean_line:match(', '(clean_line or ""):match(')
+    [IO.File]::WriteAllText($Path, $filter)
+}
+
 function Enable-WeaselTone([string] $SchemaPath) {
-    $schema = [IO.File]::ReadAllText($SchemaPath)
+    $schema = Remove-WeaselChaifenFilter ([IO.File]::ReadAllText($SchemaPath))
     $processor = [regex] '(?m)^(    - key_binder[^\r\n]*)'
     $segmentor = [regex] '(?m)^(    - abc_segmentor[ \t]*(?:#[^\r\n]*)?\r?)$'
     $translator = [regex] '(?m)^(    - script_translator[ \t]*(?:#[^\r\n]*)?)(\r?)$'

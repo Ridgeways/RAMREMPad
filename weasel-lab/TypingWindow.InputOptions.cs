@@ -23,7 +23,7 @@ public sealed partial class TypingWindow
         };
     }
 
-    private static string DraftInputOptionsError(DraftInputOptions options, string scheme)
+    private static string DraftInputOptionsError(DraftInputOptions options, string scheme, bool hasShapeTable = true)
     {
         if (options.ToneTriggers is not { Length: 4 } || options.ToneTriggers.Distinct().Count() != 4 ||
             options.ToneTriggers.Any(key => !RimeLab.DefaultToneTriggers.Contains(key) && !CanUseSymbol(key)))
@@ -35,8 +35,9 @@ public sealed partial class TypingWindow
             (options.InlineShapeTrigger is not { Length: 1 } || !CanUseSymbol(options.InlineShapeTrigger[0])))
             return "间接辅入口须为一个可用标点键。";
 
-        string active = (options.ToneKeys ? options.ToneTriggers : "") + (options.ShapeCodes ? options.RearShapeTrigger : "") +
-            (options.InlineShapeCodes ? options.InlineShapeTrigger : "");
+        string active = (options.ToneKeys ? options.ToneTriggers : "") +
+            (hasShapeTable && options.ShapeCodes ? options.RearShapeTrigger : "") +
+            (hasShapeTable && options.InlineShapeCodes ? options.InlineShapeTrigger : "");
         return active.Distinct().Count() == active.Length ? null : "已启用的输入功能不能共用按键。";
 
         bool CanUseSymbol(char key) => key is >= '!' and <= '~' && !char.IsAsciiLetterOrDigit(key) &&
@@ -44,10 +45,11 @@ public sealed partial class TypingWindow
             !(scheme == RimeLab.XiaoheSchema && key is ('[' or ']'));
     }
 
-    private static void ValidateDraftInputOptions(Dictionary<string, DraftInputOptions> options)
+    private static void ValidateDraftInputOptions(Dictionary<string, DraftInputOptions> options, bool hasShapeTable)
     {
         foreach (var (scheme, name) in RimeLab.InputSchemes)
-            if (options?.ContainsKey(scheme) == true && DraftInputOptionsError(InputOptionsFor(options, scheme), scheme) is { } error)
+            if (options?.ContainsKey(scheme) == true &&
+                DraftInputOptionsError(InputOptionsFor(options, scheme), scheme, hasShapeTable) is { } error)
                 throw new InvalidOperationException(name + " · " + error);
     }
 
@@ -63,7 +65,7 @@ public sealed partial class TypingWindow
         {
             if (!draftInputOptions.ContainsKey(scheme)) continue;
             var stored = InputOptionsFor(draftInputOptions, scheme);
-            if (DraftInputOptionsError(stored, scheme) == null) continue;
+            if (DraftInputOptionsError(stored, scheme, lab.HasShapeTable) == null) continue;
             draftInputOptions[scheme] = stored with
             {
                 ToneTriggers = RimeLab.DefaultToneTriggers,
@@ -76,8 +78,91 @@ public sealed partial class TypingWindow
             selected.ToneTriggers, selected.RearShapeTrigger, selected.InlineShapeTrigger);
     }
 
+    private sealed class DraftShapeTableEditor : TableLayoutPanel
+    {
+        // A null edit preserves the current table. Only an explicit removal stages an empty array.
+        public byte[] PendingChange { get; private set; }
+        public bool HasTable { get; private set; }
+        public event Action AvailabilityChanged;
+
+        public DraftShapeTableEditor(RimeLab lab, Func<int, int> px)
+        {
+            Dock = DockStyle.Top;
+            AutoSize = true;
+            AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            Margin = new Padding(0, 0, 0, px(10));
+            ColumnCount = 3;
+            RowCount = 2;
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, px(76)));
+            ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, px(62)));
+            RowStyles.Add(new RowStyle(SizeType.Absolute, px(30)));
+            RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var status = new Label
+            {
+                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true, Margin = Padding.Empty
+            };
+            var import = new DraftSettingsButton
+            {
+                VisualStyle = DraftSettingsButtonStyle.Outline, Dock = DockStyle.Fill, Margin = Padding.Empty
+            };
+            var remove = new DraftSettingsButton { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var detail = new Label
+            {
+                Dock = DockStyle.Top, AutoSize = true, ForeColor = TrialDocumentEditor.SecondaryInk,
+                Margin = new Padding(0, px(4), 0, 0), UseMnemonic = false
+            };
+            Controls.Add(status, 0, 0);
+            Controls.Add(import, 1, 0);
+            Controls.Add(remove, 2, 0);
+            Controls.Add(detail, 0, 1);
+            SetColumnSpan(detail, 3);
+
+            int originalCount = lab.ShapeTableCount;
+            UpdateTable(null, originalCount);
+            import.Click += (_, _) =>
+            {
+                using var picker = new OpenFileDialog
+                {
+                    Title = "选择个人形码表", Filter = "文本码表 (*.txt)|*.txt|所有文件 (*.*)|*.*",
+                    CheckFileExists = true, RestoreDirectory = true
+                };
+                if (picker.ShowDialog(FindForm()) != DialogResult.OK) return;
+                try
+                {
+                    byte[] data = RimeLab.ParseShapeTable(picker.FileName, out int count);
+                    UpdateTable(data, count);
+                }
+                catch (InvalidOperationException error) { detail.Text = error.Message; }
+                catch (Exception error) when (IsFileError(error)) { detail.Text = "无法读取码表，请检查文件及 UTF-8 编码。"; }
+            };
+            remove.Click += (_, _) =>
+            {
+                if (PendingChange == null) UpdateTable(Array.Empty<byte>(), 0);
+                else UpdateTable(null, originalCount);
+            };
+
+            void UpdateTable(byte[] change, int count)
+            {
+                PendingChange = change;
+                HasTable = count > 0;
+                status.Text = HasTable ? $"个人形码表 · {count:N0} 字" : "个人形码表 · 未导入";
+                import.Text = HasTable ? "更换…" : "导入…";
+                import.AccessibleName = HasTable ? "更换个人形码表" : "导入个人形码表";
+                remove.Text = change == null ? "移除" : "撤销";
+                remove.AccessibleName = change == null ? "移除个人形码表" : "撤销码表更改";
+                remove.Enabled = HasTable || change != null;
+                if (change != null)
+                    detail.Text = HasTable ? "保存并重启后使用新码表。" : "保存并重启后移除个人形码表。";
+                else
+                    detail.Text = lab.ShapeTableRestartRequired ? "已保存，重启 RAMREMPad 后生效。" : "UTF-8 文本，每行一个字和两位形码，如「字=ab」。";
+                AvailabilityChanged?.Invoke();
+            }
+        }
+    }
+
     private (Control Surface, Dictionary<string, DraftInputOptions> Values) AddDraftInputOptions(
-        DraftSettingsChoice schemeChoice, (string Id, string Name)[] choices, Func<int, int> px)
+        DraftSettingsChoice schemeChoice, (string Id, string Name)[] choices, DraftShapeTableEditor table, Func<int, int> px)
     {
         var values = new Dictionary<string, DraftInputOptions>(draftInputOptions, StringComparer.Ordinal);
         var settings = new TableLayoutPanel
@@ -99,19 +184,23 @@ public sealed partial class TypingWindow
             string next = choices[schemeChoice.SelectedIndex].Id;
             var options = InputOptionsFor(values, next);
             SetOption(tone, options.ToneKeys, options.ToneTriggers, supported: true);
-            SetOption(shape, options.ShapeCodes, options.RearShapeTrigger, RimeLab.SupportsAuxiliaryShape(next));
-            SetOption(inline, options.InlineShapeCodes, options.InlineShapeTrigger, next == RimeLab.XiaoheSchema);
+            SetOption(shape, options.ShapeCodes, options.RearShapeTrigger, table.HasTable && RimeLab.SupportsAuxiliaryShape(next));
+            SetOption(inline, options.InlineShapeCodes, options.InlineShapeTrigger, table.HasTable && next == RimeLab.XiaoheSchema);
             scheme = next;
         }
 
         void UpdateOptions()
         {
-            if (scheme != null)
-                values[scheme] = new DraftInputOptions(tone.Switch.Checked, shape.Switch.Checked, inline.Switch.Checked,
-                    tone.Keys.Text, shape.Keys.Text, inline.Keys.Text);
+            if (scheme == null) return;
+            var previous = InputOptionsFor(values, scheme);
+            values[scheme] = new DraftInputOptions(tone.Switch.Checked,
+                shape.Switch.Enabled ? shape.Switch.Checked : previous.ShapeCodes,
+                inline.Switch.Enabled ? inline.Switch.Checked : previous.InlineShapeCodes,
+                tone.Keys.Text, shape.Keys.Text, inline.Keys.Text);
         }
 
         schemeChoice.SelectedIndexChanged += (_, _) => ChangeScheme();
+        table.AvailabilityChanged += ChangeScheme;
         foreach (var option in new[] { tone, shape, inline })
         {
             option.Switch.CheckedChanged += (_, _) =>
@@ -146,7 +235,7 @@ public sealed partial class TypingWindow
         static void SetOption((DraftModelSwitch Switch, TextBox Keys) controls, bool enabled, string keys, bool supported)
         {
             controls.Switch.Enabled = supported;
-            controls.Switch.Checked = enabled;
+            controls.Switch.Checked = supported && enabled;
             controls.Keys.Enabled = supported && enabled;
             controls.Keys.Text = keys;
         }
@@ -193,7 +282,8 @@ public sealed partial class TypingWindow
 
             require(lab.SelectInputScheme(RimeLab.XiaoheSchema), "形码验收无法切回小鹤双拼");
             ApplyDraftInputOptions(null);
-            PressLetters("xkma9;um.");
+            VerifyShapeTableSettings(require);
+            PressLetters("xkma9;qa.");
             require(lab.TakeCommit() == "形码。", "默认形码和声调组合未能上屏");
 
             var older = JsonSerializer.Deserialize<DraftInputOptions>("{\"ToneKeys\":false,\"ShapeCodes\":false}");
@@ -208,8 +298,8 @@ public sealed partial class TypingWindow
                 DraftInputOptionsError(remapped with { ShapeCodes = true, RearShapeTrigger = "-" }, RimeLab.XiaoheSchema) != null,
                 "自定义输入键没有正确检查独立开关或按键冲突");
             ApplyDraftInputOptions(new Dictionary<string, DraftInputOptions> { [RimeLab.XiaoheSchema] = remapped });
-            PressLetters("wh-k:x");
-            require(lab.Input() == "wh9/kx" && lab.Candidates().FirstOrDefault() == "网" && lab.Press(' ') &&
+            PressLetters("wh-q:b");
+            require(lab.Input() == "wh9/qb" && lab.Candidates().FirstOrDefault() == "网" && lab.Press(' ') &&
                 lab.TakeCommit() == "网" && lab.Input().Length == 0, "自定义间接辅和声调没有写入相同的规范键序");
 
             ApplyDraftInputOptions(new Dictionary<string, DraftInputOptions>
@@ -217,7 +307,7 @@ public sealed partial class TypingWindow
                 [RimeLab.XiaoheSchema] = remapped with { ShapeCodes = true, InlineShapeCodes = false }
             });
             require(lab.AuxiliaryShapeEnabled && !lab.InlineAuxiliaryShapeEnabled, "后辅筛和间接辅不能独立开启");
-            PressLetters("ve=zw.");
+            PressLetters("ve=qc.");
             require(lab.TakeCommit() == "这。" && lab.Input().Length == 0, "只启用后辅筛时自定义入口未生效");
             ApplyDraftInputOptions(null);
 
@@ -240,10 +330,31 @@ public sealed partial class TypingWindow
         }
     }
 
+    private void VerifyShapeTableSettings(Action<bool, string> require)
+    {
+        using var table = new DraftShapeTableEditor(lab, DraftPopupPixels);
+        using var scheme = new DraftSettingsChoice(this, cloud: false);
+        scheme.SetOptions(new[] { "小鹤双拼" }, 0);
+        var options = AddDraftInputOptions(scheme, new[] { (RimeLab.XiaoheSchema, "小鹤双拼") }, table, DraftPopupPixels);
+        using var surface = options.Surface;
+        var switches = surface.Controls.OfType<DraftModelSwitch>().ToArray();
+        var tone = switches.Single(toggle => toggle.Text.StartsWith("声调", StringComparison.Ordinal));
+        var shapes = switches.Where(toggle => toggle != tone).ToArray();
+        var remove = table.Controls.OfType<DraftSettingsButton>().Single(button => button.AccessibleName == "移除个人形码表");
+        require(shapes.Length == 2 && shapes.All(toggle => toggle.Enabled && toggle.Checked), "个人形码表未启用小鹤辅码设置");
+        remove.PerformClick();
+        require(table.PendingChange is { Length: 0 } && shapes.All(toggle => !toggle.Enabled && !toggle.Checked) &&
+            lab.HasShapeTable && !lab.ShapeTableRestartRequired, "待移除形码表时错误修改了已保存的码表或未禁用辅码");
+        tone.Checked = false;
+        remove.PerformClick();
+        require(table.PendingChange == null && !tone.Checked && shapes.All(toggle => toggle.Enabled && toggle.Checked) &&
+            !lab.ShapeTableRestartRequired, "撤销码表移除时丢失了独立设置或改动了码表");
+    }
+
     private void VerifyShapeHints(Action<bool, string> require)
     {
-        require(lab.AuxiliaryShapeCode("这") == "zw" && lab.AuxiliaryShapeCode("着") == "yo" &&
-            lab.AuxiliaryShapeCode("者") == "lo" && lab.AuxiliaryShapeCode("遮") == "zh",
+        require(lab.AuxiliaryShapeCode("这") == "qc" && lab.AuxiliaryShapeCode("着") == "qd" &&
+            lab.AuxiliaryShapeCode("者") == "qe" && lab.AuxiliaryShapeCode("遮") == "qf",
             "单字辅码与实际筛选的码表不一致");
         DraftEditor.DocumentText = "";
         DraftEditor.RestoreViewport(Point.Empty);
@@ -255,14 +366,14 @@ public sealed partial class TypingWindow
         var choices = CandidateEntries();
         int word = choices.FindIndex(item => item.Text == "这样");
         single = choices.FindIndex(item => item.Text == "这");
-        require(popup.IsShowing && word >= 0 && single >= 0 && popup.ShapeHintAt(word) == null && popup.ShapeHintAt(single) == "zw",
+        require(popup.IsShowing && word >= 0 && single >= 0 && popup.ShapeHintAt(word) == null && popup.ShapeHintAt(single) == "qc",
             "进入辅码筛选后，候选框没有只给单字显示辅码");
         require(SendNavigation(BackSpace), "无法退掉辅码入口");
         single = CandidateEntries().FindIndex(item => item.Text == "这");
         require(lab.Input() == "veyh" && single >= 0 && popup.ShapeHintAt(single) == null, "退掉辅码入口后仍显示辅码");
 
         CancelComposition();
-        foreach (char key in "ve;zw") require(DispatchEditorCharacter(key), "无法输入单字辅筛验收键序");
+        foreach (char key in "ve;qc") require(DispatchEditorCharacter(key), "无法输入单字辅筛验收键序");
         Choose(CandidateEntries().First(item => item.Text == "这"), TrialDraftSession.Selection.Pointer);
         require(draft.Text == "这" && lab.Input().Length == 0, "选择带辅码的单字时带入了标注");
 
@@ -280,8 +391,8 @@ public sealed partial class TypingWindow
     {
         foreach (var (scheme, keys, text, reading) in new[]
         {
-            (RimeLab.FullPinyinSchema, "zhe;zw", "这", "zhe"),
-            (RimeLab.SogouSchema, "m;8`oo", "明", "ming2")
+            (RimeLab.FullPinyinSchema, "zhe;qc", "这", "zhe"),
+            (RimeLab.SogouSchema, "m;8`qg", "明", "ming2")
         })
         {
             require(lab.SelectInputScheme(scheme), "形码验收无法切换输入方案");

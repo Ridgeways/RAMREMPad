@@ -30,6 +30,7 @@ public sealed partial class TypingWindow
             CanOverflow = false, TabStop = false,
             AccessibleName = "选中文字的格式工具"
         };
+        DraftToolTip.UseForItems(draftInlineBar);
         draftInlineBar.Renderer = new DraftPopupRenderer(this);
         AddMark(DraftIcon.Bold, "加粗", "**", "**");
         AddMark(DraftIcon.Italic, "斜体", "*", "*");
@@ -171,8 +172,8 @@ public sealed partial class TypingWindow
 
     private void StyleDraftDropDown(ToolStripDropDown menu)
     {
-        menu.DropShadowEnabled = true;
-        if (!SystemInformation.HighContrast) menu.Opacity = 0.99;
+        menu.DropShadowEnabled = false;
+        DraftToolTip.UseForItems(menu);
         menu.SizeChanged += (_, _) => ShapeDraftPopup(menu, DraftPopupPixels(12));
         menu.Opened += (_, _) => ShapeDraftPopup(menu, DraftPopupPixels(12));
     }
@@ -198,7 +199,9 @@ public sealed partial class TypingWindow
         {
             Rectangle bounds = e.ToolStrip.ClientRectangle;
             if (bounds.Width < 4 || bounds.Height < 4) return;
-            using var border = new Pen(cloud ? DraftPalette.Current.CloudBorder : DraftPopupEdge);
+            var palette = DraftPalette.Current;
+            Color edge = cloud ? palette.CloudBorder : e.ToolStrip is ToolStripDropDown ? palette.Border : DraftPopupEdge;
+            using var border = new Pen(edge);
             using var outline = DraftPopupFrame(new Rectangle(0, 0, bounds.Width - 1, bounds.Height - 1), Px(12));
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.DrawPath(border, outline);
@@ -230,7 +233,7 @@ public sealed partial class TypingWindow
                 ? new Rectangle(right - menu.ShortcutWidth, 0, menu.ShortcutWidth, item.Height)
                 : new Rectangle(side, 0, Math.Max(0, right - side - reserved), item.Height);
             Color color = !item.Enabled || shortcut ? TrialDocumentEditor.SecondaryInk :
-                IsCloud(item) ? DraftPalette.Current.CloudAccent : TrialDocumentEditor.Ink;
+                ReferenceEquals(item.Tag, DraftCloudMenuItemTag) ? DraftPalette.Current.CloudAccent : TrialDocumentEditor.Ink;
             const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
             TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, bounds, color,

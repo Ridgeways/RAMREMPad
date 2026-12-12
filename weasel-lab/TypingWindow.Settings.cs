@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Windows.Forms;
 
@@ -57,7 +58,7 @@ public sealed partial class TypingWindow
         draftChrome.NavigationFraction = preferences.NavigationFraction;
     }
 
-    private void SaveDraftPreferences(DraftPreferences preferences)
+    private void SaveDraftPreferences(DraftPreferences preferences, byte[] shapeTableChange = null)
     {
         if (preferences.Theme != null && !preferences.Theme.TryGetColors(out _, out _, out _))
             throw new InvalidOperationException("请选择有效的主题颜色。");
@@ -65,7 +66,8 @@ public sealed partial class TypingWindow
             AvailableCloudApplyShortcut(preferences.CloudReviewShortcut, preferences.CloudUndoShortcut);
         if (CloudShortcutError(preferences.CloudReviewShortcut, preferences.CloudUndoShortcut, applyShortcut) is { } shortcutError)
             throw new InvalidOperationException(shortcutError);
-        ValidateDraftInputOptions(preferences.InputOptions);
+        bool hasShapeTable = lab.HasShapeTable || (shapeTableChange?.Length ?? lab.ShapeTableCount) > 0;
+        ValidateDraftInputOptions(preferences.InputOptions, hasShapeTable);
         string previousScheme = lab.CurrentInputScheme;
         bool schemeChanged = previousScheme != preferences.InputScheme;
         bool inputChanged = DraftInputOptionsChanged(preferences.InputOptions, preferences.InputScheme);
@@ -82,11 +84,15 @@ public sealed partial class TypingWindow
             WriteDraftPreferences(preferences with
             {
                 UiZoom = draftZoomPercent, NavigationFraction = draftChrome.NavigationFraction, CloudApplyShortcut = applyShortcut
-            });
+            }, shapeTableChange);
         }
-        catch (Exception error) when (IsFileError(error))
+        catch (Exception error) when (IsFileError(error) || error is InvalidOperationException)
         {
-            if (schemeChanged) lab.SelectInputScheme(previousScheme);
+            if (schemeChanged)
+            {
+                lab.SelectInputScheme(previousScheme);
+                ApplyDraftInputOptions(draftInputOptions);
+            }
             throw;
         }
         DraftAutoSaveEnabled = preferences.AutoSave;
@@ -96,11 +102,31 @@ public sealed partial class TypingWindow
         ApplyDraftTheme(preferences.Theme ?? DraftThemeSettings.Default);
     }
 
-    private void WriteDraftPreferences(DraftPreferences preferences)
+    private void WriteDraftPreferences(DraftPreferences preferences, byte[] shapeTableChange = null)
     {
-        if (draftPreferencesPath == null) return;
+        if (draftPreferencesPath == null)
+        {
+            if (shapeTableChange != null) throw new InvalidOperationException("个人形码表需要本地用户目录。");
+            return;
+        }
         var saved = preferences with { WindowPlacement = draftWindowPlacement };
-        WriteDraftAtomically(draftPreferencesPath, JsonSerializer.SerializeToUtf8Bytes(saved), DraftFileDigest(draftPreferencesPath));
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(saved);
+        if (shapeTableChange == null)
+            WriteDraftAtomically(draftPreferencesPath, json, DraftFileDigest(draftPreferencesPath));
+        else
+        {
+            byte[] previous = File.Exists(draftPreferencesPath) ? File.ReadAllBytes(draftPreferencesPath) : null;
+            WriteDraftAtomically(draftPreferencesPath, json, previous == null ? null : SHA256.HashData(previous));
+            try { lab.SaveShapeTable(shapeTableChange); }
+            catch
+            {
+                // Leave unrelated settings intact if the private table could not be committed.
+                byte[] written = SHA256.HashData(json);
+                if (previous != null) WriteDraftAtomically(draftPreferencesPath, previous, written);
+                else if (SameDigest(DraftFileDigest(draftPreferencesPath), written)) File.Delete(draftPreferencesPath);
+                throw;
+            }
+        }
         savedDraftWindowPlacement = saved.WindowPlacement;
     }
 
@@ -259,7 +285,7 @@ public sealed partial class TypingWindow
             Text = "RAMREMPad 设置", Font = Font, ForeColor = TrialDocumentEditor.Ink, BackColor = TrialDocumentEditor.Paper,
             StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
             AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(
-                Math.Min(Px(398), available.Width - Px(22)), Math.Min(Px(334), available.Height - Px(38))),
+                Math.Min(Px(398), available.Width - Px(22)), Math.Min(Px(464), available.Height - Px(38))),
             MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false
         };
         dialog.Shown += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
@@ -290,7 +316,7 @@ public sealed partial class TypingWindow
 
         var layout = new TableLayoutPanel
         {
-            ColumnCount = 1, RowCount = 5, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            ColumnCount = 1, RowCount = 6, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(Px(14), Px(12), Px(14), Px(10))
         };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -313,8 +339,10 @@ public sealed partial class TypingWindow
             Math.Max(0, Array.FindIndex(choices, item => item.Id == lab.CurrentInputScheme)), 0);
         var orientation = AddChoice("候选排列", new[] { "竖排", "横排" }, popup.VerticalLayout ? 0 : 1, 2);
 
-        var inputOptions = AddDraftInputOptions(scheme, choices, Px);
-        layout.Controls.Add(inputOptions.Surface, 0, 4);
+        var shapeTable = new DraftShapeTableEditor(lab, Px);
+        layout.Controls.Add(shapeTable, 0, 4);
+        var inputOptions = AddDraftInputOptions(scheme, choices, shapeTable, Px);
+        layout.Controls.Add(inputOptions.Surface, 0, 5);
 
         var feedback = new Label
         {
@@ -344,7 +372,10 @@ public sealed partial class TypingWindow
             {
                 SaveDraftPreferences(new DraftPreferences(choices[scheme.SelectedIndex].Id, orientation.SelectedIndex == 0,
                     theme.Selection, AutoSave: autoSave.Checked, CloudReviewShortcut: cloudReviewKey.Shortcut,
-                    CloudUndoShortcut: cloudUndoKey.Shortcut, InputOptions: inputOptions.Values, CloudApplyShortcut: cloudApplyKey.Shortcut));
+                    CloudUndoShortcut: cloudUndoKey.Shortcut, InputOptions: inputOptions.Values, CloudApplyShortcut: cloudApplyKey.Shortcut),
+                    shapeTable.PendingChange);
+                if (shapeTable.PendingChange != null && lab.ShapeTableRestartRequired)
+                    SetDraftStatus("个人形码表已保存，重启 RAMREMPad 后生效");
                 dialog.DialogResult = DialogResult.OK;
             }
             catch (InvalidOperationException error) { feedback.Text = error.Message; }

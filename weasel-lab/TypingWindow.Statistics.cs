@@ -147,7 +147,7 @@ public sealed partial class TypingWindow
         var headingFont = new Font(Font, FontStyle.Bold);
         card.Disposed += (_, _) => headingFont.Dispose();
         int height = card.Padding.Vertical;
-        AddFullRow("云端用量", palette.CloudAccent, 26, headingFont);
+        AddFullRow("云端用量", palette.Ink, 26, headingFont);
 
         if (!hasUsage)
         {

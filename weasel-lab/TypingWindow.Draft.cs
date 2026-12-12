@@ -42,6 +42,9 @@ public sealed partial class TypingWindow
     private bool draftShowAllCandidates;
     private bool DraftCompactCandidates => draft != null && draftLongComposition && !draftShowAllCandidates;
     private bool draftChromePending;
+    private List<TrialDraftSession.Paragraph> draftChromeParagraphs;
+    private TrialParagraphVisual[] draftChromeMetadata = Array.Empty<TrialParagraphVisual>();
+    private (int Start, int End)[] draftChromeReviewRanges = Array.Empty<(int, int)>();
     private TrialDocumentEditor draftScrolledDocument;
     private bool draftShiftTap;
     private bool draftShiftDown;
@@ -55,7 +58,8 @@ public sealed partial class TypingWindow
         draft = new TrialDraftSession();
         InitializeDraftZoom();
         draftChrome = new TrialParagraphChrome { Dock = DockStyle.Fill };
-        draftTools = new ToolTip();
+        draftTools = new DraftToolTip();
+        Disposed += (_, _) => draftTools.Dispose();
         InitializeDraftHeader();
         InitializeDraftNavigation();
         BindDraftEditor(DraftEditor);
@@ -184,11 +188,6 @@ public sealed partial class TypingWindow
         if (keys == (Keys.Control | Keys.Shift | Keys.C))
         {
             if (queuedConfirmation.HasValue) return true;
-            if (lab.Input().Length != 0)
-            {
-                if (nativeCandidates.Length > 0 && DraftUsesXiaohe) SendNavigation('C', 5);
-                return true;
-            }
             TrialDraftSession.Paragraph paragraph = draft.AtCaret(DraftEditor.SourceSelectionStart);
             if (paragraph == null) return false;
             CopyDraftParagraph(paragraph.Id);
@@ -374,24 +373,26 @@ public sealed partial class TypingWindow
             draftChromePending = false;
             bool bodyScrolled = draftScrolledDocument == DraftEditor;
             draftScrolledDocument = null;
-            if (!Visible || WindowState == FormWindowState.Minimized || !DraftEditor.Visible ||
-                DraftEditor.ClientSize.Width == 0 || DraftEditor.ClientSize.Height == 0) return;
+            if (!Visible || WindowState == FormWindowState.Minimized || !DraftEditor.Visible) return;
+            UpdateDraftScrollToEnd();
+            if (DraftEditor.ClientSize.Width == 0 || DraftEditor.ClientSize.Height == 0) return;
             draftChrome.UpdateDocumentScrollbar();
-            var items = new List<TrialParagraphVisual>(draft.Paragraphs.Count);
+            TrialParagraphVisual[] items = (TrialParagraphVisual[])GetDraftChromeMetadata().Clone();
+            List<TrialDraftSession.Paragraph> paragraphs = draft.Paragraphs;
             int from = DraftEditor.GetCharIndexFromPosition(new Point(0, 0));
             int to = DraftEditor.GetCharIndexFromPosition(new Point(DraftEditor.ClientSize.Width, DraftEditor.ClientSize.Height));
-            foreach (TrialDraftSession.Paragraph paragraph in draft.Paragraphs)
+            int first = 0, last = paragraphs.Count;
+            while (first < last)
             {
-                int? y = null;
-                if (paragraph.End >= from && paragraph.Start <= to)
-                {
-                    int location = DraftEditor.GetPositionFromSourceIndex(paragraph.Start).Y;
-                    if (location < DraftEditor.ClientSize.Height) y = DraftEditor.Top + Math.Max(0, location);
-                }
-                string preview = TrialParagraphChrome.BuildPreview(draft.Text.AsSpan(paragraph.Start, Math.Min(paragraph.Length, 144)));
-                bool ready = draft.Reviews.Any(item => item.Start < paragraph.End && item.End > paragraph.Start &&
-                    (item.Highlights.Count > 0 || item.Proposal != null));
-                items.Add(new TrialParagraphVisual(paragraph.Id, preview, y, ready));
+                int middle = first + (last - first) / 2;
+                if (paragraphs[middle].End < from) first = middle + 1;
+                else last = middle;
+            }
+            for (int index = first; index < paragraphs.Count && paragraphs[index].Start <= to; index++)
+            {
+                int location = DraftEditor.GetPositionFromSourceIndex(paragraphs[index].Start).Y;
+                if (location < DraftEditor.ClientSize.Height)
+                    items[index] = items[index] with { EditorY = DraftEditor.Top + Math.Max(0, location) };
             }
             draftChrome.UpdateParagraphs(items, draft.AtCaret(DraftEditor.SourceSelectionStart)?.Id, draft.Selected, bodyScrolled);
             UpdateDraftSourceLines(from, to);
@@ -401,6 +402,42 @@ public sealed partial class TypingWindow
             UpdateDraftReviewMarkers(from, to);
             RefreshDraftNavigation();
         });
+    }
+
+    private TrialParagraphVisual[] GetDraftChromeMetadata()
+    {
+        List<TrialDraftSession.Paragraph> paragraphs = draft.Paragraphs;
+        bool textChanged = !ReferenceEquals(draftChromeParagraphs, paragraphs);
+        var ready = draft.Reviews.Where(item => item.Highlights.Count > 0 || item.Proposal != null)
+            .Select(item => (item.Start, item.End)).ToArray();
+        if (!textChanged && draftChromeReviewRanges.AsSpan().SequenceEqual(ready)) return draftChromeMetadata;
+
+        var ordered = ready.OrderBy(range => range.Start).ToArray();
+        var visuals = new TrialParagraphVisual[paragraphs.Count];
+        int review = 0, furthestReviewEnd = -1;
+        for (int index = 0; index < paragraphs.Count; index++)
+        {
+            TrialDraftSession.Paragraph paragraph = paragraphs[index];
+            // Paragraphs are in document order. Keep the largest end among ranges that could overlap this one.
+            while (review < ordered.Length && ordered[review].Start < paragraph.End)
+                furthestReviewEnd = Math.Max(furthestReviewEnd, ordered[review++].End);
+            bool reviewReady = furthestReviewEnd > paragraph.Start;
+            if (textChanged)
+            {
+                string preview = TrialParagraphChrome.BuildPreview(
+                    draft.Text.AsSpan(paragraph.Start, Math.Min(paragraph.Length, 216)), limit: 100);
+                visuals[index] = new TrialParagraphVisual(paragraph.Id, preview, null, reviewReady);
+            }
+            else
+            {
+                TrialParagraphVisual previous = draftChromeMetadata[index];
+                visuals[index] = previous.ReviewReady == reviewReady ? previous : previous with { ReviewReady = reviewReady };
+            }
+        }
+        draftChromeParagraphs = paragraphs;
+        draftChromeMetadata = visuals;
+        draftChromeReviewRanges = ready;
+        return visuals;
     }
 
     private void UpdateDraftSourceLines(int from, int to)
@@ -486,7 +523,8 @@ public sealed partial class TypingWindow
         int start = DraftEditor.SourceSelectionStart;
         int length = DraftEditor.SourceSelectionLength;
         DraftEditor.SetSourceSelection(paragraph.Start, 0);
-        editor.ScrollToCaret();
+        DraftEditor.ScrollToCaret();
+        DraftEditor.RevealWritingCaret();
         Point viewport = DraftEditor.GetViewport();
         DraftEditor.SetSourceSelection(start, length);
         DraftEditor.RestoreViewport(viewport);
@@ -888,6 +926,62 @@ public sealed partial class TypingWindow
         RequestDraftReview((item.Start, item.Length));
     }
 
+    private static void Require(bool condition, string error)
+    {
+        if (!condition) throw new InvalidOperationException(error);
+    }
+
+    // Called only in a fresh --smoke profile. The next engine instance uses these invented codes.
+    internal static void VerifyPrivateShapeTable(RimeLab lab, Action<string> report)
+    {
+        Require(!lab.HasShapeTable && lab.ShapeTableCount == 0, "全新用户配置意外加载了形码表");
+        foreach (var (scheme, name) in RimeLab.InputSchemes)
+        {
+            Require(lab.SelectInputScheme(scheme), "无形码表时无法切换输入方案 · " + name);
+            lab.SetDraftInputOptions(true, true, true, RimeLab.DefaultToneTriggers,
+                RimeLab.AuxiliaryShapeTrigger(scheme).ToString(), RimeLab.DefaultInlineAuxiliaryTrigger);
+            Require(!lab.AuxiliaryShapeEnabled && !lab.InlineAuxiliaryShapeEnabled, "无表时启用了形码 · " + name);
+            Require(lab.Press('w') && lab.Press('o') && lab.Candidates().Length > 0, "无表时无法输入拼音 · " + name);
+            if (scheme == RimeLab.XiaoheSchema)
+            {
+                string first = lab.Candidates()[lab.HighlightedIndex()];
+                Require(lab.Press(';') && lab.TakeCommit() == first + "；" && lab.Input().Length == 0,
+                    "无表时分号未作为标点上屏");
+                Require(lab.Press('w') && lab.Press('o') && lab.Press('/') && lab.Candidates().Contains("/"),
+                    "无表时斜杠未提供标点候选");
+            }
+            lab.Clear();
+            lab.TakeCommit();
+        }
+        report("个人形码表为空时所有拼音方案可用，分号与斜杠不触发形码");
+
+        string file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, "# 自定义测试编码\n\n码=qa\n网=qb\n这=qc\n着=qd\n者=qe\n遮=qf\n明=qg\n", Encoding.UTF8);
+            byte[] fixture = RimeLab.ParseShapeTable(file, out int count);
+            Require(count == 7, "形码表未正确识别注释、空行或有效单字");
+            lab.SaveShapeTable(fixture);
+            Require(lab.ShapeTableCount == count && lab.ShapeTableRestartRequired, "导入形码表后未记录待生效状态");
+            foreach (string invalid in new[] { "# 无有效记录", "网=zz\n码=1a", "两个=aa" })
+            {
+                File.WriteAllText(file, invalid);
+                try { RimeLab.ParseShapeTable(file, out _); }
+                catch (InvalidOperationException) { continue; }
+                throw new InvalidOperationException("错误形码表通过了导入检查");
+            }
+            Require(lab.ShapeTableCount == count, "无效导入覆盖了原形码表");
+            File.WriteAllText(file, "网=zz\n");
+            lab.SaveShapeTable(RimeLab.ParseShapeTable(file, out _));
+            Require(lab.ShapeTableCount == 1, "更换形码表时残留旧条目");
+            lab.SaveShapeTable(Array.Empty<byte>());
+            Require(lab.ShapeTableCount == 0 && !lab.ShapeTableRestartRequired, "移除形码表后未恢复空表状态");
+            lab.SaveShapeTable(fixture);
+        }
+        finally { File.Delete(file); }
+        report("私人形码表支持导入、更换和移除，错误数据被拒绝");
+    }
+
     public async void RunDraftSmoke(Action<string> report, Action<bool> done)
     {
         bool previousAutoSave = DraftAutoSaveEnabled;
@@ -905,6 +999,8 @@ public sealed partial class TypingWindow
         };
         try
         {
+            Require(lab.HasShapeTable && !lab.ShapeTableRestartRequired && lab.AuxiliaryShapeCode("码") == "qa",
+                "重启后未加载用户导入的形码表");
             Require(keyboardCaptured, "无法读取验收窗口的键盘状态");
             byte[] testKeyboard = (byte[])originalKeyboard.Clone();
             // The smoke test supplies its own input events. Start with no keys or mouse buttons held.
@@ -958,16 +1054,14 @@ public sealed partial class TypingWindow
                 DraftEditor.SourceSelectionStart == copyCaret && draft.Selected.Count == 2,
                 "多选段落时 Ctrl+Shift+C 没有复制当前段，或改变了光标和标记");
             Require(!TryDraftShortcut(Keys.Shift | Keys.Space), "Shift+空格仍被用于复制");
-            string copied = clipboard;
+            clipboard = null;
             foreach (char key in "wo") Require(DispatchEditorCharacter(key), "复制键冲突检查的双拼输入失败");
-            bool chaifen = lab.GetOption("chaifen");
-            Require(TryDraftShortcut(Keys.Control | Keys.Shift | Keys.C) && lab.GetOption("chaifen") != chaifen &&
-                lab.Input() == "wo" && clipboard == copied, "候选期间复制键没有交还小鹤拆字");
-            TryDraftShortcut(Keys.Control | Keys.Shift | Keys.C);
-            Require(lab.GetOption("chaifen") == chaifen, "未恢复拆字显示状态");
+            Require(TryDraftShortcut(Keys.Control | Keys.Shift | Keys.C) && clipboard == currentParagraph &&
+                lab.Input() == "wo" && DraftEditor.SourceSelectionStart == copyCaret && draft.Selected.Count == 2,
+                "候选期间复制当前段失败，或改变了组字、光标和段落选择");
             SendNavigation(EscapeKey);
             draft.Selected.Clear();
-            report("顶部按钮复制已选段落 · Ctrl+Shift+C 复制光标所在段 · 候选期间保留小鹤拆字");
+            report("顶部按钮复制已选段落 · Ctrl+Shift+C 复制光标所在段并保留当前组字");
 
             VerifyDraftLineBreaks(true);
             VerifyDraftLineBreaks(false);
@@ -1007,7 +1101,7 @@ public sealed partial class TypingWindow
             VerifyDraftNavigation(Require);
             draftChrome.VerifyRightOverview(Require);
             report("预览导航保持浏览位置，只有正文实际滚动或光标换段时跟随");
-            report("右侧导航固定间距逐段定位 · 独立滚轮浏览可达文末");
+            report("右侧导航覆盖整篇 · 滚轮逐段预览 · 点击定位正文");
             report("目录默认收起 · 真实标题定位 · 正文查找与正反循环 · 宽窗口延伸至右侧");
             VerifyDraftZoom(Require);
             report("Ctrl+滚轮同步缩放正文、工具栏、标签页与底栏 · 连续滚轮合并重绘 · 80%–160% · 重开恢复缩放和目录比例");
@@ -1459,7 +1553,7 @@ public sealed partial class TypingWindow
                 "手选字的同音改法仍需确认");
 
             DraftEditor.DocumentText = "";
-            foreach (char key in "xkma9;um1") Require(DispatchEditorCharacter(key), "数字选词或形码未被处理");
+            foreach (char key in "xkma9;qa1") Require(DispatchEditorCharacter(key), "数字选词或形码未被处理");
             Require(draft.Text == "形码", "数字选词未正常上屏 · " + draft.Text);
             InsertCommit("。");
             TryDraftShortcut(Keys.F8);
@@ -2149,7 +2243,7 @@ public sealed partial class TypingWindow
             await WaitUntil(() => !draftReviewMarkers.Any(marker => marker.Visible && marker.Item == item));
 
             DraftEditor.SetSourceSelection(DraftEditor.TextLength, 0);
-            DraftEditor.ScrollToCaret();
+            DraftEditor.ScrollWritingViewport(DraftEditor.WritingScrollMaximum);
             QueueDraftChrome();
             await WaitUntil(() => draftReviewMarkers.Any(marker => marker.Visible && marker.Item == item));
             var marker = draftReviewMarkers.Single(control => control.Visible && control.Item == item);
@@ -2423,8 +2517,8 @@ public sealed partial class TypingWindow
             foreach (char key in "vu8yi") Require(DispatchEditorCharacter(key), "逐一的声调键未被处理");
             Require(lab.Input() == "vu8yi" && CurrentCandidate() == "逐一", "数字 8 未固定逐一的读音");
             DispatchEditorCharacter(',');
-            foreach (char key in "xkma9;um") Require(DispatchEditorCharacter(key), "形码的声调或分号形码未被处理");
-            Require(lab.Input() == "xkma9;um" && CurrentCandidate() == "形码", "声调与分号形码未能同时生效");
+            foreach (char key in "xkma9;qa") Require(DispatchEditorCharacter(key), "形码的声调或分号形码未被处理");
+            Require(lab.Input() == "xkma9;qa" && CurrentCandidate() == "形码", "声调与分号形码未能同时生效");
             DispatchEditorCharacter('.');
             Require(draft.Text == "逐一，形码。" && !DispatchEditorCharacter('7') && lab.Input().Length == 0,
                 "声调结果未随标点上屏，或空闲数字被拦截 · " + draft.Text);
@@ -2439,18 +2533,18 @@ public sealed partial class TypingWindow
 
         void VerifyDraftInlineAuxiliary()
         {
-            foreach (string spelling in new[] { "wh9/kx", "wh/kx9", "wh/k9x" })
+            foreach (string spelling in new[] { "wh9/qb", "wh/qb9", "wh/q9b" })
             {
                 DraftEditor.DocumentText = "";
                 foreach (char key in spelling) Require(DispatchEditorCharacter(key), "间接辅未接收按键 · " + spelling);
-                Require(lab.Input() == "wh9/kx" && CurrentCandidate() == "网" && draft.Text.Length == 0,
+                Require(lab.Input() == "wh9/qb" && CurrentCandidate() == "网" && draft.Text.Length == 0,
                     "声调位置改变了间接辅的结果 · " + spelling + " · " + lab.Input() + " · " + CurrentCandidate());
                 Require(DispatchEditorCharacter(' ') && draft.Text == "网" && lab.Input().Length == 0,
                     "间接辅空格上屏后仍有残留 · " + spelling + " · " + draft.Text);
             }
 
             DraftEditor.DocumentText = "";
-            foreach (char key in "wh9/kxlowfti") Require(DispatchEditorCharacter(key), "间接辅后不能继续输入拼音");
+            foreach (char key in "wh9/qblowfti") Require(DispatchEditorCharacter(key), "间接辅后不能继续输入拼音");
             string sentence = CurrentCandidate();
             Require(draft.Text.Length == 0 && sentence?.StartsWith("网", StringComparison.Ordinal) == true &&
                 sentence.EnumerateRunes().Count() == 4, "间接辅导致整句候选截断 · " + sentence);
@@ -2467,11 +2561,6 @@ public sealed partial class TypingWindow
             int secondLine = DraftEditor.GetPositionFromSourceIndex(draft.Text.IndexOf('\n') + 1).Y;
             int nextParagraph = DraftEditor.GetPositionFromSourceIndex(draft.Paragraphs[1].Start).Y;
             return (secondLine - first, nextParagraph - secondLine);
-        }
-
-        static void Require(bool condition, string error)
-        {
-            if (!condition) throw new InvalidOperationException(error);
         }
 
         static async Task WaitUntil(Func<bool> condition)

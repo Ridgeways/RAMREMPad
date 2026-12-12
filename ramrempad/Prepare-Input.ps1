@@ -27,12 +27,11 @@ $mintFiles = @(
     'dicts/rime_mint.ext.dict.yaml', 'dicts/other_kaomoji.dict.yaml', 'dicts/rime_ice.others.dict.yaml',
     'dicts/rime_ice.en.dict.yaml', 'dicts/rime_ice.en_ext.dict.yaml', 'dicts/rime_ice.cn_en_flypy.txt',
     'dicts/wubi98_base.dict.yaml',
-    'lua/auxCode_filter.lua', 'lua/aux_code/flypy_full.txt', 'lua/autocap_filter.lua',
+    'lua/auxCode_filter.lua', 'lua/autocap_filter.lua',
     'lua/chineseLunarCalendar_translator.lua', 'lua/codeLengthLimit_processor.lua', 'lua/corrector_filter.lua',
     'lua/force_gc.lua', 'lua/mint_calculator_translator.lua', 'lua/number_translator.lua',
     'lua/reduce_english_filter.lua', 'lua/select_character.lua', 'lua/shijian.lua', 'lua/super_preedit.lua',
-    'opencc/emoji.json', 'opencc/emoji.txt', 'opencc/spoken.txt', 'opencc/others.txt',
-    'opencc/fly_Chaifen.json', 'opencc/fly_Chaifen.txt'
+    'opencc/emoji.json', 'opencc/emoji.txt', 'opencc/spoken.txt', 'opencc/others.txt'
 )
 $sharedFiles = @(
     'essay.txt', 'key_bindings.yaml', 'punctuation.yaml', 'opencc/s2t.json',
@@ -119,6 +118,16 @@ try {
         Copy-Item -LiteralPath (Join-Path $extracted "data/$file") -Destination $destination
     }
 
+    # OpenCC 1.4 requires an explicit match policy for grouped dictionaries. Older configs already use short_circuit by default.
+    foreach ($path in (Join-Path $shared 'opencc/s2t.json'), (Join-Path $user 'opencc/emoji.json')) {
+        $config = [IO.File]::ReadAllText($path) | ConvertFrom-Json -AsHashtable
+        $group = $config.conversion_chain[0].dict
+        if ($group.type -eq 'group' -and !$group.Contains('match_policy')) {
+            $group['match_policy'] = 'short_circuit'
+            [IO.File]::WriteAllText($path, ($config | ConvertTo-Json -Depth 20) + "`n")
+        }
+    }
+
     $dictionaryPath = Join-Path $user 'rime_mint.dict.yaml'
     $dictionary = [regex]::Replace([IO.File]::ReadAllText($dictionaryPath),
         '(?m)^[ \t]+- dicts/custom_simple\b[^\r\n]*\r?\n', '')
@@ -155,6 +164,7 @@ patch:
   "reverse_lookup/prism": double_pinyin_flypy
 '@
     Enable-WeaselTone (Join-Path $user 'double_pinyin_flypy.schema.yaml')
+    Set-WeaselOptionalAuxiliaryFilter (Join-Path $user 'lua/auxCode_filter.lua')
     Copy-Item -LiteralPath (Join-Path $lab 'xiaohe_tone.lua') -Destination (Join-Path $user 'lua')
     Copy-Item -LiteralPath (Join-Path $lab 'xiaohe_inline_aux.lua') -Destination (Join-Path $user 'lua')
     Copy-Item -LiteralPath (Join-Path $lab 'ramrempad_learning.lua') -Destination (Join-Path $user 'lua')

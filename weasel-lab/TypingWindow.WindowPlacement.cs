@@ -11,6 +11,11 @@ public sealed partial class TypingWindow
     private DraftWindowPlacement savedDraftWindowPlacement;
     private bool draftWindowPlacementInitialized;
 
+    internal void RestoreDraftWindowIfMinimized()
+    {
+        if (WindowState == FormWindowState.Minimized) SendDraftSystemCommand(SystemRestore);
+    }
+
     private void ApplyDraftWindowPlacement()
     {
         bool maximize = draftWindowPlacement?.Maximized == true;

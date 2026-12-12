@@ -688,7 +688,7 @@ public sealed partial class TypingWindow
             Cursor = Cursors.Hand
         };
         var editLauncher = Button("选择程序…", DraftSettingsButtonStyle.Outline, 111, 30, cloud: false);
-        using var launchTip = new ToolTip();
+        using var launchTip = new DraftToolTip();
         launchOptions.Controls.Add(manageLauncher);
         launchOptions.Controls.Add(editLauncher);
         FullRow(connectionPage, launchOptions, 6);

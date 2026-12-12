@@ -262,7 +262,11 @@ public sealed class RimeLab : IDisposable
     private static IntPtr libraryHandle;
     private static string libraryFingerprint;
     private readonly GetInput getInput;
-    private readonly Lazy<Dictionary<string, string>> auxiliaryShapeCodes;
+    private readonly Dictionary<string, string> auxiliaryShapeCodes;
+    private readonly string shapeTablePath;
+    internal bool HasShapeTable => auxiliaryShapeCodes.Count != 0;
+    internal int ShapeTableCount { get; private set; }
+    internal bool ShapeTableRestartRequired { get; private set; }
     private readonly HashSet<string> availableSchemes = new() { XiaoheSchema };
     private readonly Dictionary<(string Scheme, string Input), string> cloudReadings = new();
     private UIntPtr session;
@@ -276,8 +280,11 @@ public sealed class RimeLab : IDisposable
     internal RimeLab(string libraryPath, string shared, string user, string staging, string logs, bool deploy,
         string prebuilt, IEnumerable<string> additionalSchemas)
     {
-        auxiliaryShapeCodes = new Lazy<Dictionary<string, string>>(
-            () => ReadAuxiliaryShapeCodes(Path.Combine(user, "lua", "aux_code", "flypy_full.txt")));
+        shapeTablePath = Path.Combine(user, "lua", "aux_code", "flypy_full.txt");
+        CheckShapeTablePaths();
+        ApplyPendingShapeTable();
+        auxiliaryShapeCodes = ReadAuxiliaryShapeCodes(shapeTablePath);
+        ShapeTableCount = auxiliaryShapeCodes.Count;
         if (libraryHandle == IntPtr.Zero)
         {
             using var library = File.OpenRead(libraryPath);
@@ -368,6 +375,7 @@ public sealed class RimeLab : IDisposable
         session = RimeCreateSession();
         if (session == UIntPtr.Zero || RimeSelectSchema(session, CurrentInputScheme) == 0)
             throw new InvalidOperationException("无法启动已选择的 Rime 输入方案。");
+        DisableMissingShapeTable();
     }
 
     internal bool SelectInputScheme(string id)
@@ -379,7 +387,15 @@ public sealed class RimeLab : IDisposable
         if (RimeSelectSchema(session, id) == 0) return false;
         CurrentInputScheme = id;
         for (int i = 0; i < sharedOptions.Length; i++) SetOption(sharedOptions[i], options[i]);
+        DisableMissingShapeTable();
         return true;
+    }
+
+    private void DisableMissingShapeTable()
+    {
+        if (HasShapeTable) return;
+        SetOption("ramrempad_no_shape_codes", true);
+        SetOption("ramrempad_no_inline_aux", true);
     }
 
     public sealed class ReplayResult
@@ -509,8 +525,8 @@ public sealed class RimeLab : IDisposable
     {
         // Negative options keep the standalone schemas' existing defaults.
         SetOption("ramrempad_no_tone_keys", !toneKeys);
-        SetOption("ramrempad_no_shape_codes", !shapeCodes);
-        SetOption("ramrempad_no_inline_aux", !inlineShapeCodes);
+        SetOption("ramrempad_no_shape_codes", !HasShapeTable || !shapeCodes);
+        SetOption("ramrempad_no_inline_aux", !HasShapeTable || !inlineShapeCodes);
         RimeSetProperty(session, "ramrempad_tone_triggers", toneTriggers);
         RimeSetProperty(session, "ramrempad_rear_aux_trigger", rearShapeTrigger);
         RimeSetProperty(session, "ramrempad_inline_aux_trigger", inlineShapeTrigger);
@@ -522,7 +538,7 @@ public sealed class RimeLab : IDisposable
     internal string AuxiliaryShapeCode(string candidate) =>
         !string.IsNullOrEmpty(candidate) && Rune.TryGetRuneAt(candidate, 0, out Rune character) &&
         character.Utf16SequenceLength == candidate.Length
-            ? auxiliaryShapeCodes.Value.GetValueOrDefault(candidate) : null;
+            ? auxiliaryShapeCodes.GetValueOrDefault(candidate) : null;
 
     internal bool MatchesInlineAuxiliary(string keys, string candidate)
     {
@@ -554,25 +570,112 @@ public sealed class RimeLab : IDisposable
     private static bool IsPhoneticCandidateLetter(Rune character) =>
         character.Value == 0x3007 || Rune.GetUnicodeCategory(character) == UnicodeCategory.OtherLetter;
 
+    private void CheckShapeTablePaths()
+    {
+        string directory = Path.GetDirectoryName(shapeTablePath);
+        foreach (string path in new[] { Path.GetDirectoryName(directory), directory, shapeTablePath, shapeTablePath + ".pending" })
+        {
+            try
+            {
+                if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("形码表不能使用重定向路径。");
+            }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+        }
+    }
+
+    // Both Lua filters cache data. Activate a saved edit only when the next engine opens
+    // so every consumer uses the same table for the entire session.
+    private void ApplyPendingShapeTable()
+    {
+        string pending = shapeTablePath + ".pending";
+        if (!File.Exists(pending)) return;
+        if (new FileInfo(pending).Length == 0)
+        {
+            File.Delete(shapeTablePath);
+            File.Delete(pending);
+        }
+        else File.Move(pending, shapeTablePath, true);
+    }
+
+    internal static byte[] ParseShapeTable(string path, out int count)
+    {
+        using var input = File.OpenRead(path);
+        if (input.Length > 8 * 1024 * 1024) throw new InvalidOperationException("形码表不能超过 8 MB。");
+        var data = new byte[(int)input.Length];
+        input.ReadExactly(data);
+        var codes = DecodeShapeTable(data, strict: true);
+        count = codes.Count;
+        var text = new StringBuilder();
+        foreach (var (glyph, values) in codes)
+            foreach (string code in values.Split(','))
+                text.Append(glyph).Append('=').Append(code).Append('\n');
+        return Encoding.UTF8.GetBytes(text.ToString());
+    }
+
+    internal void SaveShapeTable(byte[] data)
+    {
+        int count = data.Length == 0 ? 0 : DecodeShapeTable(data, strict: true).Count;
+        CheckShapeTablePaths();
+        string pending = shapeTablePath + ".pending";
+        bool changed = data.Length == 0 ? File.Exists(shapeTablePath) :
+            !File.Exists(shapeTablePath) || !data.AsSpan().SequenceEqual(File.ReadAllBytes(shapeTablePath));
+        if (changed)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(shapeTablePath));
+            string temporary = pending + "." + Guid.NewGuid().ToString("N");
+            try
+            {
+                using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    stream.Write(data);
+                File.Move(temporary, pending, true);
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        }
+        else if (File.Exists(pending)) File.Delete(pending);
+        ShapeTableCount = count;
+        ShapeTableRestartRequired = changed;
+    }
+
     private static Dictionary<string, string> ReadAuxiliaryShapeCodes(string path)
     {
-        var codes = new Dictionary<string, string>(StringComparer.Ordinal);
         try
         {
-            foreach (string line in File.ReadLines(path, Encoding.UTF8))
-            {
-                int separator = line.IndexOf('=');
-                if (separator <= 0 || !Rune.TryGetRuneAt(line, 0, out Rune character) ||
-                    character.Utf16SequenceLength != separator) continue;
-                string code = line[(separator + 1)..].Trim();
-                if (code.Length == 0 || !code.All(char.IsAsciiLetterLower)) continue;
-                string text = line[..separator];
-                if (!codes.TryGetValue(text, out string previous)) codes.Add(text, code);
-                else if (!previous.Split(',').Contains(code, StringComparer.Ordinal)) codes[text] = previous + "," + code;
-            }
+            if (File.Exists(path)) return DecodeShapeTable(File.ReadAllBytes(path), strict: false);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+        return new Dictionary<string, string>(StringComparer.Ordinal);
+    }
+
+    private static Dictionary<string, string> DecodeShapeTable(byte[] data, bool strict)
+    {
+        var codes = new Dictionary<string, string>(StringComparer.Ordinal);
+        string content;
+        try { content = new UTF8Encoding(false, strict).GetString(data); }
+        catch (DecoderFallbackException) { throw new InvalidOperationException("请使用 UTF-8 编码的形码表。"); }
+        using var reader = new StringReader(content.TrimStart('\uFEFF'));
+        int number = 0;
+        while (reader.ReadLine() is { } raw)
+        {
+            number++;
+            string line = raw.Trim();
+            if (line.Length == 0 || line.StartsWith('#')) continue;
+            int separator = line.IndexOf('=');
+            string text = separator > 0 ? line[..separator].Trim() : "";
+            string code = line[(separator + 1)..].Trim();
+            if (text.Length == 0 || !Rune.TryGetRuneAt(text, 0, out Rune character) ||
+                character.Utf16SequenceLength != text.Length || !IsPhoneticCandidateLetter(character) ||
+                code.Length != 2 || !code.All(char.IsAsciiLetterLower))
+            {
+                if (strict) throw new InvalidOperationException($"形码表第 {number} 行格式有误。每行填写一个汉字、等号和两个小写英文字母。");
+                continue;
+            }
+            if (!codes.TryGetValue(text, out string previous)) codes.Add(text, code);
+            else if (!previous.Split(',').Contains(code, StringComparer.Ordinal)) codes[text] = previous + "," + code;
+        }
+        if (strict && codes.Count == 0) throw new InvalidOperationException("形码表中没有可用的编码。");
         return codes;
     }
 

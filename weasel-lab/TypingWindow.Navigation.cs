@@ -169,7 +169,7 @@ public sealed partial class TypingWindow
     {
         if (draftNavigation == null) return;
         DraftPalette palette = DraftPalette.Current;
-        draftNavigation.BackColor = draftNavigationList.BackColor = palette.Chrome;
+        draftNavigation.BackColor = draftNavigationList.BackColor = palette.Sidebar;
         draftSearch.BackColor = palette.Paper;
         draftNavigationList.ForeColor = draftSearch.ForeColor = palette.Ink;
         draftNavigationStatus.ForeColor = draftSearchHint.ForeColor = palette.SecondaryInk;

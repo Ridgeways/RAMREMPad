@@ -43,10 +43,11 @@ public sealed partial class TypingWindow
 
     private void InitializeDraftTabs()
     {
-        draftTabsStrip = new Panel { BackColor = TrialDocumentEditor.Chrome, Margin = Padding.Empty };
+        Color background = DraftPalette.Current.TabStrip;
+        draftTabsStrip = new Panel { BackColor = background, Margin = Padding.Empty };
         draftTabsFlow = new FlowLayoutPanel
         {
-            AutoScroll = true, WrapContents = false, BackColor = TrialDocumentEditor.Chrome,
+            AutoScroll = true, WrapContents = false, BackColor = background,
             Margin = Padding.Empty, AccessibleName = "文档标签页"
         };
         addDraftTab = DraftCommand("＋", "新建标签页（Ctrl+T）");
@@ -156,7 +157,7 @@ public sealed partial class TypingWindow
 
     private void AddDraftTabButton(DraftTab tab)
     {
-        tab.View = new Panel { BackColor = TrialDocumentEditor.Chrome, Cursor = Cursors.Hand };
+        tab.View = new Panel { BackColor = DraftPalette.Current.TabStrip, Cursor = Cursors.Hand };
         tab.SelectButton = DraftCommand("", tab.Name);
         tab.SelectButton.Dock = DockStyle.None;
         tab.CloseButton = DraftCommand("×", "关闭 " + tab.Name);
@@ -231,8 +232,9 @@ public sealed partial class TypingWindow
     private void ApplyDraftTabTheme()
     {
         if (draftTabsStrip == null) return;
-        draftTabsStrip.BackColor = draftTabsFlow.BackColor = TrialDocumentEditor.Chrome;
-        foreach (DraftTab tab in draftTabs) tab.View.BackColor = TrialDocumentEditor.Chrome;
+        Color background = DraftPalette.Current.TabStrip;
+        draftTabsStrip.BackColor = draftTabsFlow.BackColor = background;
+        foreach (DraftTab tab in draftTabs) tab.View.BackColor = background;
     }
 
     private bool TryDraftTabShortcut(Keys keys)

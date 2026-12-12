@@ -75,10 +75,10 @@ internal class DraftScrollBar : ScrollBar
         bool engaged = hovered || Capture;
         var palette = DraftPalette.Current;
         if (engaged && !highContrast)
-            DrawPill(Track, Scale(5), DraftPalette.Blend(BackColor, palette.LocalSignal, 0.15));
+            DrawPill(Track, Scale(7), DraftPalette.Blend(BackColor, palette.LocalSignal, 0.15));
         Color color = highContrast ? engaged ? SystemColors.Highlight : SystemColors.WindowText
             : DraftPalette.Blend(BackColor, palette.Accent, dragging ? 0.78 : engaged ? 0.59 : 0.34);
-        DrawPill(ThumbBounds, Scale(engaged || highContrast ? 5 : 3), color);
+        DrawPill(ThumbBounds, Scale(engaged || highContrast ? 7 : 5), color);
 
         void DrawPill(Rectangle bounds, int width, Color ink)
         {

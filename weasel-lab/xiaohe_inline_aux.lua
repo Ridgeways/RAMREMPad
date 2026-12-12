@@ -55,7 +55,6 @@ end
 local function load_shape_codes()
     local file_name = '/lua/aux_code/flypy_full.txt'
     local file = io.open(rime_api.get_user_data_dir() .. file_name, 'r')
-        or io.open(rime_api.get_shared_data_dir() .. file_name, 'r')
     local codes = {}
     if not file then return codes end
     for line in file:lines() do

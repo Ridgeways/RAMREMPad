@@ -6,6 +6,10 @@
 *.userdb.*
 *.userdb/
 *.custom.yaml
+flypy_full.txt*
+fly_Chaifen.*
+*.dpapi
+*.pending
 *.log
 *.pdb
 __pycache__/

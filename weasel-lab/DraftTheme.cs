@@ -13,11 +13,12 @@ internal sealed record DraftThemeSettings(string Preset = "default", string Back
     internal bool TryGetColors(out Color background, out Color text, out Color accent)
     {
         background = text = accent = Color.Empty;
+        // Keep the custom swatches available when switching between built-in themes.
         if (Preset == "custom")
             return TryParseColor(Background, out background) && TryParseColor(Text, out text) && TryParseColor(Accent, out accent);
         (background, text, accent) = Preset switch
         {
-            "default" => (Color.FromArgb(245, 246, 248), Color.FromArgb(41, 46, 54), RemBlue),
+            "default" => (Color.White, Color.FromArgb(32, 36, 42), RemBlue),
             "warm" => (Color.FromArgb(251, 246, 233), Color.FromArgb(58, 45, 36), RemBlue),
             "dark" => (Color.FromArgb(29, 34, 42), Color.FromArgb(232, 237, 243), RemBlue),
             _ => (Color.Empty, Color.Empty, Color.Empty)
@@ -49,6 +50,8 @@ internal sealed class DraftPalette
     internal Color SourcePaper { get; }
     internal Color SourceInk { get; }
     internal Color Chrome { get; }
+    internal Color TabStrip { get; }
+    internal Color Sidebar { get; }
     internal Color Rule { get; }
     internal Color Hover { get; }
     internal Color Selected { get; }
@@ -88,35 +91,37 @@ internal sealed class DraftPalette
         LocalSignal = accent;
         Selected = Blend(paper, LocalSignal, IsDark ? 0.23 : 0.30);
         Accent = ReadableAccent(LocalSignal, Paper, Selected);
-        Chrome = standard ? Rgb(237, 240, 244) : Blend(paper, ink, IsDark ? 0.045 : 0.035);
-        SourcePaper = standard ? Rgb(242, 245, 248) : Blend(paper, accent, 0.07);
-        SourceInk = standard ? Rgb(61, 71, 84) : Readable(Blend(ink, accent, 0.2), SourcePaper, 4.5);
-        SecondaryInk = standard ? Rgb(90, 100, 114) : Readable(Blend(ink, paper, IsDark ? 0.22 : 0.31), Chrome, 4.5);
-        Rule = standard ? Rgb(219, 225, 233) : Blend(Chrome, ink, IsDark ? 0.14 : 0.12);
+        Chrome = standard ? Rgb(250, 251, 252) : Blend(paper, ink, IsDark ? 0.045 : 0.035);
+        TabStrip = standard ? Rgb(243, 245, 248) : Chrome;
+        Sidebar = standard ? Rgb(247, 248, 250) : Chrome;
+        SourcePaper = standard ? Rgb(252, 252, 253) : Blend(paper, accent, 0.07);
+        SourceInk = standard ? Rgb(56, 62, 70) : Readable(Blend(ink, accent, 0.2), SourcePaper, 4.5);
+        SecondaryInk = standard ? Rgb(86, 94, 103) : Readable(Blend(ink, paper, IsDark ? 0.22 : 0.31), Chrome, 4.5);
+        Rule = standard ? Rgb(224, 228, 233) : Blend(Chrome, ink, IsDark ? 0.14 : 0.12);
         Hover = Blend(paper, LocalSignal, IsDark ? 0.15 : 0.17);
         Segment = Blend(Chrome, LocalSignal, 0.08);
-        ToggleOff = standard ? Rgb(209, 218, 229) : Blend(Chrome, ink, IsDark ? 0.23 : 0.18);
+        ToggleOff = standard ? Rgb(212, 217, 224) : Blend(Chrome, ink, IsDark ? 0.23 : 0.18);
         OnLocalSignal = Opposite(LocalSignal);
-        Border = standard ? Rgb(206, 216, 229) : Blend(Chrome, ink, IsDark ? 0.26 : 0.23);
-        PopupPaper = standard ? Rgb(248, 249, 252) : Blend(paper, ink, 0.025);
-        PopupEdge = standard ? Rgb(220, 226, 235) : Border;
-        CandidateBorder = standard ? Rgb(201, 212, 226) : Border;
+        Border = standard ? Rgb(210, 216, 224) : Blend(Chrome, ink, IsDark ? 0.26 : 0.23);
+        PopupPaper = standard ? Color.White : Blend(paper, ink, 0.025);
+        PopupEdge = standard ? Rgb(214, 219, 226) : Border;
+        CandidateBorder = standard ? Rgb(205, 213, 223) : Border;
         CandidateSelected = Selected;
         CandidateInk = Readable(Accent, CandidateSelected, 4.5);
-        StylePaper = standard ? Rgb(239, 243, 248) : Blend(PopupPaper, Accent, 0.08);
+        StylePaper = standard ? Rgb(244, 246, 248) : Blend(PopupPaper, Accent, 0.08);
         CodePaper = Blend(Paper, Ink, IsDark ? 0.14 : 0.065);
         CodeInk = Readable(Blend(Ink, Paper, IsDark ? 0.12 : 0.22), CodePaper, 4.5);
         CodeBlockPaper = Blend(Paper, Ink, IsDark ? 0.10 : 0.045);
-        QuoteInk = standard ? Rgb(85, 99, 116) : SecondaryInk;
+        QuoteInk = standard ? Rgb(85, 96, 108) : SecondaryInk;
         LinkInk = Accent;
-        Highlight = standard ? Rgb(232, 225, 202) : Blend(Paper, Rgb(236, 184, 73), IsDark ? 0.25 : 0.32);
+        Highlight = standard ? Rgb(255, 241, 194) : Blend(Paper, Rgb(236, 184, 73), IsDark ? 0.25 : 0.32);
         CloudPaper = Blend(Neutral(PopupPaper), CloudSignal, IsDark ? 0.10 : 0.13);
         CloudSelected = Blend(Neutral(Paper), CloudSignal, IsDark ? 0.24 : 0.30);
         CloudAccent = ReadableAccent(CloudSignal, Chrome, CloudSelected);
         CloudBorder = Blend(CloudPaper, CloudAccent, 0.24);
         CopiedInk = Accent;
         CopiedPaper = Blend(Paper, LocalSignal, IsDark ? 0.17 : 0.22);
-        QuietIcon = standard ? Rgb(102, 117, 136) : SecondaryInk;
+        QuietIcon = standard ? Rgb(102, 113, 125) : SecondaryInk;
         NavigationMark = standard ? Rgb(157, 175, 197) : Blend(Paper, Accent, 0.60);
         DestructiveInk = standard ? Rgb(153, 56, 49) : Readable(IsDark ? Rgb(241, 158, 148) : Rgb(153, 56, 49), PopupPaper, 4.5);
     }

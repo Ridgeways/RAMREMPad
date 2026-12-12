@@ -8,7 +8,9 @@ public sealed partial class TypingWindow
 {
     private const int CaptionHitTestMessage = 0x0084;
     private const int CaptionTransparent = -1, CaptionClient = 1, CaptionDrag = 2, CaptionMinimize = 8, CaptionMaximize = 9, CaptionClose = 20;
-    private const int NativeCaptionStyle = 0x00C00000;
+    private const int ResizeTop = 12, ResizeTopLeft = 13, ResizeTopRight = 14;
+    private const int SystemCommandMessage = 0x0112;
+    private const int SystemMinimize = 0xF020, SystemMaximize = 0xF030, SystemRestore = 0xF120;
     private readonly bool useDraftTitleBar;
     private DraftTitleBar draftTitleBar;
     private RowStyle draftTitleRow;
@@ -29,6 +31,9 @@ public sealed partial class TypingWindow
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TrackMouseEvent(ref CaptionMouseTracking tracking);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out CaptionRectangle value, int size);
 
     [StructLayout(LayoutKind.Sequential)]
     private struct CaptionMouseTracking
@@ -63,17 +68,6 @@ public sealed partial class TypingWindow
         draftTitleBar.Invalidate(true);
     }
 
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var parameters = base.CreateParams;
-            // Keep the sizing frame but remove the native caption and its hidden hit targets.
-            if (useDraftTitleBar) parameters.Style &= ~NativeCaptionStyle;
-            return parameters;
-        }
-    }
-
     protected override void WndProc(ref Message message)
     {
         if (useDraftTitleBar && HandleDraftFrameMessage(ref message)) return;
@@ -84,7 +78,6 @@ public sealed partial class TypingWindow
     {
         const int getMinMaxInfo = 0x0024;
         const int calculateClient = 0x0083;
-        const int paintFrame = 0x0085, activateFrame = 0x0086;
         const int nonClientMove = 0x00A0, nonClientDown = 0x00A1, nonClientUp = 0x00A2;
         const int mouseMove = 0x0200, buttonUp = 0x0202, captureChanged = 0x0215, nonClientLeave = 0x02A2;
         if (message.Msg == getMinMaxInfo)
@@ -96,33 +89,30 @@ public sealed partial class TypingWindow
             MaximizedBounds = work;
             return false;
         }
-        if (message.Msg == calculateClient && message.LParam != IntPtr.Zero && IsZoomed(message.HWnd))
+        if (message.Msg == calculateClient && message.LParam != IntPtr.Zero && !IsIconic(message.HWnd))
         {
             var outer = Marshal.PtrToStructure<CaptionRectangle>(message.LParam);
-            // The custom caption fills the maximized frame without the normal resize border.
-            Rectangle work = Rectangle.Intersect(outer.Bounds, Screen.FromRectangle(outer.Bounds).WorkingArea);
-            if (work.Width <= 0 || work.Height <= 0) return false;
-            base.WndProc(ref message);
-            var client = new CaptionRectangle { Left = work.Left, Top = work.Top, Right = work.Right, Bottom = work.Bottom };
+            CaptionRectangle client;
+            if (IsZoomed(message.HWnd))
+            {
+                // The custom caption fills the maximized frame without the normal resize border.
+                Rectangle work = Rectangle.Intersect(outer.Bounds, Screen.FromRectangle(outer.Bounds).WorkingArea);
+                if (work.Width <= 0 || work.Height <= 0) return false;
+                base.WndProc(ref message);
+                client = new CaptionRectangle { Left = work.Left, Top = work.Top, Right = work.Right, Bottom = work.Bottom };
+            }
+            else
+            {
+                // Preserve the native side and bottom borders. Leaving any nonclient
+                // space above the custom caption exposes the native caption buttons.
+                base.WndProc(ref message);
+                client = Marshal.PtrToStructure<CaptionRectangle>(message.LParam);
+                client.Top = outer.Top;
+            }
             Marshal.StructureToPtr(client, message.LParam, false);
             message.Result = IntPtr.Zero;
             return true;
         }
-        if ((message.Msg == paintFrame || message.Msg == activateFrame) && !IsIconic(message.HWnd))
-        {
-            // DWM supplies the outer frame. Skip the legacy frame painter that can cover client edges.
-            if (message.Msg == activateFrame)
-            {
-                // Preserve normal activation handling while telling DefWindowProc to skip frame painting.
-                IntPtr activationTarget = message.LParam;
-                message.LParam = new IntPtr(-1);
-                base.WndProc(ref message);
-                message.LParam = activationTarget;
-            }
-            else message.Result = IntPtr.Zero;
-            return true;
-        }
-
         if (draftTitleBar?.IsHandleCreated != true || IsDisposed) return false;
 
         bool overMaximize = message.WParam == new IntPtr(CaptionMaximize);
@@ -130,6 +120,12 @@ public sealed partial class TypingWindow
         {
             case CaptionHitTestMessage:
                 Point screenPoint = CaptionMessagePoint(message.LParam);
+                int resize = TopResizeHit(screenPoint);
+                if (resize != 0)
+                {
+                    message.Result = new IntPtr(resize);
+                    return true;
+                }
                 if (!ClientRectangle.Contains(PointToClient(screenPoint))) return false;
                 Point titlePoint = draftTitleBar.PointToClient(screenPoint);
                 // Windows 11 requests its Snap Layout menu for the top-level HTMAXBUTTON hit.
@@ -176,9 +172,21 @@ public sealed partial class TypingWindow
     private bool IsMaximizeScreenPoint(Point point) => draftTitleBar?.IsHandleCreated == true &&
         draftTitleBar.IsMaximizePoint(draftTitleBar.PointToClient(point));
 
-    private bool PassMaximizeHitToWindow(ref Message message)
+    private int TopResizeHit(Point screenPoint)
     {
-        if (message.Msg != CaptionHitTestMessage || !IsMaximizeScreenPoint(CaptionMessagePoint(message.LParam))) return false;
+        Point point = PointToClient(screenPoint);
+        if (point.Y < 0 || point.Y >= LogicalToDeviceUnits(5) || IsZoomed(Handle)) return 0;
+        int corner = LogicalToDeviceUnits(12);
+        if (point.X < corner) return ResizeTopLeft;
+        if (point.X >= ClientSize.Width - corner) return ResizeTopRight;
+        return ResizeTop;
+    }
+
+    private bool PassFrameHitToWindow(ref Message message)
+    {
+        if (message.Msg != CaptionHitTestMessage) return false;
+        Point screen = CaptionMessagePoint(message.LParam);
+        if (TopResizeHit(screen) == 0 && !IsMaximizeScreenPoint(screen)) return false;
         message.Result = new IntPtr(CaptionTransparent);
         return true;
     }
@@ -194,10 +202,10 @@ public sealed partial class TypingWindow
         switch (button)
         {
             case CaptionMinimize:
-                WindowState = FormWindowState.Minimized;
+                SendDraftSystemCommand(SystemMinimize);
                 break;
             case CaptionMaximize:
-                WindowState = IsZoomed(Handle) ? FormWindowState.Normal : FormWindowState.Maximized;
+                SendDraftSystemCommand(IsZoomed(Handle) ? SystemRestore : SystemMaximize);
                 break;
             case CaptionClose:
                 Close();
@@ -205,21 +213,67 @@ public sealed partial class TypingWindow
         }
     }
 
+    private void SendDraftSystemCommand(int command) =>
+        SendDraftWindowMessage(Handle, SystemCommandMessage, new IntPtr(command), IntPtr.Zero);
+
     private void VerifyDraftMaximizedFrame(Action<bool, string> require)
     {
         Rectangle work = Screen.FromHandle(Handle).WorkingArea;
+        VerifyRestoredFrame();
         VerifyMaximizeHit();
-        RunDraftCaptionCommand(CaptionMaximize);
+        bool enabled = Enabled;
         try
         {
-            require(IsZoomed(Handle) && GetWindowRect(Handle, out var frame) && frame.Bounds == work,
-                "最大化窗口外框必须留出系统任务栏");
+            Enabled = true;
+            VerifyMinimize(false);
+            RunDraftCaptionCommand(CaptionMaximize);
+            // GetWindowRect includes Windows' invisible resize margins outside the work area.
+            const int extendedFrameBounds = 9;
+            int result = DwmGetWindowAttribute(Handle, extendedFrameBounds, out var visible, Marshal.SizeOf<CaptionRectangle>());
+            require(IsZoomed(Handle) && GetWindowRect(Handle, out var frame) && frame.Bounds.Contains(work) &&
+                (result < 0 || visible.Bounds == work), "最大化窗口外框必须留出系统任务栏");
             require(RectangleToScreen(ClientRectangle) == work &&
                 draftTitleBar.RectangleToScreen(draftTitleBar.ClientRectangle).Location == work.Location &&
                 draftTitleBar.Height > 0, "最大化后正文和标题栏未对齐工作区");
             VerifyMaximizeHit();
+            VerifyMinimize(true);
+            RunDraftCaptionCommand(CaptionMaximize);
+            require(!IsZoomed(Handle) && !IsIconic(Handle), "自定义标题栏未还原窗口");
+            VerifyRestoredFrame();
+            VerifyMaximizeHit();
         }
-        finally { WindowState = FormWindowState.Normal; }
+        finally
+        {
+            Enabled = enabled;
+            WindowState = FormWindowState.Normal;
+        }
+
+        void VerifyRestoredFrame()
+        {
+            Point top = draftTitleBar.PointToScreen(Point.Empty);
+            require(GetWindowRect(Handle, out var frame) && frame.Top == top.Y,
+                "自定义标题栏上方露出了系统标题栏");
+            require(TopResizeHit(top) == ResizeTopLeft &&
+                TopResizeHit(new Point(top.X + ClientSize.Width - 1, top.Y)) == ResizeTopRight &&
+                TopResizeHit(new Point(draftTitleBar.MaximizeScreenCenter.X, top.Y)) == ResizeTop,
+                "普通窗口的顶边或顶角无法调整大小");
+        }
+
+        void VerifyMinimize(bool maximized)
+        {
+            Button button = draftTitleBar.MinimizeButton;
+            // Reproduce the capture that is still held when a mouse click fires.
+            button.Capture = true;
+            try
+            {
+                require(button.Capture, "最小化按钮未能获得鼠标捕获");
+                button.PerformClick();
+                require(IsIconic(Handle) && !button.Capture, "点击最小化后窗口没有收起");
+            }
+            finally { if (button.Capture) button.Capture = false; }
+            RestoreDraftWindowIfMinimized();
+            require(!IsIconic(Handle) && IsZoomed(Handle) == maximized, "最小化后没有恢复原窗口状态");
+        }
 
         void VerifyMaximizeHit()
         {
@@ -236,7 +290,7 @@ public sealed partial class TypingWindow
     {
         protected override void WndProc(ref Message message)
         {
-            if (!owner.PassMaximizeHitToWindow(ref message)) base.WndProc(ref message);
+            if (!owner.PassFrameHitToWindow(ref message)) base.WndProc(ref message);
         }
     }
 
@@ -258,7 +312,13 @@ public sealed partial class TypingWindow
         private DraftCaptionButton AddButton(int command, string name)
         {
             var button = new DraftCaptionButton(owner, command) { AccessibleName = name };
-            button.Click += (_, _) => owner.RunDraftCaptionCommand(command);
+            button.Click += (_, _) =>
+            {
+                // WinForms raises Click before releasing the mouse. Windows ignores
+                // SC_MINIMIZE while a child button still owns that capture.
+                if (button.Capture) button.Capture = false;
+                owner.RunDraftCaptionCommand(command);
+            };
             Controls.Add(button);
             return button;
         }
@@ -268,13 +328,15 @@ public sealed partial class TypingWindow
 
         internal bool IsMaximizePoint(Point point) => maximize.Bounds.Contains(point);
 
+        internal Button MinimizeButton => minimize;
+
         internal Point MaximizeScreenCenter => maximize.PointToScreen(new Point(maximize.Width / 2, maximize.Height / 2));
 
         internal bool SetMaximizeHover(bool hovered) => maximize.SetHovered(hovered);
 
         protected override void WndProc(ref Message message)
         {
-            if (!owner.PassMaximizeHitToWindow(ref message)) base.WndProc(ref message);
+            if (!owner.PassFrameHitToWindow(ref message)) base.WndProc(ref message);
         }
 
         internal void UpdateMaximizeButton()
@@ -373,24 +435,23 @@ public sealed partial class TypingWindow
 
         protected override void WndProc(ref Message message)
         {
-            if (command != CaptionMaximize || !owner.PassMaximizeHitToWindow(ref message)) base.WndProc(ref message);
+            if (!owner.PassFrameHitToWindow(ref message)) base.WndProc(ref message);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics graphics = e.Graphics;
             var palette = DraftPalette.Current;
-            graphics.Clear(palette.Chrome);
+            bool close = command == CaptionClose;
+            Color background = palette.Chrome;
+            if (hovered)
+                background = close
+                    ? DraftPalette.Blend(palette.Chrome, palette.CloudSignal, palette.IsDark ? 0.38 : 0.70)
+                    : palette.Hover;
+            graphics.Clear(background);
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float unit = DeviceDpi / 96f * owner.DraftUiScale;
-            bool closeHover = hovered && command == CaptionClose;
-            if (hovered)
-            {
-                using var shape = DraftChromeShape(new RectangleF(unit, unit, Width - 2 * unit, Height - 2 * unit), 6 * unit);
-                using var fill = new SolidBrush(closeHover ? palette.DestructiveInk : palette.Hover);
-                graphics.FillPath(fill, shape);
-            }
-            using var pen = new Pen(closeHover ? DraftPalette.Opposite(palette.DestructiveInk) : palette.Ink, 1.15f * unit);
+            using var pen = new Pen(palette.Ink, (close ? 1.4f : 1.15f) * unit);
             float x = Width / 2f, y = Height / 2f, half = 4.5f * unit;
             switch (command)
             {

@@ -15,6 +15,7 @@ public sealed partial class TypingWindow
     private DraftCommandButton draftLanguageButton;
     private DraftModelSwitch draftCloudSwitch;
     private DraftCommandButton draftStatus;
+    private DraftCommandButton draftScrollToEnd;
     private TableLayoutPanel draftViewStrip;
     private TableLayoutPanel draftFooterBar;
     private Panel draftFooterRule;
@@ -74,14 +75,15 @@ public sealed partial class TypingWindow
         var footer = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = TrialDocumentEditor.Chrome };
         var bar = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, ColumnCount = 6, Padding = new Padding(12, 3, 12, 2), Margin = Padding.Empty
+            Dock = DockStyle.Fill, ColumnCount = 7, Padding = new Padding(12, 3, 6, 2), Margin = Padding.Empty
         };
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 53));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
+        bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
 
         draftLanguageButton = DraftCommand("中文", "切换中英文（单按 Shift）");
         draftLanguageButton.Margin = new Padding(0, 0, 5, 0);
@@ -121,13 +123,29 @@ public sealed partial class TypingWindow
         ApplyDraftCloudShortcuts(draftCloudReviewShortcut, draftCloudUndoShortcut, draftCloudApplyShortcut);
         bar.Controls.Add(draftCloudSwitch, 4, 0);
 
-        draftStatus = DraftCommand("详情", "改句详情", dropDown: true, quietCloud: true);
+        draftStatus = DraftCommand("详情", "改句详情", quietCloud: true);
+        draftStatus.AccessibleRole = AccessibleRole.ButtonDropDown;
         draftStatus.Click += (_, _) => ShowDraftReviewMenu();
         bar.Controls.Add(draftStatus, 5, 0);
+
+        draftScrollToEnd = new DraftCommandButton
+        {
+            IconKind = DraftCommandIcon.ScrollToEnd, AccessibleName = "到文末",
+            Dock = DockStyle.Fill, Margin = Padding.Empty, Visible = false
+        };
+        draftScrollToEnd.Click += (_, _) =>
+        {
+            TrialDocumentEditor document = DraftEditor;
+            document.Focus();
+            document.ScrollWritingViewport(document.WritingScrollMaximum);
+            UpdateDraftScrollToEnd();
+        };
+        bar.Controls.Add(draftScrollToEnd, 6, 0);
 
         draftFooterBar = bar;
         bar.SizeChanged += (_, _) => SizeDraftFooterContent();
         draftCharacterCount.TextChanged += (_, _) => SizeDraftFooterContent();
+        draftStatus.TextChanged += (_, _) => SizeDraftFooterContent();
         footer.Controls.Add(bar);
         draftFooterRule = new Panel { Dock = DockStyle.Top, Height = 1, BackColor = TrialDocumentEditor.Rule };
         footer.Controls.Add(draftFooterRule);
@@ -146,12 +164,12 @@ public sealed partial class TypingWindow
         draftChrome.ViewCommandsHost.Padding = new Padding(Px(2), Px(7), Px(14), Px(7));
         draftViewStrip.Padding = new Padding(Px(2));
         draftFooterRow.Height = Px(34);
-        draftFooterBar.Padding = new Padding(Px(12), Px(3), Px(12), Px(2));
+        draftFooterBar.Padding = new Padding(Px(12), Px(3), Px(6), Px(2));
         draftFooterBar.ColumnStyles[0].Width = Px(55);
-        draftFooterBar.ColumnStyles[5].Width = Px(96);
         draftLanguageButton.Margin = new Padding(0, 0, Px(5), 0);
         enableModel.Margin = new Padding(Px(3), 0, Px(12), 0);
         draftCloudSwitch.Margin = new Padding(Px(3), 0, Px(2), 0);
+        draftScrollToEnd.Margin = new Padding(Px(4), 0, 0, 0);
         draftCharacterCount.Margin = new Padding(Px(6), 0, Px(6), 0);
         status.Margin = new Padding(Px(4), 0, Px(12), 0);
         SizeDraftFooterContent();
@@ -160,8 +178,12 @@ public sealed partial class TypingWindow
     private void SizeDraftFooterContent()
     {
         if (draftFooterBar == null || draftFooterBar.ClientSize.Width <= 0) return;
+        int details = Math.Min(Measure(draftStatus.Text) + DraftPopupPixels(12), DraftPopupPixels(96));
+        int navigation = draftScrollToEnd.Visible ? DraftPopupPixels(30) + draftScrollToEnd.Margin.Left : 0;
+        draftFooterBar.ColumnStyles[5].Width = details;
+        draftFooterBar.ColumnStyles[6].Width = navigation;
         int free = draftFooterBar.ClientSize.Width - draftFooterBar.Padding.Horizontal -
-            (int)Math.Ceiling(draftFooterBar.ColumnStyles[0].Width + draftFooterBar.ColumnStyles[5].Width) -
+            (int)draftFooterBar.ColumnStyles[0].Width - details - navigation -
             enableModel.Margin.Horizontal - draftCloudSwitch.Margin.Horizontal;
         int count = draftCharacterCount.GetPreferredSize(Size.Empty).Width + draftCharacterCount.Margin.Horizontal;
         int switches = DraftPopupPixels(64);
@@ -176,6 +198,18 @@ public sealed partial class TypingWindow
         draftCharacterCount.Visible = free >= switches + Measure(local) + Measure(cloud) + count + localNoticeRoom;
 
         int Measure(string text) => TextRenderer.MeasureText(text, Font).Width;
+    }
+
+    private void UpdateDraftScrollToEnd()
+    {
+        if (draftScrollToEnd == null) return;
+        TrialDocumentEditor document = DraftEditor;
+        Size viewport = document.ClientSize;
+        bool show = viewport.Width > 0 && viewport.Height > 0 &&
+            document.WritingScrollMaximum - document.GetViewport().Y > viewport.Height;
+        if (draftScrollToEnd.Visible == show) return;
+        draftScrollToEnd.Visible = show;
+        SizeDraftFooterContent();
     }
 
     private DraftCommandButton DraftCommand(string text, string tooltip, DraftCommandIcon icon = DraftCommandIcon.None,
@@ -203,13 +237,13 @@ public sealed partial class TypingWindow
             draftFileMenu.Items.Add(new ToolStripSeparator());
             AddFileCommand("设置…", "Ctrl+,", ShowDraftSettings);
             AddFileCommand("模型设置…", "", ShowDraftCloudSettings);
-            AddFileCommand("云端用量", "", () => Post(ShowDraftCloudUsageFromFileMenu), cloud: true);
+            AddFileCommand("云端用量", "", () => Post(ShowDraftCloudUsageFromFileMenu));
         }
         draftFileMenu.Show(draftFileButton, new Point(0, draftFileButton.Height));
 
-        void AddFileCommand(string text, string shortcut, Action run, bool cloud = false)
+        void AddFileCommand(string text, string shortcut, Action run)
         {
-            var entry = new ToolStripMenuItem(text) { ShortcutKeyDisplayString = shortcut, Tag = cloud ? DraftCloudMenuItemTag : null };
+            var entry = new ToolStripMenuItem(text) { ShortcutKeyDisplayString = shortcut };
             entry.Click += (_, _) => { run(); editor.Focus(); };
             draftFileMenu.Items.Add(entry);
         }
@@ -320,7 +354,7 @@ public sealed partial class TypingWindow
         DwmSetWindowAttribute(window, textColor, ref text, sizeof(int));
     }
 
-    private enum DraftCommandIcon { None, File }
+    private enum DraftCommandIcon { None, File, ScrollToEnd }
 
     private sealed class DraftCommandButton : Button
     {
@@ -362,12 +396,20 @@ public sealed partial class TypingWindow
             float dpi = DeviceDpi / 96f * DraftControlUiScale(this);
             var bounds = new RectangleF(dpi, dpi, Width - 2 * dpi, Height - 2 * dpi);
             if (bounds.Width <= 0 || bounds.Height <= 0) return;
-            if (selected && !QuietCloud || hovered || Focused)
+            bool scrollToEnd = IconKind == DraftCommandIcon.ScrollToEnd;
+            if (scrollToEnd)
+            {
+                float size = Math.Min(22 * dpi, Math.Min(bounds.Width, bounds.Height));
+                bounds = new RectangleF((Width - size) / 2, (Height - size) / 2, size, size);
+            }
+            if (scrollToEnd || selected && !QuietCloud || hovered || Focused)
             {
                 using var shape = DraftChromeShape(bounds, 6 * dpi);
-                using var fill = new SolidBrush(QuietCloud ? palette.PopupPaper :
+                Color background = QuietCloud ? palette.PopupPaper :
                     Cloud ? (selected ? palette.CloudSelected : palette.CloudPaper) :
-                    (selected ? palette.Selected : palette.Hover));
+                    (selected ? palette.Selected : palette.Hover);
+                if (scrollToEnd && !hovered && !Focused) background = palette.Segment;
+                using var fill = new SolidBrush(background);
                 graphics.FillPath(fill, shape);
                 if (selected && !QuietCloud)
                 {
@@ -386,16 +428,17 @@ public sealed partial class TypingWindow
 
             Color ink = !QuietCloud && (Cloud || selected) ? accent : palette.SecondaryInk;
             if (hovered && !Cloud || QuietCloud && selected) ink = palette.Ink;
+            if (scrollToEnd)
+            {
+                DrawChevron(graphics, ink, Width / 2f, Height / 2f - 2.25f * dpi, 4.5f * dpi, dpi);
+                return;
+            }
+
             using var brush = new SolidBrush(ink);
             var label = new RectangleF(5 * dpi, 0, Width - 10 * dpi, Height);
             using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
                 FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
-            if (QuietCloud)
-            {
-                label = new RectangleF(7 * dpi, 0, Width - 23 * dpi, Height);
-                format.Alignment = StringAlignment.Near;
-            }
-            else if (IconKind != DraftCommandIcon.None)
+            if (IconKind == DraftCommandIcon.File)
             {
                 float left = 8 * dpi;
                 DrawFileIcon(graphics, ink, left, (Height - 16 * dpi) / 2, dpi);
@@ -404,11 +447,14 @@ public sealed partial class TypingWindow
             }
             if (label.Width > 0) graphics.DrawString(Text, Font, brush, label, format);
             if (DropDownIndicator)
-            {
-                float x = Width - 11 * dpi, y = Height / 2f - dpi;
-                using var pen = new Pen(ink, 1.25f * dpi) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-                graphics.DrawLines(pen, new[] { new PointF(x - 3 * dpi, y), new PointF(x, y + 3 * dpi), new PointF(x + 3 * dpi, y) });
-            }
+                DrawChevron(graphics, ink, Width - 11 * dpi, Height / 2f - dpi, 3 * dpi, dpi);
+        }
+
+        private static void DrawChevron(Graphics graphics, Color ink, float x, float y, float halfWidth, float dpi)
+        {
+            using var pen = new Pen(ink, 1.25f * dpi)
+                { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
+            graphics.DrawLines(pen, new[] { new PointF(x - halfWidth, y), new PointF(x, y + halfWidth), new PointF(x + halfWidth, y) });
         }
 
         private static void DrawFileIcon(Graphics graphics, Color ink, float x, float y, float dpi)
