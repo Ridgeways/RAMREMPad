@@ -2,8 +2,6 @@
 
 <img src="RAMREMPad.png" width="80" height="80" alt="RAMREMPad 图标">
 
-**拉姆蕾姆记事本**
-
 **连续打中文，少停下来翻页、找字、选词。**
 
 RAMREMPad 是一款内嵌 Rime 的 Windows Markdown 编辑器。输入拼音时，下文还没写出来。等到下文把意思说清楚了，普通编辑器里往往只剩下已经选好的汉字。RAMREMPad 把输入和写作放在一起，让你**写到下一句，还能用原来的拼音给上一句重新选词**。
