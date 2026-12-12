@@ -2,6 +2,7 @@
 
 <img src="RAMREMPad.png" width="80" height="80" alt="RAMREMPad 图标">
 
+**Remote Asynchronous Model and Real-time Edge Model Notepad**<br>
 **远程异步模型与实时端侧模型记事本**
 
 **连续打中文，少停下来翻页、找字、选词。**
