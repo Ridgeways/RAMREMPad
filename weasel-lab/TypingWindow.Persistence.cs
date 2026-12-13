@@ -73,11 +73,13 @@ public sealed partial class TypingWindow
         if (confirmClose)
             FormClosing += (_, e) =>
             {
-                if (!e.Cancel && e.CloseReason == CloseReason.UserClosing)
+                if (!e.Cancel && !updateCloseApproved && e.CloseReason == CloseReason.UserClosing)
                     e.Cancel = !ConfirmCloseDraftTabs();
             };
         RefreshDraftFileTitle();
         LoadDraftPreferences();
+        if (confirmClose && restoreDrafts && draftPreferencesPath != null)
+            Shown += (_, _) => StartDraftUpdateCheck();
         Load += (_, _) => ApplyDraftWindowPlacement();
         Resize += (_, _) => CaptureDraftWindowPlacement();
         FormClosing += (_, _) => CaptureDraftWindowPlacement();
@@ -140,13 +142,11 @@ public sealed partial class TypingWindow
         }
         catch (DecoderFallbackException)
         {
-            ShowDraftMessage("文件的文本编码无法识别。支持 UTF-8、UTF-16 和带 BOM 的 UTF-32。", "无法打开文件",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowDraftMessage("文件的文本编码无法识别。支持 UTF-8、UTF-16 和带 BOM 的 UTF-32。", "无法打开文件");
         }
         catch (Exception error) when (IsFileError(error))
         {
-            ShowDraftMessage("无法读取所选文件。请确认文件仍然存在，并有权打开它。", "打开失败",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowDraftMessage("无法读取所选文件。请确认文件仍然存在，并有权打开它。", "打开失败");
         }
         finally { if (ContainsFocus) DraftEditor.Focus(); }
     }
@@ -199,8 +199,7 @@ public sealed partial class TypingWindow
                 path = Path.GetFullPath(dialog.FileName);
                 if (DraftPathInUse(path, tab))
                 {
-                    ShowDraftMessage("这个文件已经在其他窗口或标签页打开。请选择其他保存位置。", "无法保存",
-                        MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    ShowDraftMessage("这个文件已经在其他窗口或标签页打开。请选择其他保存位置。", "无法保存");
                     return false;
                 }
             }
@@ -213,7 +212,7 @@ public sealed partial class TypingWindow
             {
                 if (!SameDigest(tab.Digest, authorizedTarget) && ShowDraftMessage(
                     "文件已被其他程序修改、移动或删除。要把当前内容保存到原路径吗？",
-                    "文件已变化", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                    "文件已变化", DraftMessageKind.ConfirmOverwrite) != DialogResult.Yes)
                     return false;
             }
 
@@ -223,14 +222,12 @@ public sealed partial class TypingWindow
         }
         catch (EncoderFallbackException)
         {
-            ShowDraftMessage("当前正文包含无效的 Unicode 字符，请修正后再次保存。", "保存失败",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowDraftMessage("当前正文包含无效的 Unicode 字符，请修正后再次保存。", "保存失败");
             return false;
         }
         catch (Exception error) when (IsFileError(error))
         {
-            ShowDraftMessage("无法写入所选位置。请检查访问权限、文件占用和可用空间。", "保存失败",
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            ShowDraftMessage("无法写入所选位置。请检查访问权限、文件占用和可用空间。", "保存失败");
             return false;
         }
         finally
@@ -297,8 +294,8 @@ public sealed partial class TypingWindow
         draftFileDialogDepth++;
         try
         {
-            return ShowDraftMessage($"「{activeDraftTab.Name}」有未保存的改动。要先保存吗？", "RAMREMPad",
-                MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) switch
+            return ShowDraftMessage($"如果不保存，对「{activeDraftTab.Name}」的更改将丢失。", "要保存更改吗？",
+                DraftMessageKind.SaveChanges) switch
             {
                 DialogResult.Yes => SaveDraftFile(),
                 DialogResult.No => true,
@@ -1879,6 +1876,7 @@ public sealed partial class TypingWindow
         const string key = "fixture-key";
         const string claudeUrl = "https://api.anthropic.com/v1/messages";
         var sample = new TrialCloudRequest("甲乙丙。", new[] { "jia", "yi", "bing" }, "前文，", "后文。");
+        VerifyDraftCloudTransport(sample, require);
         using var claudeTransport = new HttpClient(new DraftCloudTestTransport((request, body) =>
         {
             require(request.RequestUri.AbsoluteUri == claudeUrl && request.Headers.Authorization == null &&
@@ -1920,14 +1918,51 @@ public sealed partial class TypingWindow
             "Claude 自动识别超出了原生 Messages 接口");
     }
 
-    private sealed class DraftCloudTestTransport(Action<HttpRequestMessage, JsonElement> verify, string response) : HttpMessageHandler
+    private static void VerifyDraftCloudTransport(TrialCloudRequest sample, Action<bool, string> require)
+    {
+        const string secret = "fixture-confidential";
+        const string reply = """{"choices":[{"message":{"content":"{\"replacement\":\"假乙丙。\"}"}}]}""";
+        var tlsClosed = new HttpRequestException(HttpRequestError.SecureConnectionError, secret, new IOException(secret));
+        Check(tlsClosed, 2, null);
+        Check(tlsClosed, 2, "握手中途断开");
+        Check(new HttpRequestException(HttpRequestError.SecureConnectionError, secret,
+            new System.Security.Authentication.AuthenticationException(secret)), 1, "证书");
+        Check(new HttpRequestException(HttpRequestError.ProxyTunnelError, secret), 1, "代理隧道");
+        Check(new HttpRequestException(HttpRequestError.NameResolutionError, secret), 1, "域名解析");
+        Check(new HttpRequestException(HttpRequestError.ResponseEnded, secret, new IOException(secret)), 1, "读取模型回复");
+        Check(null, 1, "401", HttpStatusCode.Unauthorized);
+        Check(null, 1, "429", HttpStatusCode.TooManyRequests);
+
+        void Check(HttpRequestException failure, int expectedCalls, string expectedError, HttpStatusCode status = HttpStatusCode.OK)
+        {
+            int calls = 0;
+            var fixture = new DraftCloudTestTransport((request, body) =>
+            {
+                calls++;
+                require(request.Headers.Authorization?.Parameter == secret &&
+                    body.GetProperty("model").GetString() == "gpt-6.2-sol", "模拟改句请求结构异常");
+                if (failure != null && (calls == 1 || expectedError != null)) throw failure;
+            }, reply, status);
+            using var client = new HttpClient(new TrialCloudDecoder.HandshakeRetryHandler(fixture));
+            var decoder = new TrialCloudDecoder(new Uri("https://api.openai.com/v1/chat/completions"), "gpt-6.2-sol", secret, client);
+            string result = null, error = null;
+            try { result = decoder.DecodeAsync(sample, CancellationToken.None).GetAwaiter().GetResult(); }
+            catch (InvalidOperationException ex) { error = ex.Message; }
+            require(calls == expectedCalls, "连接重试次数不正确");
+            require(expectedError == null ? result == "假乙丙。" :
+                error != null && error.Contains(expectedError) && !error.Contains(secret), "模型连接结果或错误提示不正确");
+        }
+    }
+
+    private sealed class DraftCloudTestTransport(Action<HttpRequestMessage, JsonElement> verify, string response,
+        HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             string body = await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             using var json = JsonDocument.Parse(body);
             verify(request, json.RootElement);
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response, Encoding.UTF8, "application/json") };
+            return new HttpResponseMessage(status) { Content = new StringContent(response, Encoding.UTF8, "application/json") };
         }
     }
 }

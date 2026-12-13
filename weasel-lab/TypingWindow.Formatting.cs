@@ -251,7 +251,7 @@ public sealed partial class TypingWindow
                 ? new Rectangle(right - menu.ShortcutWidth, 0, menu.ShortcutWidth, item.Height)
                 : new Rectangle(side, 0, Math.Max(0, right - side - reserved), item.Height);
             Color color = !item.Enabled || shortcut ? TrialDocumentEditor.SecondaryInk :
-                ReferenceEquals(item.Tag, DraftCloudMenuItemTag) ? DraftPalette.Current.CloudAccent : TrialDocumentEditor.Ink;
+                (item.Selected || item.Pressed) && IsCloud(item) ? DraftPalette.Current.CloudSelectedInk : TrialDocumentEditor.Ink;
             const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
             TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, bounds, color,
@@ -367,9 +367,9 @@ public sealed partial class TypingWindow
             bool focus = Focused && ShowFocusCues;
             e.Graphics.Clear(DraftPopupPaper);
             if (highlighted || hovered || focus || icon == null)
-                FillDraftPopup(e.Graphics, ClientRectangle, Px(8), highlighted || hovered || focus
-                    ? TrialDocumentEditor.Hover : DraftStylePaper);
-            Color ink = highlighted ? TrialDocumentEditor.Accent : ForeColor;
+                FillDraftPopup(e.Graphics, ClientRectangle, Px(8), highlighted ? DraftPalette.Current.Selected :
+                    hovered || focus ? TrialDocumentEditor.Hover : DraftStylePaper);
+            Color ink = highlighted && Enabled ? DraftPalette.Current.SelectedInk : ForeColor;
             const TextFormatFlags format = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis;
             if (icon is DraftIcon symbol)
@@ -390,7 +390,7 @@ public sealed partial class TypingWindow
         }
     }
 
-    private enum DraftIcon { Bold, Italic, Underline, Strike, Highlight, Code, Link, Clear, Copy, Add, Delete }
+    private enum DraftIcon { Bold, Italic, Underline, Strike, Highlight, Code, Link, Clear, Copy, Add, Table, Delete }
 
     private static void DrawDraftIcon(Graphics graphics, DraftIcon icon, Rectangle bounds, Color color)
     {
@@ -462,6 +462,12 @@ public sealed partial class TypingWindow
             case DraftIcon.Add:
                 graphics.DrawLine(line, 12, 5, 12, 19);
                 graphics.DrawLine(line, 5, 12, 19, 12);
+                break;
+            case DraftIcon.Table:
+                graphics.DrawRectangle(line, 3, 4, 18, 16);
+                graphics.DrawLine(line, 3, 10, 21, 10);
+                graphics.DrawLine(line, 3, 15, 21, 15);
+                graphics.DrawLine(line, 12, 4, 12, 20);
                 break;
             case DraftIcon.Delete:
                 graphics.DrawLine(line, 4, 7, 20, 7);
@@ -582,20 +588,13 @@ public sealed partial class TypingWindow
             Renderer = new DraftPopupRenderer(this), AccessibleName = "段落菜单"
         };
         draftParagraphMenu = popup;
-        var card = new Panel { BackColor = DraftPopupPaper, Font = Font, Size = new Size(Scale(292), Scale(246)), Margin = Padding.Empty };
+        var card = new Panel { BackColor = DraftPopupPaper, Font = Font, Size = new Size(Scale(292), Scale(281)), Margin = Padding.Empty };
         var host = new ToolStripControlHost(card) { AutoSize = false, Size = card.Size, Margin = Padding.Empty, Padding = Padding.Empty };
         popup.Items.Add(host);
         StyleDraftDropDown(popup);
         popup.Closed += (_, _) => { if (ContainsFocus) DraftEditor.Focus(); };
 
-        int firstLineLength = draft.Text.IndexOf('\n', paragraph.Start, paragraph.Length);
-        int firstLineEnd = firstLineLength < 0 ? paragraph.End : firstLineLength;
-        string firstLine = draft.Text[paragraph.Start..firstLineEnd];
-        bool isCode = DraftCodeBlock.Find(draft.CodeBlocks, paragraph.Start) >= 0;
-        string currentMarker = isCode ? DraftCodeMarker : DraftBlockPrefix.Match(firstLine).Value.Trim();
-        if (!isCode && TrialDocumentEditor.TaskPrefixLength(firstLine) > 0) currentMarker = "- [ ]";
-        else if (currentMarker is "*" or "+") currentMarker = "-";
-        else if (currentMarker.Length > 0 && char.IsDigit(currentMarker[0])) currentMarker = "1.";
+        string currentMarker = DraftParagraphStyle(paragraph);
         var title = new Label { Text = "段落样式", ForeColor = TrialDocumentEditor.SecondaryInk, TextAlign = ContentAlignment.MiddleLeft };
         Put(title, 14, 10, 266, 22);
         for (int i = 1; i <= 6; i++) AddStyle($"H{i}", $"标题 {i}", new string('#', i) + " ", 12 + (i - 1) * 45, 36, 40);
@@ -612,7 +611,12 @@ public sealed partial class TypingWindow
             if (draft.Paragraphs.Find(item => item.Id == id) is { } span)
                 ReplaceDraftFormatting(span.End, 0, "\n\n", span.End + 2, 0);
         });
-        AddCommand(DraftIcon.Delete, "删除段落", null, 203, () => DeleteDraftParagraph(id), destructive: true);
+        AddCommand(DraftIcon.Table, "插入表格", null, 203, () =>
+        {
+            if (draft.Paragraphs.Find(item => item.Id == id) is { } span)
+                QueueDraftTablePicker(span.Start, popup.Location);
+        });
+        AddCommand(DraftIcon.Delete, "删除段落", null, 238, () => DeleteDraftParagraph(id), destructive: true);
 
         Rectangle work = Screen.FromPoint(at).WorkingArea;
         int gap = Scale(6);
@@ -631,9 +635,7 @@ public sealed partial class TypingWindow
 
         void AddStyle(string text, string name, string marker, int x, int y, int width)
         {
-            var item = new DraftCardButton(text, highlighted: currentMarker == marker.Trim()) { UiScale = DraftUiScale };
-            item.Enabled = !isCode || marker is "" or DraftCodeMarker;
-            if (!item.Enabled) item.ForeColor = TrialDocumentEditor.SecondaryInk;
+            var item = new DraftCardButton(text, highlighted: currentMarker == marker) { UiScale = DraftUiScale };
             item.AccessibleName = name;
             draftTools.SetToolTip(item, name);
             Connect(item, () => ApplyDraftBlock(id, marker));
@@ -664,65 +666,96 @@ public sealed partial class TypingWindow
         ReplaceDraftFormatting(start, end - start, "", start, 0);
     }
 
+    private string DraftParagraphStyle(TrialDraftSession.Paragraph span)
+    {
+        if (DraftCodeBlock.Find(draft.CodeBlocks, span.Start) >= 0) return DraftCodeMarker;
+        int end = draft.Text.IndexOf('\n', span.Start, span.Length);
+        if (DraftEditor.IsLiteralPosition(span.Start)) return "";
+        return DraftLineStyle(draft.Text[span.Start..(end < 0 ? span.End : end)]).Marker;
+    }
+
+    // Menu highlighting and the second click must agree even when the file
+    // uses another bullet, a checked task or a non-default list number.
+    private static (string Marker, int Length) DraftLineStyle(string line)
+    {
+        int quote = TrialDocumentEditor.QuotePrefixLength(line);
+        if (quote > 0) return ("> ", quote);
+        int task = TrialDocumentEditor.TaskPrefixLength(line);
+        if (task > 0) return ("- [ ] ", task);
+        var ordered = TrialDocumentEditor.GetOrderedPrefix(line);
+        if (ordered.Success) return ("1. ", ordered.Length);
+        var heading = TrialDocumentEditor.GetHeadingPrefix(line);
+        if (heading.Success) return (heading.Groups["level"].Value + " ", heading.Length);
+        var prefix = DraftBlockPrefix.Match(line);
+        return prefix.Success && prefix.Value.TrimStart()[0] is '-' or '+' or '*'
+            ? ("- ", prefix.Length) : ("", 0);
+    }
+
     private void ApplyDraftBlock(long id, string marker)
     {
         if (draft.Paragraphs.Find(item => item.Id == id) is not { } span) return;
-        int blockIndex = DraftCodeBlock.Find(draft.CodeBlocks, span.Start);
-        if (blockIndex >= 0)
+        string current = DraftParagraphStyle(span);
+        if (current == marker) marker = "";
+        int first = span.Start, last = span.End;
+        if (current == DraftCodeMarker)
         {
-            if (marker is "" or DraftCodeMarker)
-            {
-                var block = draft.CodeBlocks[blockIndex];
-                int end = block.BodyEnd;
-                if (block.IsClosed && end > block.BodyStart && draft.Text[end - 1] == '\n') end--;
-                var preserved = draft.CodesFor(block.BodyStart, end - block.BodyStart)
-                    .Select(code => code with { Start = code.Start - block.BodyStart });
-                ReplaceDraftFormatting(span.Start, span.Length, draft.Text[block.BodyStart..end],
-                    span.Start + end - block.BodyStart, 0, preserved);
-            }
-            return;
+            var block = draft.CodeBlocks[DraftCodeBlock.Find(draft.CodeBlocks, first)];
+            first = block.BodyStart;
+            last = block.BodyEnd;
+            if (block.IsClosed && last > first && draft.Text[last - 1] == '\n') last--;
         }
+
+        var changed = new StringBuilder(span.Length);
+        var copied = new List<(int Start, int End, int Destination)>();
+        string fence = null;
         if (marker == DraftCodeMarker)
         {
-            string code = draft.Text[span.Start..span.End];
             int width = DraftCodeMarker.Length;
             int run = 0;
-            foreach (char character in code)
+            foreach (char character in draft.Text.AsSpan(first, last - first))
             {
                 run = character == '`' ? run + 1 : 0;
                 width = Math.Max(width, run + 1);
             }
-            string fence = new string('`', width);
-            int openingLength = fence.Length + 1;
-            var preserved = draft.CodesFor(span.Start, span.Length)
-                .Select(item => item with { Start = openingLength + item.Start - span.Start });
-            ReplaceDraftFormatting(span.Start, span.Length, fence + "\n" + code + "\n" + fence,
-                span.End + openingLength, 0, preserved);
-            return;
+            fence = new string('`', width);
+            changed.Append(fence).Append('\n');
         }
-        string[] lines = draft.Text.Substring(span.Start, span.Length).Split('\n');
-        var changed = new StringBuilder();
-        var originalCodes = draft.CodesFor(span.Start, span.Length);
-        var codes = new List<TrialDraftSession.Code>();
-        int source = span.Start;
+
         int number = 0;
-        foreach (string line in lines)
+        for (int source = first; source <= last;)
         {
-            if (source != span.Start) changed.Append('\n');
-            int taskPrefix = TrialDocumentEditor.TaskPrefixLength(line);
-            int oldPrefix = taskPrefix > 0 ? taskPrefix : DraftBlockPrefix.Match(line).Length;
-            string add = marker;
-            if (marker == "1. ") add = $"{++number}. ";
-            if (line.Length == oldPrefix || (marker.StartsWith('#') && source != span.Start)) add = "";
-            if (marker == "- [ ] " && taskPrefix > 0) add = line[..taskPrefix];
-            changed.Append(add);
-            int dest = changed.Length;
-            changed.Append(line.AsSpan(oldPrefix));
-            codes.AddRange(originalCodes.Where(code => code.Start >= source + oldPrefix && code.End <= source + line.Length)
-                .Select(code => code with { Start = dest + code.Start - source - oldPrefix }));
-            source += line.Length + 1;
+            int end = draft.Text.IndexOf('\n', source, last - source);
+            if (end < 0) end = last;
+            string line = draft.Text[source..end];
+            if (source > first) changed.Append('\n');
+            // Fenced text is literal. Removing a style or wrapping prose in
+            // a fence must not strip other styles from a mixed paragraph.
+            bool literal = DraftEditor.InTable(source) || DraftEditor.InMath(source);
+            var (oldMarker, prefix) = current == DraftCodeMarker || literal ? ("", 0) : DraftLineStyle(line);
+            if ((marker.Length == 0 || fence != null) && current != oldMarker) prefix = 0;
+            if (marker == "- [ ] " && oldMarker == marker) prefix = 0;
+            else if (!literal && fence == null && line.Length > prefix && (!marker.StartsWith('#') || source == first))
+                changed.Append(marker == "1. " ? $"{++number}. " : marker);
+            copied.Add((source + prefix, end, changed.Length));
+            changed.Append(line.AsSpan(prefix));
+            source = end + 1;
         }
-        ReplaceDraftFormatting(span.Start, span.Length, changed.ToString(), span.Start + changed.Length, 0, codes);
+        int bodyEnd = changed.Length;
+        if (fence != null) changed.Append('\n').Append(fence);
+
+        int start = DraftEditor.SourceSelectionStart;
+        int finish = start + DraftEditor.SourceSelectionLength;
+        FinishDraftSourceEdit(span.Start, span.End, changed, copied, Move(start), Move(finish));
+
+        int Move(int position)
+        {
+            if (position < span.Start) return position;
+            if (position > span.End) return position + changed.Length - span.Length;
+            foreach (var part in copied)
+                if (position <= part.End)
+                    return span.Start + part.Destination + Math.Max(0, position - part.Start);
+            return span.Start + bodyEnd;
+        }
     }
 
     private bool GetInlineSelection(out int start, out string text)
@@ -745,10 +778,16 @@ public sealed partial class TypingWindow
                 continue;
             }
             int lineEnd = DraftInlineLineEnd(lineStart);
+            if (DraftEditor.InTable(lineStart))
+            {
+                lineStart = lineEnd + 1;
+                continue;
+            }
             var (bodyStart, bodyEnd) = DraftInlineBody(draft.Text[lineStart..lineEnd]);
             int left = Math.Max(start, lineStart + bodyStart);
             int right = Math.Min(end, lineStart + bodyEnd);
-            if (left < right && !draft.Text.AsSpan(left, right - left).IsWhiteSpace()) bodies.Add((left, right));
+            if (left < right && !(DraftEditor.InMath(left) && DraftEditor.InMath(right - 1)) &&
+                !draft.Text.AsSpan(left, right - left).IsWhiteSpace()) bodies.Add((left, right));
             lineStart = lineEnd + 1;
         }
         return bodies;
@@ -905,6 +944,14 @@ public sealed partial class TypingWindow
         ClearDraftInline();
         require(draft.Text == "开头\n" + fenced + "\n末尾", "跨代码块清除行内格式改写了代码字面内容");
 
+        const string table = "| 甲 | 乙 |\n| --- | --- |\n| **甲** | $a*b*c$ |";
+        DraftEditor.DocumentText = "**前** $a*b*c$\n\n" + table + "\n\n**后**";
+        require(DraftInlineBodies(draft.Text.IndexOf('甲'), 1).Count == 0 &&
+            DraftInlineBodies(draft.Text.IndexOf('$'), 7).Count == 0, "表格或公式选区不应显示格式栏");
+        draftInlineSelection = (0, draft.Text);
+        ClearDraftInline();
+        require(draft.Text == "前 $a*b*c$\n\n" + table + "\n\n后", "清除格式改写了表格或公式");
+
         void SelectBodies()
         {
             int start = draft.Text.IndexOf('甲');
@@ -980,7 +1027,8 @@ public sealed partial class TypingWindow
             var (bodyStart, bodyEnd) = DraftInlineBody(line);
             int left = Math.Max(bodyStart, start - lineStart);
             int right = Math.Min(bodyEnd, end - lineStart);
-            if (left >= right || DraftCodeBlock.Find(draft.CodeBlocks, lineStart) >= 0) AppendOriginal(lineStart, afterLine);
+            if (left >= right || DraftEditor.InTable(lineStart) ||
+                DraftCodeBlock.Find(draft.CodeBlocks, lineStart) >= 0) AppendOriginal(lineStart, afterLine);
             else
             {
                 AppendOriginal(lineStart, lineStart + bodyStart);
@@ -1008,7 +1056,7 @@ public sealed partial class TypingWindow
         {
             if (left >= right) return;
             int position = contentStart;
-            foreach (var run in TrialDocumentEditor.InlineRuns(line, contentStart, contentEnd - contentStart))
+            foreach (var run in TrialDocumentEditor.InlineRuns(DraftEditor.MaskMath(line, lineStart), contentStart, contentEnd - contentStart))
             {
                 AppendOriginal(lineStart + Math.Max(position, left), lineStart + Math.Min(run.Start, right));
                 int bodyStart = Math.Max(run.BodyStart, left), bodyEnd = Math.Min(run.BodyEnd, right);
@@ -1133,6 +1181,12 @@ public sealed partial class TypingWindow
         List<(int Start, int End, int Destination)> copied, int firstSelected, int lastSelected)
     {
         if (firstSelected < 0) return;
+        FinishDraftSourceEdit(firstLine, lastLine, replacement, copied, firstLine + firstSelected, firstLine + lastSelected);
+    }
+
+    private void FinishDraftSourceEdit(int firstLine, int lastLine, StringBuilder replacement,
+        List<(int Start, int End, int Destination)> copied, int firstSelected, int lastSelected)
+    {
         var codes = new List<TrialDraftSession.Code>();
         int partIndex = 0;
         foreach (var code in draft.CodesFor(firstLine, lastLine - firstLine))
@@ -1156,7 +1210,7 @@ public sealed partial class TypingWindow
                 paragraphPositions[paragraph.Id] = firstLine + part.Destination + Math.Max(paragraph.Start - part.Start, 0);
         }
         // Replace complete lines because RichEdit can widen selections that touch hidden markers.
-        ReplaceDraftFormatting(firstLine, lastLine - firstLine, replacement.ToString(), firstLine + firstSelected,
+        ReplaceDraftFormatting(firstLine, lastLine - firstLine, replacement.ToString(), firstSelected,
             lastSelected - firstSelected, codes, paragraphPositions);
     }
 

@@ -29,6 +29,7 @@ public sealed partial class TypingWindow
         draftBodyMenu.Items.Add(new ToolStripSeparator());
         var before = AddCommand("在上方插入段落", null, position => InsertDraftParagraph(position, before: true));
         var after = AddCommand("在下方插入段落", null, position => InsertDraftParagraph(position, before: false));
+        var table = AddCommand("插入表格", null, position => QueueDraftTablePicker(position, draftBodyMenu.Location));
         var reviewSeparator = new ToolStripSeparator();
         draftBodyMenu.Items.Add(reviewSeparator);
         var retry = AddCommand("重选此句", null, _ => RetryDraftReview(contextReview));
@@ -71,6 +72,7 @@ public sealed partial class TypingWindow
             try { paste.Enabled = Clipboard.ContainsText(TextDataFormat.UnicodeText); }
             catch (ExternalException) { paste.Enabled = false; }
             before.Enabled = after.Enabled = draft.AtCaret(contextPosition) != null;
+            table.Enabled = !DraftEditor.ReadOnly;
             draftInlineBar.Hide();
             draftBodyMenu.Show(DraftEditor, where);
             return true;

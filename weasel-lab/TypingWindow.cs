@@ -26,6 +26,7 @@ public sealed partial class TypingWindow : Form
     private string[] nativeCandidates = Array.Empty<string>();
     private bool writingEditor;
     private bool renderingCandidates;
+    private bool compositionHidden;
     private bool candidateRenderPending;
     private bool modelSuspended;
     private long requestAt;
@@ -80,6 +81,11 @@ public sealed partial class TypingWindow : Form
         InitializeDraft(editingArea);
         layout.Controls.Add(editingArea, 0, 1);
         popup = new CandidatePopup(this, editor, ToneModeNumberedChoices, true);
+        popup.VisibleBoundsChanged += () =>
+        {
+            if (draft != null && draft.Reviews.Any(item => item.RequestedWhileComposing &&
+                (item.Request != null || item.Proposal != null))) QueueDraftChrome();
+        };
         status = new Label
         {
             Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
@@ -88,8 +94,13 @@ public sealed partial class TypingWindow : Form
         layout.Controls.Add(DraftStatusBar(), 0, 2);
 
         Shown += (_, _) => { editor.Focus(); RefreshComposition(); };
-        Deactivate += (_, _) => { popup.Hide(); if (!showingDraftSettings) LeaveEditorPosition(); };
-        Activated += (_, _) => { if (!showingDraftSettings) RenderCandidates(); };
+        // Keep the live Rime session, including the page, caret and pending selection.
+        Deactivate += (_, _) => { compositionHidden = true; popup.Hide(); };
+        Activated += (_, _) =>
+        {
+            compositionHidden = draftCompositionSuspended;
+            if (!showingDraftSettings) RenderCandidates();
+        };
         BindEditorInput(editor);
         enableModel.CheckedChanged += (_, _) => ChangeAutomaticMode();
         timer = new Timer { Interval = 15 };
@@ -100,6 +111,11 @@ public sealed partial class TypingWindow : Form
 
     private void BindEditorInput(TextBoxBase document)
     {
+        if (document is TrialDocumentEditor writing)
+        {
+            writing.ActivateWithoutMovingCaret = () => compositionHidden && document == editor && lab.Input().Length > 0;
+            writing.GotFocus += (_, _) => { if (document == editor) ResumeDraftComposition(); };
+        }
         document.MouseDown += (_, _) => LeaveEditorPosition();
         document.TextChanged += (_, _) =>
         {
@@ -143,9 +159,10 @@ public sealed partial class TypingWindow : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (draft != null && (TryDraftTabShortcut(keyData) || TryDraftNavigationShortcut(keyData) ||
+        if (draft != null && (TryDraftFocusShortcut(keyData, msg.LParam) ||
+            TryDraftTabShortcut(keyData) || TryDraftNavigationShortcut(keyData) ||
             TryDraftZoomShortcut(keyData))) return true;
-        if (editor.Focused && (keyData & Keys.KeyCode) == Keys.Tab && lab.Input().Length > 0)
+        if (editor.Focused && keyData is (Keys.Tab or (Keys.Shift | Keys.Tab)) && lab.Input().Length > 0)
         {
             int modifiers = (keyData & Keys.Shift) != 0 ? 1 : 0;
             return SendNavigation(TabKey, modifiers) || base.ProcessCmdKey(ref msg, keyData);
@@ -163,7 +180,7 @@ public sealed partial class TypingWindow : Form
         bool composing = lab.Input().Length != 0;
         if (!composing && !queuedConfirmation.HasValue && !e.Shift && !e.Alt &&
             e.KeyCode is (Keys.Back or Keys.Delete) &&
-            (TryDraftListDeletion(e.KeyCode == Keys.Back) || e.KeyCode == Keys.Back && !e.Control && TryDraftParagraphBackspace()))
+            (TryDraftListDeletion(e.KeyCode == Keys.Back) || !e.Control && TryDraftParagraphDeletion(e.KeyCode == Keys.Back)))
         {
             CancelComposition();
             e.SuppressKeyPress = true;
@@ -183,8 +200,8 @@ public sealed partial class TypingWindow : Form
             return;
         }
 
-        if (e.KeyData == Keys.Down && !composing && !queuedConfirmation.HasValue &&
-            DraftEditor.MoveCaretToEndFromLastLine())
+        if (e.KeyData is (Keys.Down or Keys.Right) && !composing && !queuedConfirmation.HasValue &&
+            TryDraftEndArrow(e.KeyData))
         {
             CancelComposition();
             e.SuppressKeyPress = true;
@@ -255,7 +272,7 @@ public sealed partial class TypingWindow : Form
 
     private void ProcessBackground()
     {
-        if (queuedConfirmation.HasValue && (Environment.TickCount64 >= confirmationDeadline || !ShouldWaitForReview()))
+        if (!compositionHidden && queuedConfirmation.HasValue && (Environment.TickCount64 >= confirmationDeadline || !ShouldWaitForReview()))
             FlushConfirmation();
         SendIfDue();
         ApplyDraftReplies();
@@ -471,6 +488,7 @@ public sealed partial class TypingWindow : Form
         if (draft != null)
         {
             if (keys.Length == 0) draftShowAllCandidates = false;
+            if (draftReviewMarkers.Count > 0 && popup.IsShowing != (keys.Length > 0)) QueueDraftChrome();
             int syllables = preeditText.Split(DraftSyllableSeparators, StringSplitOptions.RemoveEmptyEntries).Length;
             draftLongComposition = keys.Length != 0 && (syllables >= DraftLongCompositionSyllables ||
                 draftLongComposition && syllables >= DraftLongCompositionSyllables - 2);
@@ -536,11 +554,22 @@ public sealed partial class TypingWindow : Form
         var entries = CandidateEntries();
         int highlight = CandidateHighlight(entries);
         string snapshotKeys = lab.Input();
-        string[] shapeHints = draft != null &&
-            ((RimeLab.AuxiliaryShapeStart(snapshotKeys, lab.CurrentInputScheme) >= 0 && lab.AuxiliaryShapeEnabled) ||
-             (RimeLab.UsesInlineAuxiliary(snapshotKeys, lab.CurrentInputScheme) && lab.InlineAuxiliaryShapeEnabled))
-            ? entries.Select(entry => lab.AuxiliaryShapeCode(entry.Text)).ToArray() : null;
-        if (snapshotKeys.Length == 0) popup.Hide();
+        string[] shapeHints = null;
+        if (draft != null)
+        {
+            if (RimeLab.AuxiliaryShapeStart(snapshotKeys, lab.CurrentInputScheme) >= 0 && lab.AuxiliaryShapeEnabled)
+                shapeHints = entries.Select(entry => lab.AuxiliaryShapeCode(entry.Text)).ToArray();
+            else if (snapshotKeys.Contains('/') && lab.InlineAuxiliaryShapeEnabled)
+            {
+                // Rime retains the confirmed keys, but the menu and the inline
+                // translator start at the first unconfirmed syllable.
+                int offset = selectedPreeditPrefix.Length == 0 ? 0 : lab.ConfirmedKeyCount();
+                int slot = (uint)offset < (uint)snapshotKeys.Length
+                    ? RimeLab.InlineShapeSlot(snapshotKeys.AsSpan(offset)) : -1;
+                if (slot >= 0) shapeHints = entries.Select(entry => lab.InlineShapeHint(entry.Text, slot)).ToArray();
+            }
+        }
+        if (compositionHidden || snapshotKeys.Length == 0) popup.Hide();
         else popup.Present(preeditText, entries.Select(entry => entry.Text).ToArray(), highlight, index =>
         {
             if (index < 0 || index >= entries.Count || lab.Input() != snapshotKeys) return;

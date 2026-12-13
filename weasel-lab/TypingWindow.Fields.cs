@@ -71,7 +71,7 @@ public sealed partial class TypingWindow
         {
             if (surface.Width < 2 || surface.Height < 2) return;
             Color edge = contrast ? SystemColors.WindowText : !input.Focused ? palette.Border :
-                cloud ? palette.CloudAccent : palette.Accent;
+                cloud ? palette.CloudFocus : palette.Accent;
             using var brush = new SolidBrush(field);
             using var border = new Pen(edge, input.Focused ? Math.Max(1, Px(1)) : 1);
             float inset = border.Width / 2;

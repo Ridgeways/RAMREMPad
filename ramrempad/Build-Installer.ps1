@@ -265,6 +265,8 @@ try {
             @('payload.cab', [RamRemPadMsiDatabase+BinaryFile]::new((Join-Path $build 'payload.cab'))))
 
         Add-InstallerComponent 'Shortcuts' 'INSTALLDIR' 'shortcuts'
+        $msi.Execute('INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES (?, ?, ?, ?, ?, ?)',
+            @('RInstallDirectory', 1, 'Software\RAMREMPad\Installer', 'InstallDirectory', '[INSTALLDIR]', 'Shortcuts'))
         $exe = Get-InstallerKey 'F' 'RAMREMPad.exe'
         foreach ($directory in 'DesktopFolder', 'ProgramMenuFolder') {
             $msi.Execute('INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Target`, `Description`, `WkDir`) VALUES (?, ?, ?, ?, ?, ?, ?)',

@@ -51,12 +51,11 @@ internal sealed class DraftPalette
     internal Color SourceInk { get; }
     internal Color Chrome { get; }
     internal Color TabStrip { get; }
-    internal Color TabCloseHover { get; }
-    internal Color TabCloseInk { get; }
     internal Color Sidebar { get; }
     internal Color Rule { get; }
     internal Color Hover { get; }
     internal Color Selected { get; }
+    internal Color SelectedInk { get; }
     internal Color Segment { get; }
     internal Color ToggleOff { get; }
     internal Color OnLocalSignal { get; }
@@ -64,8 +63,6 @@ internal sealed class DraftPalette
     internal Color PopupPaper { get; }
     internal Color PopupEdge { get; }
     internal Color CandidateBorder { get; }
-    internal Color CandidateSelected { get; }
-    internal Color CandidateInk { get; }
     internal Color StylePaper { get; }
     internal Color CodePaper { get; }
     internal Color CodeInk { get; }
@@ -75,7 +72,10 @@ internal sealed class DraftPalette
     internal Color Highlight { get; }
     internal Color CloudPaper { get; }
     internal Color CloudSelected { get; }
-    internal Color CloudAccent { get; }
+    internal Color CloudSelectedInk { get; }
+    internal Color CloudEmphasis { get; }
+    internal Color CloudEmphasisInk { get; }
+    internal Color CloudFocus { get; }
     internal Color CloudSignal { get; } = Color.FromArgb(251, 161, 180);
     internal Color CloudBorder { get; }
     internal Color CopiedInk { get; }
@@ -91,12 +91,13 @@ internal sealed class DraftPalette
         Ink = ink;
         IsDark = Luminance(paper) < 0.24;
         LocalSignal = accent;
+        // Labels keep the theme's text colour. Colour the surface and the
+        // focus indicator separately, including on custom low-contrast themes.
         Selected = Blend(paper, LocalSignal, IsDark ? 0.23 : 0.30);
+        SelectedInk = Readable(Ink, Selected, 4.5);
         Accent = ReadableAccent(LocalSignal, Paper, Selected);
         Chrome = standard ? Rgb(250, 251, 252) : Blend(paper, ink, IsDark ? 0.045 : 0.035);
         TabStrip = standard ? Rgb(243, 245, 248) : Chrome;
-        TabCloseHover = Blend(Neutral(Paper), CloudSignal, IsDark ? 0.34 : 0.52);
-        TabCloseInk = Readable(CloudSignal, TabCloseHover, 4.5);
         Sidebar = standard ? Rgb(247, 248, 250) : Chrome;
         SourcePaper = standard ? Rgb(252, 252, 253) : Blend(paper, accent, 0.07);
         SourceInk = standard ? Rgb(56, 62, 70) : Readable(Blend(ink, accent, 0.2), SourcePaper, 4.5);
@@ -105,13 +106,11 @@ internal sealed class DraftPalette
         Hover = Blend(paper, LocalSignal, IsDark ? 0.15 : 0.17);
         Segment = Blend(Chrome, LocalSignal, 0.08);
         ToggleOff = standard ? Rgb(212, 217, 224) : Blend(Chrome, ink, IsDark ? 0.23 : 0.18);
-        OnLocalSignal = Opposite(LocalSignal);
+        OnLocalSignal = InkOnSignal(LocalSignal);
         Border = standard ? Rgb(210, 216, 224) : Blend(Chrome, ink, IsDark ? 0.26 : 0.23);
         PopupPaper = standard ? Color.White : Blend(paper, ink, 0.025);
         PopupEdge = standard ? Rgb(214, 219, 226) : Border;
         CandidateBorder = standard ? Rgb(205, 213, 223) : Border;
-        CandidateSelected = Selected;
-        CandidateInk = Readable(Accent, CandidateSelected, 4.5);
         StylePaper = standard ? Rgb(244, 246, 248) : Blend(PopupPaper, Accent, 0.08);
         CodePaper = Blend(Paper, Ink, IsDark ? 0.14 : 0.065);
         CodeInk = Readable(Blend(Ink, Paper, IsDark ? 0.12 : 0.22), CodePaper, 4.5);
@@ -119,10 +118,14 @@ internal sealed class DraftPalette
         QuoteInk = standard ? Rgb(85, 96, 108) : SecondaryInk;
         LinkInk = Accent;
         Highlight = standard ? Rgb(255, 241, 194) : Blend(Paper, Rgb(236, 184, 73), IsDark ? 0.25 : 0.32);
-        CloudPaper = Blend(Neutral(PopupPaper), CloudSignal, IsDark ? 0.10 : 0.13);
-        CloudSelected = Blend(Neutral(Paper), CloudSignal, IsDark ? 0.24 : 0.30);
-        CloudAccent = ReadableAccent(CloudSignal, Chrome, CloudSelected);
-        CloudBorder = Blend(CloudPaper, CloudAccent, 0.24);
+        Color cloudBase = IsDark ? Paper : Neutral(Paper);
+        CloudPaper = Blend(IsDark ? PopupPaper : Neutral(PopupPaper), CloudSignal, IsDark ? 0.10 : 0.13);
+        CloudSelected = Blend(cloudBase, CloudSignal, IsDark ? 0.24 : 0.30);
+        CloudSelectedInk = Readable(Ink, CloudSelected, 4.5);
+        CloudEmphasis = Blend(cloudBase, CloudSignal, IsDark ? 0.34 : 0.52);
+        CloudEmphasisInk = Readable(Ink, CloudEmphasis, 4.5);
+        CloudFocus = Readable(IsDark ? CloudSignal : Rgb(205, 62, 92), CloudSelected, 3.0);
+        CloudBorder = Blend(CloudPaper, CloudSignal, IsDark ? 0.22 : 0.42);
         CopiedInk = Accent;
         CopiedPaper = Blend(Paper, LocalSignal, IsDark ? 0.17 : 0.22);
         QuietIcon = standard ? Rgb(102, 113, 125) : SecondaryInk;
@@ -165,6 +168,14 @@ internal sealed class DraftPalette
     }
 
     internal static Color Opposite(Color color) => Luminance(color) > 0.179 ? Color.Black : Color.White;
+
+    internal Color InkOnSignal(Color fill)
+    {
+        // A light button still needs dark text on a dark theme. Prefer the
+        // theme's existing dark/light pair before adjusting for contrast.
+        bool useDarkText = Opposite(fill) == Color.Black;
+        return Readable(useDarkText == IsDark ? Paper : Ink, fill, 4.5);
+    }
 
     private static Color ReadableAccent(Color signal, Color surface, Color selected)
     {

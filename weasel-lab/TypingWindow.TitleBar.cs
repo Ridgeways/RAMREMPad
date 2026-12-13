@@ -133,6 +133,11 @@ public sealed partial class TypingWindow
                     TrackMouseEvent(ref tracking);
                 }
                 return false;
+            case nonClientDown when message.WParam == new IntPtr(CaptionDrag):
+                // Give up the insertion caret without consuming Windows' drag,
+                // double-click, or Snap handling for the caption.
+                FocusDraftControl(draftTitleBar);
+                return false;
             case nonClientDown when overMaximize:
                 maximizePressed = true;
                 Capture = true;

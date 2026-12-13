@@ -40,6 +40,8 @@ public sealed class TrialParagraphChrome : UserControl
     private readonly ParagraphPeek paragraphPeek;
     private readonly Panel toolbarRule;
     private readonly DraftScrollBar documentScrollbar;
+    private long lastThumbPaint;
+    internal float WritingScrollCueAmount => left.ShowScrollCue ? left.ScrollAmount : 0;
     private readonly Timer copyFlash = new Timer { Interval = 1250 };
     private TrialParagraphVisual[] paragraphs = Array.Empty<TrialParagraphVisual>();
     private int firstPosition;
@@ -85,9 +87,11 @@ public sealed class TrialParagraphChrome : UserControl
     public Control EditorHost { get; }
     public Control FileCommandsHost { get; }
     public Control ViewCommandsHost { get; }
+    internal Control NavigationDividerControl => navigationDivider;
     public event Action<long> CopyParagraph;
     public event Action<long, Point> ShowParagraphMenu;
     public event Action<long, bool, bool> SelectParagraphs;
+    internal event Action<int, int, bool> SweepParagraphs;
     public event Action<long> NavigateParagraph;
     public event Action CopySelectedParagraphs;
     internal event Action NavigationFractionChanged;
@@ -135,8 +139,25 @@ public sealed class TrialParagraphChrome : UserControl
         };
         documentScrollbar.ValueChanged += (_, _) =>
         {
-            if (!updatingDocumentScrollbar && documentEditor != null)
-                documentEditor.ScrollWritingViewport(documentScrollbar.Value);
+            if (updatingDocumentScrollbar || documentEditor == null) return;
+            documentEditor.ScrollWritingViewport(documentScrollbar.Value);
+            if (!documentScrollbar.DraggingThumb) return;
+            if (lastThumbPaint == 0) left.ClearHover();
+            // WM_PAINT may collapse many thumb positions into a single jump.
+            // Sample the actual displacement even when a paint is coalesced.
+            long now = Stopwatch.GetTimestamp();
+            left.SampleScroll(documentEditor.GetViewport().Y, now);
+            if (Stopwatch.GetElapsedTime(lastThumbPaint, now).TotalMilliseconds >= 6)
+            {
+                lastThumbPaint = now;
+                documentEditor.Update();
+            }
+        };
+        documentScrollbar.MouseCaptureChanged += (_, _) =>
+        {
+            if (documentScrollbar.Capture || lastThumbPaint == 0) return;
+            lastThumbPaint = 0;
+            documentEditor?.FinishWritingDrag();
         };
         EditorHost.Controls.Add(documentScrollbar);
         FileCommandsHost = new Panel { BackColor = Toolbar, Margin = Padding.Empty };
@@ -331,6 +352,7 @@ public sealed class TrialParagraphChrome : UserControl
         visiblePositions = positions;
         if (metadataChanged)
         {
+            top.EndSweep();
             left.ResetFocus();
             if (viewed >= 0 && viewed < paragraphs.Length)
             {
@@ -594,13 +616,27 @@ public sealed class TrialParagraphChrome : UserControl
 
     private Rectangle TopCopyBounds() => new Rectangle(Px(5), Px(7), Px(30), Px(28));
 
-    private Rectangle LeftCopyBounds(int y) => new Rectangle(ParagraphMenuWidth, y + Px(2),
+    private Rectangle LeftCopyBounds(int center) => new Rectangle(ParagraphMenuWidth, center - Px(22) / 2,
         ParagraphActionsWidth - ParagraphMenuWidth, Px(22));
 
-    private Rectangle ParagraphMenuBounds(int y) => new Rectangle(0, y + Px(2), ParagraphMenuWidth, Px(22));
+    private Rectangle ParagraphMenuBounds(int center) => new Rectangle(0, center - Px(22) / 2, ParagraphMenuWidth, Px(22));
 
     private Rectangle LeftViewport => documentEditor == null ? left.ClientRectangle :
         new Rectangle(0, documentEditor.Top, left.Width, documentEditor.ClientSize.Height);
+
+    internal int PinnedParagraphCenter => LeftViewport.Top + Px(16);
+
+    // Publish one center for painting, hover, copy, and the active paragraph menu.
+    // The last line carries the tools off screen before the next paragraph arrives.
+    internal void PinParagraphTools(List<int?> positions, int? lastCenter)
+    {
+        if (positions.Count == 0 || positions[0] is not int firstCenter) return;
+        int center = PinnedParagraphCenter;
+        if (lastCenter is int last) center = Math.Min(center, last);
+        if (positions.Count > 1 && positions[1] is int next)
+            center = Math.Min(center, next - LeftCopyBounds(0).Height - Px(3));
+        positions[0] = Math.Max(firstCenter, center);
+    }
 
     private int CopyFocusAt(Point point)
     {
@@ -653,11 +689,13 @@ public sealed class TrialParagraphChrome : UserControl
     {
         int next = viewed;
         if (activeChanged && caret >= 0) next = caret;
-        else if (viewed < 0 || (bodyScrolled && !ParagraphY(viewed).HasValue))
+        else if (viewed < 0 || bodyScrolled)
         {
+            // Follow the same edge in both directions. Waiting for the old
+            // anchor to disappear on an upward scroll skips a whole viewport.
             int firstVisible = firstPosition;
             while (firstVisible < PositionEnd && !ParagraphY(firstVisible).HasValue) firstVisible++;
-            if (firstVisible < PositionEnd) next = caret >= 0 && ParagraphY(caret).HasValue ? caret : firstVisible;
+            if (firstVisible < PositionEnd) next = !bodyScrolled && caret >= 0 && ParagraphY(caret).HasValue ? caret : firstVisible;
             else if (next < 0) next = caret;
         }
         rightAnchor = next;
@@ -799,13 +837,19 @@ public sealed class TrialParagraphChrome : UserControl
             left.ClearHover();
             left.ResetScroll();
             int topEdge = LeftViewport.Top;
-            UpdateViewport(transient, 25, new List<int?> { topEdge - Px(17) }, 0, selected, true);
+            var tail = new List<int?> { topEdge - line * 3, topEdge + line };
+            PinParagraphTools(tail, topEdge - Px(5));
+            UpdateViewport(transient, 25, tail, 0, selected, true);
             require(FindTarget(RailKind.Left, new Point(copyPoint.X, topEdge - 1)) == default &&
                 FindTarget(RailKind.Left, new Point(copyPoint.X, topEdge + 1)) == new Target(ActionKind.Copy, transient[25].Id),
-                "段首移出正文时，复制按钮可见部分与点击范围不一致");
-            UpdateViewport(transient, 25, new List<int?> { topEdge - Px(30) }, 0, selected, true);
+                "段尾移出正文时，复制按钮可见部分与点击范围不一致");
+            var leaving = new List<int?> { topEdge - line * 4 };
+            PinParagraphTools(leaving, topEdge - Px(30));
+            UpdateViewport(transient, 25, leaving, 0, selected, true);
             require(rightAnchor == 25 && FindTarget(RailKind.Left, copyPoint) == default,
-                "段首移出正文后仍有复制按钮，或丢失了当前段落的导航位置");
+                "段尾移出正文后仍有复制按钮，或丢失了当前段落的导航位置");
+            UpdateViewport(transient, 24, new List<int?> { topEdge, topEdge + line }, 0, selected, true);
+            require(rightAnchor == 24, "上滚时导航未跟随新进入视口的首段");
         }
         finally
         {
@@ -823,6 +867,17 @@ public sealed class TrialParagraphChrome : UserControl
             left.RefreshTargets();
             right.RefreshTargets();
         }
+    }
+
+    internal bool ParagraphToolsAt(int index, long id, int center)
+    {
+        if (ParagraphY(index) != center) return false;
+        var copy = LeftCopyBounds(center);
+        var point = new Point(copy.Left + copy.Width / 2, center);
+        if (copy.Top + copy.Height / 2 != center || FindTarget(RailKind.Left, point) != new Target(ActionKind.Copy, id))
+            return false;
+        return active != id || FindTarget(RailKind.Left, new Point(ParagraphMenuWidth / 2, center)) ==
+            new Target(ActionKind.ParagraphMenu, id);
     }
 
     private Target FindTarget(RailKind kind, Point point)
@@ -1069,7 +1124,7 @@ public sealed class TrialParagraphChrome : UserControl
             Color border = current ? Accent : checkedItem ? Color.Transparent : Border;
             DrawRounded(graphics, bounds, background, border, Px(7), current ? Px(1) + 0.45f : Px(1));
             if (checkedItem) DrawCenteredCheck(graphics, bounds, DraftPalette.Current.OnLocalSignal);
-            else TextRenderer.DrawText(graphics, (index + 1).ToString(), rail.Font, bounds, current ? Accent : QuietInk,
+            else TextRenderer.DrawText(graphics, (index + 1).ToString(), rail.Font, bounds, current ? Ink : QuietInk,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                 TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
         }
@@ -1442,6 +1497,11 @@ public sealed class TrialParagraphChrome : UserControl
         private Point lastMouse;
         private Target pressedTarget;
         private Keys clickModifiers;
+        private readonly Timer sweepTimer;
+        private int sweepIndex = -1;
+        private bool sweeping, sweepSelect;
+        private Point sweepPoint;
+        private readonly DraftRailBuffer buffer = new();
         public RailKind Kind { get; }
         public Target Hover { get; private set; }
         internal int FocusedRow { get; private set; } = -1;
@@ -1453,12 +1513,21 @@ public sealed class TrialParagraphChrome : UserControl
             BackColor = Paper;
             AccessibleName = name;
             TabStop = false;
-            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.Opaque | ControlStyles.ResizeRedraw, true);
             SetStyle(ControlStyles.Selectable, false);
+            if (kind == RailKind.Top)
+            {
+                sweepTimer = new Timer();
+                sweepTimer.Tick += (_, _) =>
+                {
+                    if (!Capture) { EndSweep(); return; }
+                    ContinueSweep(sweepPoint, tick: true);
+                };
+            }
             hoverDelay.Tick += (_, _) =>
             {
                 hoverDelay.Stop();
-                if (Hover.Action == ActionKind.Toggle) owner.ShowParagraphPeek(this, lastMouse, Hover);
+                if (sweepIndex < 0 && Hover.Action == ActionKind.Toggle) owner.ShowParagraphPeek(this, lastMouse, Hover);
             };
             motion.Tick += (_, _) =>
             {
@@ -1498,13 +1567,11 @@ public sealed class TrialParagraphChrome : UserControl
 
         internal void MoveIndicator(int from, int to, bool animate)
         {
-            // Crossfade adjacent marks only. Explicit navigation and large jumps
-            // must not travel through paragraphs that were never visible.
-            bool adjacent = animate && from >= 0 && to >= 0 && Math.Abs(from - to) == 1 &&
-                SystemInformation.IsMenuAnimationEnabled;
-            outgoingWeight = adjacent ? 1 - outgoingWeight : 0;
-            outgoingRow = adjacent ? from : -1;
-            if (adjacent) StartMotion();
+            // Fade between the two painted rows even when a frame spans multiple marks.
+            bool fade = animate && from >= 0 && to >= 0 && from != to && SystemInformation.IsMenuAnimationEnabled;
+            outgoingWeight = fade ? Math.Max(0.5f, 1 - outgoingWeight) : 0;
+            outgoingRow = fade ? from : -1;
+            if (fade) StartMotion();
             Invalidate();
         }
 
@@ -1547,7 +1614,7 @@ public sealed class TrialParagraphChrome : UserControl
             double lines = pixels == 0 ? 0 : Math.Abs((double)pixels) / owner.documentEditor.WritingLineHeight;
             recentLines = Math.Min(7, recentLines * decay + Math.Min(lines, 2.4) * (1 - decay) * 120 / ms);
             idleMilliseconds = pixels == 0 ? idleMilliseconds + ms : 0;
-            if (idleMilliseconds >= 70) recentLines = 0;
+            if (idleMilliseconds >= 55) recentLines = 0;
             bool next = recentLines >= (scrolling ? 1.4 : 2.85);
             // Pick one real page at each end of the transition. Re-evaluating
             // the nearest page every frame would pull the cue along with text.
@@ -1574,7 +1641,7 @@ public sealed class TrialParagraphChrome : UserControl
                 ScrollPhase = (ScrollPhase + Math.Min(ms, 35) / 1000 * Math.Tau * turnsPerSecond *
                     ScrollDirection) % Math.Tau;
             }
-            scrollProgress = Math.Clamp(scrollProgress + (float)(ms / (scrolling ? 74 : -96)), 0, 1);
+            scrollProgress = Math.Clamp(scrollProgress + (float)(ms / (scrolling ? 74 : -78)), 0, 1);
             if (scrollProgress == 0 || scrollProgress == 1) TransitionPage = null;
         }
 
@@ -1616,19 +1683,40 @@ public sealed class TrialParagraphChrome : UserControl
 
         protected override void OnPaint(PaintEventArgs e)
         {
+            buffer.Draw(e.Graphics, ClientSize, DrawRail);
             base.OnPaint(e);
-            owner.PaintRail(e.Graphics, this);
+        }
+
+        private void DrawRail(Graphics graphics)
+        {
+            graphics.Clear(BackColor);
+            owner.PaintRail(graphics, this);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
             UpdatePointer(e.Location);
+            if (sweepIndex >= 0 && Capture) ContinueSweep(e.Location, tick: false);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left) clickModifiers = ModifierKeys;
+            if (Kind == RailKind.Top && e.Button == MouseButtons.Left && clickModifiers == Keys.None)
+            {
+                var start = owner.FindTarget(Kind, e.Location);
+                if (start.Action == ActionKind.Toggle)
+                {
+                    hoverDelay.Stop();
+                    owner.HideParagraphPeek(this);
+                    sweepPoint = e.Location;
+                    sweepIndex = Array.FindIndex(owner.paragraphs, p => p.Id == start.Id);
+                    sweepSelect = !owner.selected.Contains(start.Id);
+                    sweepTimer.Interval = 270;
+                    sweepTimer.Start();
+                }
+            }
             if (Kind == RailKind.Left)
             {
                 // Never treat a press on the direction cue as a copy action.
@@ -1636,6 +1724,50 @@ public sealed class TrialParagraphChrome : UserControl
                 UpdatePointer(e.Location);
             }
             base.OnMouseDown(e);
+        }
+
+        private void ContinueSweep(Point point, bool tick)
+        {
+            sweepPoint = point;
+            if (point.Y < 0 || point.Y >= Height || sweepIndex < 0) return;
+            var strip = owner.MeasureTop();
+            if (strip.Count == 0) return;
+            int column = (point.X - strip.Start) / strip.Step;
+            int direction = point.X < strip.Start ? -1 : column >= strip.Count ? 1 : 0;
+            if (!sweeping && direction != 0) return;
+            if (tick && direction != 0)
+            {
+                owner.SetTopOffset(owner.firstTopItem + direction);
+                strip = owner.MeasureTop();
+            }
+            int next = Math.Min(owner.paragraphs.Length - 1,
+                owner.firstTopItem + Math.Clamp((point.X - strip.Start) / strip.Step, 0, strip.Count - 1));
+            if (next == sweepIndex && (sweeping || !tick)) return;
+            // Interpolate skipped cells. Reversing the drag applies the same operation.
+            sweeping = true;
+            sweepTimer.Interval = 90;
+            int previous = sweepIndex;
+            sweepIndex = next;
+            owner.SweepParagraphs?.Invoke(previous, next, sweepSelect);
+        }
+
+        internal void EndSweep()
+        {
+            sweepTimer?.Stop();
+            sweepIndex = -1;
+            sweeping = false;
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            if (!Capture) EndSweep();
+            base.OnMouseCaptureChanged(e);
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left) EndSweep();
+            base.OnMouseUp(e);
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -1665,6 +1797,7 @@ public sealed class TrialParagraphChrome : UserControl
         protected override void OnMouseClick(MouseEventArgs e)
         {
             base.OnMouseClick(e);
+            if (sweeping || (sweepIndex >= 0 && owner.FindTarget(Kind, e.Location).Action != ActionKind.Toggle)) return;
             if (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right) return;
             Target target = owner.FindTarget(Kind, e.Location);
             if (Kind == RailKind.Left)
@@ -1772,8 +1905,10 @@ public sealed class TrialParagraphChrome : UserControl
         {
             if (disposing)
             {
+                sweepTimer?.Dispose();
                 hoverDelay.Dispose();
                 motion.Dispose();
+                buffer.Dispose();
             }
             base.Dispose(disposing);
         }

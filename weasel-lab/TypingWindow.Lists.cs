@@ -59,7 +59,7 @@ public sealed partial class TypingWindow
         return true;
 
         (System.Text.RegularExpressions.Match Item, int LineStart, int LineEnd, int BodyStart) OrderedItemAt(int position) =>
-            DraftEditor.IsCodeBlockPosition(position) ? default : TrialDocumentEditor.OrderedItemAt(source, position);
+            DraftEditor.IsLiteralPosition(position) ? default : TrialDocumentEditor.OrderedItemAt(source, position);
     }
 
     private bool TryDraftOrderedBreak(bool soft)
@@ -67,6 +67,7 @@ public sealed partial class TypingWindow
         string source = draft.Text;
         int caret = DraftEditor.SourceSelectionStart;
         int selected = DraftEditor.SourceSelectionLength;
+        if (DraftEditor.IsLiteralPosition(caret)) return false;
         var (item, start, end, body) = TrialDocumentEditor.OrderedItemAt(source, caret);
         if (item == null || caret + selected > end) return false;
         if (caret < body)

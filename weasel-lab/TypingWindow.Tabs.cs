@@ -86,7 +86,7 @@ public sealed partial class TypingWindow
     private void InitializeDraftTabs()
     {
         draftTabPathTip = new DraftToolTip { AutoPopDelay = 4000 };
-        draftTabPathDelay = new Timer { Interval = 2000 };
+        draftTabPathDelay = new Timer { Interval = 600 };
         draftTabPathDelay.Tick += (_, _) =>
         {
             draftTabPathDelay.Stop();
@@ -196,6 +196,7 @@ public sealed partial class TypingWindow
         draftBodyMenu?.Close();
         draftParagraphMenu?.Close();
         HideDraftReviewMarkers();
+        HideDraftListControls();
         draftChrome.ClearCopyFeedback();
         ClearDraftNotice();
         previous.Document.Hide();
@@ -245,7 +246,13 @@ public sealed partial class TypingWindow
     {
         tab.View = new Panel { BackColor = DraftPalette.Current.TabStrip, Cursor = Cursors.Hand };
         tab.SelectButton = new DraftCommandButton { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        tab.CloseButton = new DraftCommandButton { Text = "×", IconKind = DraftCommandIcon.TabClose, Margin = Padding.Empty };
+        tab.CloseButton = new DraftCommandButton
+        {
+            Text = "×", IconKind = DraftCommandIcon.TabClose, Margin = Padding.Empty,
+            TabStop = false, TabPeer = tab.SelectButton
+        };
+        tab.SelectButton.TabPeer = tab.CloseButton;
+        tab.SelectButton.GotFocus += (_, _) => draftTabsFlow.ScrollControlIntoView(tab.View);
         tab.SelectButton.MouseEnter += (_, _) =>
         {
             HideDraftTabPath();

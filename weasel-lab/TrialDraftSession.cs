@@ -23,14 +23,36 @@ internal sealed class TrialDraftSession : IDisposable
         public bool Locked => Choice != Selection.None;
     }
 
+    internal readonly record struct ProposalChange(int Offset, int Length, string Replacement);
+
     internal sealed class Review
     {
         public bool Automatic;
+        public bool RequestedWhileComposing;
         public int Start;
         public int Length;
         public bool Stale;
-        public string Proposal;
-        public string ProposalSource;
+        private string proposal, proposalSource;
+        private List<ProposalChange> changes;
+        public bool PreviewHidden;
+        public string Proposal { get => proposal; set { proposal = value; changes = null; PreviewHidden = false; } }
+        public string ProposalSource { get => proposalSource; set { proposalSource = value; changes = null; } }
+
+        // Reuse the grapheme alignment used when accepting the suggestion.
+        // Offsets stay relative as surrounding edits move the sentence.
+        internal IReadOnlyList<ProposalChange> ProposalChanges
+        {
+            get
+            {
+                if (changes == null)
+                {
+                    changes = new();
+                    if (proposal != null && proposalSource != null)
+                        AppliedProposalDiff(proposalSource, proposal, Array.Empty<Code>(), changes);
+                }
+                return changes;
+            }
+        }
         public long ProposalSequence;
         public string BeforeEdit;
         public Code[] BeforeEditCodes;
@@ -194,11 +216,31 @@ internal sealed class TrialDraftSession : IDisposable
             Selected.Add(Paragraphs[index].Id);
     }
 
+    internal void SweepParagraphs(int from, int to, bool select)
+    {
+        if ((uint)from >= (uint)Paragraphs.Count || (uint)to >= (uint)Paragraphs.Count) return;
+        for (int i = Math.Min(from, to); i <= Math.Max(from, to); i++)
+        {
+            long id = Paragraphs[i].Id;
+            if (select) Selected.Add(id);
+            else Selected.Remove(id);
+        }
+        selectionAnchor = Paragraphs[to].Id;
+    }
+
     internal static void VerifyParagraphSelection(Action<bool, string> require)
     {
         using var sample = new TrialDraftSession();
         sample.Update("甲\n\n乙\n\n丙\n\n丁\n\n戊");
         long[] ids = sample.Paragraphs.Select(paragraph => paragraph.Id).ToArray();
+
+        sample.SweepParagraphs(0, 0, true);
+        sample.SweepParagraphs(4, 1, true);
+        sample.SweepParagraphs(1, 3, true);
+        require(sample.Selected.SetEquals(ids), "连续划选跳过了段落或重复翻转");
+        sample.SweepParagraphs(2, 4, false);
+        sample.SweepParagraphs(4, 3, false);
+        require(sample.Selected.SetEquals(ids[..2]), "划过已选段时没有按区间取消");
 
         Select(0, extend: false, additive: false);
         Select(4, extend: false, additive: true);
@@ -326,7 +368,7 @@ internal sealed class TrialDraftSession : IDisposable
         codes.AddRange(relative.Select(code => code with { Start = start + code.Start }));
 
     internal static (Code[] Codes, List<(int Start, int Length)> Highlights) AppliedProposalDiff(
-        string original, string replacement, Code[] relativeCodes)
+        string original, string replacement, Code[] relativeCodes, List<ProposalChange> preview = null)
     {
         int[] before = [.. StringInfo.ParseCombiningCharacters(original), original.Length];
         int[] after = [.. StringInfo.ParseCombiningCharacters(replacement), replacement.Length];
@@ -411,6 +453,9 @@ internal sealed class TrialDraftSession : IDisposable
 
         void MarkGap(int nextBefore, int nextAfter)
         {
+            if (beforePosition != nextBefore || afterPosition != nextAfter)
+                preview?.Add(new ProposalChange(before[beforePosition], before[nextBefore] - before[beforePosition],
+                    replacement[after[afterPosition]..after[nextAfter]]));
             if (afterPosition < nextAfter)
             {
                 changes.Add((after[afterPosition], after[nextAfter] - after[afterPosition]));
@@ -445,6 +490,11 @@ internal sealed class TrialDraftSession : IDisposable
             diff.Codes.SequenceEqual(new[] { sourceCodes[0], sourceCodes[1] with { Start = 2 }, sourceCodes[2] with { Start = 3 },
                 sourceCodes[4] with { Start = 8 }, sourceCodes[5] with { Start = 10 } }),
             "应用建议时多处高亮或未改汉字的原始键序对齐错误");
+        var preview = new Review { ProposalSource = "甲乙丙丁戊己", Proposal = "甲壹丙贰丁己" };
+        require(preview.ProposalChanges.SequenceEqual(new ProposalChange[] {
+            new(1, 1, "壹"), new(3, 0, "贰"), new(4, 1, "") }), "替换、插入与删除的原文位置未分开");
+        preview.Proposal = "甲乙丙丁戊庚";
+        require(preview.ProposalChanges.Single() == new ProposalChange(5, 1, "庚"), "重选仍显示上次的建议位置");
         RequireMarks("甲👨‍💻乙", "甲👨‍🔬乙", (1, "👨‍🔬".Length));
         RequireMarks("甲乙丙", "甲丙", (1, 1));
         RequireMarks("甲乙 丙", "甲 丙", (0, 1));
@@ -455,28 +505,30 @@ internal sealed class TrialDraftSession : IDisposable
                 "应用建议时删除点或 Unicode 字符高亮位置错误");
     }
 
-    public (int Start, int Length) CloudTargetAt(int caret, int selectionLength)
+    public (int Start, int Length) CloudTargetAt(int caret, int selectionLength, bool completedOnly = false)
     {
-        if (selectionLength > 0) return (caret, selectionLength);
-        if (AtCaret(caret) is not { } paragraph) return default;
+        if (!completedOnly && selectionLength > 0) return (caret, selectionLength);
+        var paragraph = AtCaret(caret);
+        if (paragraph == null && !completedOnly) return default;
 
-        int last = LastCloudBoundary(paragraph.Start, caret);
-        if (last == paragraph.Start)
+        // A new, still-empty paragraph has no entry yet. During composition
+        // the insertion point (or selection start) is a hard upper bound.
+        int index = paragraph == null ? Paragraphs.Count - 1 : Paragraphs.IndexOf(paragraph);
+        for (; index >= 0; index--)
         {
-            for (int index = Paragraphs.IndexOf(paragraph) - 1; index >= 0; index--)
-            {
-                var previous = Paragraphs[index];
-                int previousEnd = LastCloudBoundary(previous.Start, previous.End);
-                if (previousEnd > previous.Start)
-                    return ClosedCloudClause(previous.Start, previousEnd, previous.End);
-            }
-            last = caret;
-            while (last < paragraph.End && !IsCloudBoundary(last)) last++;
-            while (last < paragraph.End && IsCloudBoundary(last)) last++;
-            return ClauseSpan(paragraph.Start, last, paragraph.End);
+            var candidate = Paragraphs[index];
+            int limit = Math.Min(caret, candidate.End);
+            if (limit <= candidate.Start) continue;
+            int boundary = LastCloudBoundary(candidate.Start, limit);
+            if (boundary > candidate.Start) return ClosedCloudClause(candidate.Start, boundary, limit);
+            if (completedOnly && candidate.End < caret)
+                return ClauseSpan(candidate.Start, candidate.End, candidate.End);
         }
-
-        return ClosedCloudClause(paragraph.Start, last, caret);
+        if (completedOnly) return default;
+        int last = caret;
+        while (last < paragraph.End && !IsCloudBoundary(last)) last++;
+        while (last < paragraph.End && IsCloudBoundary(last)) last++;
+        return ClauseSpan(paragraph.Start, last, paragraph.End);
     }
 
     private int LastCloudBoundary(int start, int last)

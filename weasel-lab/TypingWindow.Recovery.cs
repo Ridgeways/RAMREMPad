@@ -77,18 +77,24 @@ public sealed partial class TypingWindow
         catch (Exception error) when (IsFileError(error)) { }
     }
 
+    private IEnumerable<ClosedFile> OpenFilesForRestart()
+    {
+        return draftTabs.Where(tab => tab.Path != null).Select(tab =>
+        {
+            Point scroll = tab == activeDraftTab ? tab.Document.GetViewport() : tab.Viewport;
+            return new ClosedFile(tab.Path, tab.Document.SourceSelectionStart, scroll.X, scroll.Y, !tab.Document.IsRendered);
+        });
+    }
+
     private void SaveClosedWindowFiles()
     {
-        if (!DraftReopenFiles || !draftTabs.Any(tab => tab.Path != null))
+        if (updateCloseApproved && updateReopenFiles == null) return;
+        if (!DraftReopenFiles || (updateReopenFiles == null && !draftTabs.Any(tab => tab.Path != null)))
         {
             ClearClosedWindowFiles();
             return;
         }
-        var files = draftTabs.Where(tab => tab.Path != null).Select(tab =>
-        {
-            Point scroll = tab == activeDraftTab ? tab.Document.GetViewport() : tab.Viewport;
-            return new ClosedFile(tab.Path, tab.Document.SourceSelectionStart, scroll.X, scroll.Y, !tab.Document.IsRendered);
-        }).ToArray();
+        var files = updateReopenFiles ?? OpenFilesForRestart().ToArray();
         try
         {
             CheckDraftRecoveryPath(closedWindowPath);

@@ -83,12 +83,12 @@ public sealed partial class TypingWindow
         {
             bool custom = Selection.Preset == "custom";
             DraftPalette palette = DraftPalette.FromSettings(Selection);
-            sample.Apply(palette.Paper, palette.Ink, palette.Accent);
+            sample.Apply(palette.Paper, palette.Ink, palette.LocalSignal);
             colors.Visible = custom;
             if (!custom) return;
             SetSwatch(background, ReadColor(Selection.Background, palette.Paper));
             SetSwatch(ink, ReadColor(Selection.Text, palette.Ink));
-            SetSwatch(accent, ReadColor(Selection.Accent, palette.Accent));
+            SetSwatch(accent, ReadColor(Selection.Accent, palette.LocalSignal));
         }
 
         private static Color ReadColor(string value, Color fallback) =>

@@ -14,13 +14,14 @@ public sealed partial class TypingWindow
         DraftThemeSettings Theme = null, int UiZoom = DraftZoomDefault, double? NavigationFraction = null, bool AutoSave = true,
         Keys CloudReviewShortcut = DefaultCloudReviewShortcut, Keys CloudUndoShortcut = DefaultCloudUndoShortcut,
         Dictionary<string, DraftInputOptions> InputOptions = null, DraftWindowPlacement WindowPlacement = null,
-        Keys? CloudApplyShortcut = null, bool ReopenFiles = true);
+        Keys? CloudApplyShortcut = null, bool ReopenFiles = true, bool CheckUpdates = true);
 
     private string draftPreferencesPath;
     private Timer draftLayoutSaveTimer;
     private bool showingDraftSettings;
     private bool DraftAutoSaveEnabled { get; set; } = true;
     private bool DraftReopenFiles { get; set; } = true;
+    private bool DraftCheckUpdates { get; set; } = true;
     private bool DraftUsesXiaohe => lab.CurrentInputScheme == RimeLab.XiaoheSchema;
 
     private void LoadDraftPreferences(bool includeLayout = true)
@@ -40,6 +41,7 @@ public sealed partial class TypingWindow
             draftWindowPlacement = savedDraftWindowPlacement = preferences.WindowPlacement;
         DraftAutoSaveEnabled = preferences.AutoSave;
         DraftReopenFiles = preferences.ReopenFiles;
+        DraftCheckUpdates = preferences.CheckUpdates;
         Keys reviewShortcut = preferences.CloudReviewShortcut;
         Keys undoShortcut = preferences.CloudUndoShortcut;
         if (reviewShortcut == undoShortcut || CloudShortcutError(reviewShortcut) != null || CloudShortcutError(undoShortcut) != null)
@@ -101,6 +103,8 @@ public sealed partial class TypingWindow
         }
         DraftAutoSaveEnabled = preferences.AutoSave;
         DraftReopenFiles = preferences.ReopenFiles;
+        DraftCheckUpdates = preferences.CheckUpdates;
+        if (!DraftCheckUpdates) CancelAutomaticUpdateCheck();
         if (!DraftReopenFiles) ClearClosedWindowFiles();
         ApplyDraftCloudShortcuts(preferences.CloudReviewShortcut, preferences.CloudUndoShortcut, applyShortcut);
         ApplyDraftInputOptions(preferences.InputOptions);
@@ -163,7 +167,7 @@ public sealed partial class TypingWindow
             current ??= new DraftPreferences(lab.CurrentInputScheme, popup.VerticalLayout, CurrentDraftTheme,
                 AutoSave: DraftAutoSaveEnabled, CloudReviewShortcut: draftCloudReviewShortcut,
                 CloudUndoShortcut: draftCloudUndoShortcut, InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut,
-                ReopenFiles: DraftReopenFiles);
+                ReopenFiles: DraftReopenFiles, CheckUpdates: DraftCheckUpdates);
             WriteDraftPreferences(current with { UiZoom = draftZoomPercent, NavigationFraction = draftChrome.NavigationFraction });
         }
         catch (Exception error) when (IsFileError(error) || error is JsonException) { SetDraftStatus("无法保存界面布局"); }
@@ -187,15 +191,28 @@ public sealed partial class TypingWindow
     {
         var original = new DraftPreferences(lab.CurrentInputScheme, popup.VerticalLayout, CurrentDraftTheme,
             AutoSave: DraftAutoSaveEnabled, CloudReviewShortcut: draftCloudReviewShortcut, CloudUndoShortcut: draftCloudUndoShortcut,
-            InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut, ReopenFiles: DraftReopenFiles);
+            InputOptions: draftInputOptions, CloudApplyShortcut: draftCloudApplyShortcut, ReopenFiles: DraftReopenFiles,
+            CheckUpdates: DraftCheckUpdates);
         var custom = new DraftThemeSettings("custom", "#FBF4E5", "#292722", "#206D59");
+        foreach (var theme in new[] { DraftThemeSettings.Default, new DraftThemeSettings("warm"),
+            new DraftThemeSettings("dark"), custom })
+        {
+            var palette = DraftPalette.FromSettings(theme);
+            require(palette.SelectedInk == palette.Ink && palette.CloudSelectedInk == palette.Ink &&
+                palette.CloudEmphasisInk == palette.Ink, "选中标签和改句建议应沿用主题文字色");
+            require(palette.CloudPaper != palette.CloudSelected && palette.CloudSelected != palette.CloudEmphasis,
+                "原文标记、建议气泡和悬停底色应能区分");
+            require(palette.InkOnSignal(palette.CloudSignal) == (palette.IsDark ? palette.Paper : palette.Ink),
+                "粉色主按钮应使用主题里的深色文字");
+        }
         var configured = new DraftPreferences("ramrempad_pinyin", false, custom, AutoSave: false,
             CloudReviewShortcut: Keys.Control | Keys.Shift | Keys.R, CloudUndoShortcut: Keys.F9, CloudApplyShortcut: Keys.F10,
-            ReopenFiles: false);
+            ReopenFiles: false, CheckUpdates: false);
         require(JsonSerializer.Deserialize<DraftPreferences>("{}")?.AutoSave == true,
             "旧设置缺少自动保存选项时未默认开启");
         var legacy = JsonSerializer.Deserialize<DraftPreferences>("{\"CloudUndoShortcut\":" + (int)Keys.F9 + "}");
         require(legacy.ReopenFiles, "旧设置应默认恢复上次窗口中的文件");
+        require(legacy.CheckUpdates, "旧设置应默认检查正式版更新");
         WriteDraftPreferences(legacy);
         LoadDraftPreferences();
         require(legacy.CloudApplyShortcut == null && draftCloudReviewShortcut == DefaultCloudReviewShortcut &&
@@ -213,6 +230,7 @@ public sealed partial class TypingWindow
         SaveDraftLayout();
         DraftAutoSaveEnabled = true;
         DraftReopenFiles = true;
+        DraftCheckUpdates = true;
         ApplyDraftCloudShortcuts(DefaultCloudReviewShortcut, DefaultCloudUndoShortcut);
         lab.SelectInputScheme(RimeLab.XiaoheSchema);
         popup.VerticalLayout = true;
@@ -222,6 +240,7 @@ public sealed partial class TypingWindow
             "重读设置没有恢复全拼、布局和自定义主题");
         require(!DraftAutoSaveEnabled, "界面布局保存或重读设置时丢失了自动保存开关");
         require(!DraftReopenFiles, "保存布局或重读设置时丢失了文件恢复开关");
+        require(!DraftCheckUpdates, "保存布局或重读设置时丢失了更新检查开关");
         require(draftCloudReviewShortcut == configured.CloudReviewShortcut && draftCloudUndoShortcut == configured.CloudUndoShortcut &&
             draftCloudApplyShortcut == configured.CloudApplyShortcut &&
             draftTools.GetToolTip(draftCloudSwitch) == "改句快捷键 Ctrl+Shift+R" &&
@@ -350,7 +369,8 @@ public sealed partial class TypingWindow
                 Rectangle tab = GetTabRect(i);
                 var box = RectangleF.Inflate(tab, -2 * scale, -scale);
                 if (box.Width <= 1 || box.Height <= 1) continue;
-                Color ink = contrast ? SystemColors.WindowText : selected ? palette.Accent : palette.SecondaryInk;
+                Color ink = contrast ? SystemColors.WindowText : selected ? palette.SelectedInk :
+                    i == hot ? palette.Ink : palette.SecondaryInk;
                 if (selected || i == hot)
                 {
                     using var shape = DraftChromeShape(box, 7 * scale);
@@ -454,6 +474,24 @@ public sealed partial class TypingWindow
             MinimumSize = new Size(Px(220), Px(27))
         };
         filePage.Controls.Add(reopenFiles);
+        const string updatesLabel = "启动时自动检查更新";
+        var updates = new DraftModelSwitch
+        {
+            Text = updatesLabel, AccessibleName = updatesLabel, Checked = DraftCheckUpdates,
+            AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(94)),
+            MinimumSize = new Size(Px(220), Px(27))
+        };
+        filePage.Controls.Add(updates);
+        var versionLabel = new Label
+        {
+            ForeColor = TrialDocumentEditor.SecondaryInk, AutoSize = true, MaximumSize = new Size(Px(320), 0),
+            Location = new Point(Px(14), Px(128))
+        };
+        void UpdateVersionLabel() => versionLabel.Text = $"当前版本 {DraftUpdate.Current}　·　" +
+            (updates.Checked ? "每天检查一次，确认后下载" : "可在「文件」中手动检查");
+        updates.CheckedChanged += (_, _) => UpdateVersionLabel();
+        UpdateVersionLabel();
+        filePage.Controls.Add(versionLabel);
 
         var choices = RimeLab.InputSchemes.Where(item => lab.HasInputScheme(item.Id)).ToArray();
         var scheme = AddChoice("输入方案", choices.Select(item => item.Name).ToArray(),
@@ -494,7 +532,7 @@ public sealed partial class TypingWindow
                 SaveDraftPreferences(new DraftPreferences(choices[scheme.SelectedIndex].Id, orientation.SelectedIndex == 0,
                     theme.Selection, AutoSave: autoSave.Checked, CloudReviewShortcut: cloudReviewKey.Shortcut,
                     CloudUndoShortcut: cloudUndoKey.Shortcut, InputOptions: inputOptions.Values,
-                    CloudApplyShortcut: cloudApplyKey.Shortcut, ReopenFiles: reopenFiles.Checked),
+                    CloudApplyShortcut: cloudApplyKey.Shortcut, ReopenFiles: reopenFiles.Checked, CheckUpdates: updates.Checked),
                     shapeTable.PendingChange);
                 if (shapeTable.PendingChange != null && lab.ShapeTableRestartRequired)
                     SetDraftStatus("个人形码表已保存，重启 RAMREMPad 后生效");

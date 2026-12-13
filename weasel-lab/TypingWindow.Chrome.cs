@@ -241,7 +241,11 @@ public sealed partial class TypingWindow
             AddFileCommand("设置…", "Ctrl+,", ShowDraftSettings);
             AddFileCommand("模型设置…", "", ShowDraftCloudSettings);
             AddFileCommand("云端用量", "", () => Post(ShowDraftCloudUsageFromFileMenu));
+            draftFileMenu.Items.Add(new ToolStripSeparator());
+            AddFileCommand("检查更新", "", () => Post(CheckDraftUpdates));
         }
+        draftFileMenu.Items[draftFileMenu.Items.Count - 1].Text = availableUpdate == null
+            ? "检查更新" : $"检查更新  ·  v{availableUpdate}";
         draftFileMenu.Show(draftFileButton, new Point(0, draftFileButton.Height));
 
         void AddFileCommand(string text, string shortcut, Action run)
@@ -330,7 +334,8 @@ public sealed partial class TypingWindow
             draftTools.SetToolTip(draftLanguageButton, capitals ? "Caps Lock 已开启，再按一次恢复原输入模式" : "切换中英文（单按 Shift）");
         }
         draftLanguageButton.Selected = capitals || english;
-        string message = draftNotice ?? (DraftAutoSaveEnabled ? activeDraftTab?.AutoSaveIssue : null) ?? draftModelActivity ?? "";
+        string message = draftNotice ?? (DraftAutoSaveEnabled ? activeDraftTab?.AutoSaveIssue : null) ?? draftModelActivity ??
+            (availableUpdate == null ? "" : $"发现新版 {availableUpdate}，请在「文件」中检查更新");
         status.ForeColor = DraftPalette.Current.SecondaryInk;
         if (status.Text == message) return;
         status.Text = message;
@@ -398,6 +403,8 @@ public sealed partial class TypingWindow
         private bool dropDownIndicator;
         public DraftCommandIcon IconKind { get; init; }
         public int TabCloseSpace { get; set; }
+        internal DraftCommandButton TabPeer { get; set; }
+        internal bool HasTabFocus => Focused || TabPeer?.Focused == true;
         public bool Cloud { get; init; }
         public bool QuietCloud { get; init; }
         public bool DropDownIndicator
@@ -421,6 +428,8 @@ public sealed partial class TypingWindow
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); TabPeer?.Invalidate(); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); TabPeer?.Invalidate(); }
         protected override void OnVisibleChanged(EventArgs e)
         {
             if (!Visible) hovered = false;
@@ -431,7 +440,7 @@ public sealed partial class TypingWindow
         {
             Graphics graphics = e.Graphics;
             var palette = DraftPalette.Current;
-            Color accent = Cloud && !QuietCloud ? palette.CloudAccent : palette.Accent;
+            Color accent = Cloud && !QuietCloud ? palette.CloudFocus : palette.Accent;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float dpi = DeviceDpi / 96f * DraftControlUiScale(this);
             bool tabClose = IconKind == DraftCommandIcon.TabClose;
@@ -449,10 +458,10 @@ public sealed partial class TypingWindow
             }
             else if (TabCloseSpace > 0 && !selected)
             {
-                // The entire slot selects an inactive file, including the space
-                // where its close button will appear after activation.
-                bounds.X = 0;
-                bounds.Width = Width;
+                // Leave the hit area intact, but keep both sides of the focus
+                // stroke inside the control's clip, including at fractional DPI.
+                bounds.X = dpi;
+                bounds.Width = Width - 2 * dpi;
             }
             if (bounds.Width <= 0 || bounds.Height <= 0) return;
             bool scrollToEnd = IconKind == DraftCommandIcon.ScrollToEnd;
@@ -461,10 +470,10 @@ public sealed partial class TypingWindow
                 float size = Math.Min(22 * dpi, Math.Min(bounds.Width, bounds.Height));
                 bounds = new RectangleF((Width - size) / 2, (Height - size) / 2, size, size);
             }
-            if (tabClose || scrollToEnd || selected && !QuietCloud || hovered || Focused)
+            if (tabClose || scrollToEnd || selected && !QuietCloud || hovered || HasTabFocus)
             {
                 using var shape = DraftChromeShape(bounds, 6 * dpi);
-                Color background = tabClose ? (hovered ? palette.TabCloseHover : palette.Selected) :
+                Color background = tabClose ? (hovered ? palette.CloudEmphasis : palette.Selected) :
                     QuietCloud ? palette.PopupPaper :
                     Cloud ? (selected ? palette.CloudSelected : palette.CloudPaper) :
                     (selected ? palette.Selected : palette.Hover);
@@ -480,19 +489,21 @@ public sealed partial class TypingWindow
                     float center = Padding.Left + labelWidth / 2f;
                     graphics.DrawLine(marker, center - halfLength, y, center + halfLength, y);
                 }
-                if (Focused && ShowFocusCues)
+                // The close button overlaps the label's right edge. Both paint
+                // their portion of the same outline, without an internal seam.
+                if (HasTabFocus && (TabPeer != null || ShowFocusCues))
                 {
                     using var outline = new Pen(accent, dpi);
                     graphics.DrawPath(outline, shape);
                 }
             }
 
-            Color ink = !QuietCloud && (Cloud || selected) ? accent : palette.SecondaryInk;
-            if (hovered && !Cloud || QuietCloud && selected) ink = palette.Ink;
+            Color ink = selected && !QuietCloud ? (Cloud ? palette.CloudSelectedInk : palette.SelectedInk)
+                : hovered || selected || Focused ? palette.Ink : palette.SecondaryInk;
             if (tabClose)
             {
                 // Use the same typeface and stroke weight as the file name.
-                ink = hovered ? palette.TabCloseInk : palette.SecondaryInk;
+                ink = hovered ? palette.CloudEmphasisInk : palette.SecondaryInk;
             }
             if (scrollToEnd)
             {
@@ -555,7 +566,7 @@ public sealed partial class TypingWindow
             var palette = DraftPalette.Current;
             bool highContrast = SystemInformation.HighContrast;
             Color background = highContrast ? SystemColors.Window : Parent?.BackColor ?? palette.Chrome;
-            Color accent = highContrast ? SystemColors.Highlight : Cloud ? palette.CloudAccent : palette.Accent;
+            Color accent = highContrast ? SystemColors.Highlight : Cloud ? palette.CloudFocus : palette.Accent;
             Color signal = highContrast ? SystemColors.Highlight : Cloud ? palette.CloudSignal : palette.LocalSignal;
             Color outline = highContrast ? SystemColors.WindowText : palette.QuietIcon;
             Color ink = highContrast ? SystemColors.WindowText : palette.SecondaryInk;

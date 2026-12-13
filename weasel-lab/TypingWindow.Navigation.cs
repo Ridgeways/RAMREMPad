@@ -271,7 +271,7 @@ public sealed partial class TypingWindow
                     int lineStart = match == 0 ? -1 : source.LastIndexOf('\n', match - 1);
                     int lineEnd = source.IndexOf('\n', match + query.Length);
                     int bodyStart = lineStart + 1;
-                    if (rendered && match - bodyStart < 96 && DraftCodeBlock.Find(draft.CodeBlocks, bodyStart) < 0)
+                    if (rendered && match - bodyStart < 96 && !DraftEditor.IsLiteralPosition(bodyStart))
                     {
                         int prefixEnd = Math.Min(lineEnd < 0 ? source.Length : lineEnd, bodyStart + 97);
                         int markerEnd = bodyStart + DraftInlineBody(source[bodyStart..prefixEnd]).Start;
@@ -317,7 +317,7 @@ public sealed partial class TypingWindow
             ReadOnlySpan<char> line = source.AsSpan(offset, stop - offset);
             int indent = 0;
             while (indent < line.Length && indent < 4 && line[indent] == ' ') indent++;
-            if (indent < 4 && indent < line.Length && line[indent] == '#')
+            if (indent < 4 && indent < line.Length && line[indent] == '#' && !DraftEditor.IsLiteralPosition(offset))
             {
                 var prefix = TrialDocumentEditor.GetHeadingPrefix(line.ToString());
                 if (prefix.Success)
@@ -460,7 +460,7 @@ public sealed partial class TypingWindow
         int left = e.Bounds.Left + DraftPopupPixels(8 + Math.Min(4, item.Depth) * 10);
         var textBounds = Rectangle.FromLTRB(left, e.Bounds.Top, e.Bounds.Right - DraftPopupPixels(7), e.Bounds.Bottom);
         if (textBounds.Width > 0)
-            TextRenderer.DrawText(e.Graphics, item.Label, draftNavigationList.Font, textBounds, selected ? palette.Accent : palette.Ink,
+            TextRenderer.DrawText(e.Graphics, item.Label, draftNavigationList.Font, textBounds, selected ? palette.SelectedInk : palette.Ink,
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter);
     }
 }

@@ -358,9 +358,14 @@ public sealed partial class TypingWindow
             "单字辅码与实际筛选的码表不一致");
         DraftEditor.DocumentText = "";
         DraftEditor.RestoreViewport(Point.Empty);
+        // A preceding window test can leave this form deactivated on an
+        // isolated desktop. The popup is only visible in an active window.
+        if (compositionHidden) OnActivated(EventArgs.Empty);
         foreach (char key in "veyh") require(DispatchEditorCharacter(key), "无法输入辅码候选验收词");
         int single = CandidateEntries().FindIndex(item => item.Text == "这");
-        require(popup.IsShowing && single >= 0 && popup.ShapeHintAt(single) == null, "只输入拼音时显示了辅码");
+        require(popup.IsShowing, "辅码验收未显示候选框");
+        require(single >= 0, "辅码验收缺少单字候选");
+        require(popup.ShapeHintAt(single) == null, "只输入拼音时显示了辅码");
 
         require(DispatchEditorCharacter(';'), "无法进入辅码筛选");
         var choices = CandidateEntries();
@@ -373,6 +378,37 @@ public sealed partial class TypingWindow
         require(lab.Input() == "veyh" && single >= 0 && popup.ShapeHintAt(single) == null, "退掉辅码入口后仍显示辅码");
 
         CancelComposition();
+        foreach (char key in "xkma/q") require(DispatchEditorCharacter(key), "无法输入词内间接辅");
+        int phrase = CandidateEntries().FindIndex(item => item.Text == "形码");
+        require(phrase >= 0 && popup.ShapeHintAt(phrase) == "qa" &&
+            RimeLab.InlineShapeSlot("ve/qcxkma9/q") == 2 && RimeLab.InlineShapeSlot("xkma/q9") == 1 &&
+            RimeLab.InlineShapeSlot("xkma/qave") == -1 && lab.InlineShapeHint("𠀀码", 1) == "qa",
+            "间接辅未按斜杠所在音节提供单字完整形码");
+        Choose(CandidateEntries()[phrase], TrialDraftSession.Selection.Pointer);
+        require(draft.Text == "形码" && lab.Input().Length == 0, "词组带入了间接辅提示");
+
+        foreach (var (keys, prefix, remaining) in new[]
+        {
+            ("xkma", "形", "码"), ("gs7ma", "公", "码"), ("gsxkma", "公", "形码")
+        })
+        {
+            DraftEditor.DocumentText = "";
+            foreach (char key in keys) require(DispatchEditorCharacter(key), "无法输入分段选词键序");
+            for (int page = 0; page < 12 && !nativeCandidates.Contains(prefix); page++)
+                if (!SendNavigation(PageDownKey)) break;
+            int index = Array.IndexOf(nativeCandidates, prefix);
+            require(index >= 0, "分段选词找不到首字 · " + keys);
+            Choose((prefix, index), TrialDraftSession.Selection.Number);
+            require(DispatchEditorCharacter('/') && DispatchEditorCharacter('q') &&
+                selectedPreeditPrefix == prefix && lab.Input() == keys + "/q", "分段选词后间接辅丢失前缀 · " + keys);
+            var pending = CandidateEntries();
+            int match = pending.FindIndex(item => item.Text == remaining);
+            require(match >= 0 && popup.ShapeHintAt(match) == "qa", "分段选词后间接辅未对准剩余音节 · " + keys);
+            Choose(pending[match], TrialDraftSession.Selection.Pointer);
+            require(draft.Text == prefix + remaining && lab.Input().Length == 0, "分段选择间接辅候选上屏错误 · " + keys);
+        }
+
+        DraftEditor.DocumentText = "";
         foreach (char key in "ve;qc") require(DispatchEditorCharacter(key), "无法输入单字辅筛验收键序");
         Choose(CandidateEntries().First(item => item.Text == "这"), TrialDraftSession.Selection.Pointer);
         require(draft.Text == "这" && lab.Input().Length == 0, "选择带辅码的单字时带入了标注");

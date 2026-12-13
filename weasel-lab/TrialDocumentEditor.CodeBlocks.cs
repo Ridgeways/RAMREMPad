@@ -170,9 +170,9 @@ public sealed partial class TrialDocumentEditor
                     continue;
                 }
                 int end = LineEnd(lastDocument, offset);
-                if (lastDocument.AsSpan(offset, end - offset).Contains('`'))
+                if (TableAt(offset) == null && lastDocument.AsSpan(offset, end - offset).Contains('`'))
                 {
-                    foreach (var run in NestedInlineRuns(lastDocument[offset..end], 0))
+                    foreach (var run in NestedInlineRuns(MaskMath(lastDocument[offset..end], offset), 0))
                     {
                         if (run.Kind != "code") continue;
                         int start = offset + run.BodyStart;
@@ -267,11 +267,17 @@ public sealed partial class TrialDocumentEditor
         finally { saved.ReleaseHdc(savedDc); }
     }
 
-    internal Bitmap CaptureWritingFrame()
+    internal Bitmap CaptureWritingFrame(bool fromScrollBuffer = false)
     {
         var image = new Bitmap(ClientSize.Width, ClientSize.Height, PixelFormat.Format32bppRgb);
         using var graphics = Graphics.FromImage(image);
-        DrawWritingFrame(graphics);
+        if (fromScrollBuffer)
+        {
+            IntPtr dc = graphics.GetHdc();
+            try { PresentMotionFrame(dc); }
+            finally { graphics.ReleaseHdc(dc); }
+        }
+        else DrawWritingFrame(graphics);
         return image;
     }
 

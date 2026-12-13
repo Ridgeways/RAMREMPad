@@ -62,17 +62,18 @@ public sealed partial class TypingWindow
             bool leftAligned = VisualStyle == DraftSettingsButtonStyle.Navigation || Chevron;
             Color surface = contrast ? SystemColors.Window : Parent?.BackColor ?? palette.Paper;
             Color signal = Cloud ? palette.CloudSignal : palette.LocalSignal;
-            Color accent = Cloud ? palette.CloudAccent : palette.Accent;
+            Color accent = Cloud ? palette.CloudFocus : palette.Accent;
             Color selection = Cloud ? palette.CloudSelected : palette.Selected;
-            Color hover = Cloud ? DraftPalette.Blend(surface, signal, 0.13) : palette.Hover;
+            Color hover = Cloud ? palette.CloudPaper : palette.Hover;
             Color fill = pressed || Selected ? selection : hot ? hover : outlined ? palette.PopupPaper : surface;
-            Color ink = hot || selected || outlined ? palette.Ink : palette.SecondaryInk;
+            Color ink = pressed || Selected ? (Cloud ? palette.CloudSelectedInk : palette.SelectedInk)
+                : hot || outlined ? palette.Ink : palette.SecondaryInk;
             Color border = outlined ? (hot ? palette.SecondaryInk : palette.Border) : Color.Empty;
             if (primary && Enabled)
             {
-                fill = pressed ? DraftPalette.Blend(signal, palette.Ink, 0.17) :
-                    hot ? DraftPalette.Blend(signal, palette.Ink, 0.08) : signal;
-                ink = DraftPalette.Opposite(fill);
+                fill = pressed ? DraftPalette.Blend(signal, accent, 0.18) :
+                    hot ? DraftPalette.Blend(signal, Color.White, 0.18) : signal;
+                ink = palette.InkOnSignal(fill);
             }
             if (!Enabled)
             {

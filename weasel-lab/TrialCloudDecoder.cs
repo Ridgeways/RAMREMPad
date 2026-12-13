@@ -353,7 +353,7 @@ public sealed class TrialCloudDecoder
         }
         catch (JsonException)
         {
-            throw new InvalidOperationException("模型接口没有返回可用结果。");
+            throw new InvalidOperationException("已收到回复，但格式不符合要求。请检查接口类型和模型返回的 JSON。");
         }
     }
 

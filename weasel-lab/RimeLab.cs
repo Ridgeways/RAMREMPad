@@ -597,6 +597,34 @@ public sealed class RimeLab : IDisposable
         character.Utf16SequenceLength == candidate.Length
             ? auxiliaryShapeCodes.GetValueOrDefault(candidate) : null;
 
+    // The inline translator returns a whole phrase even when only one
+    // syllable has a shape constraint. Count slots, not UTF-16 units.
+    internal static int InlineShapeSlot(ReadOnlySpan<char> keys)
+    {
+        int slot = 0;
+        for (int i = 0; i < keys.Length; slot++)
+        {
+            while (i < keys.Length && keys[i] is ' ' or '`') i++;
+            if (i + 2 > keys.Length || !IsDoublePinyinSyllable(keys.Slice(i, 2), XiaoheSchema)) break;
+            i += 2;
+            if (i < keys.Length && keys[i] is '7' or '8' or '9' or '0') i++;
+            int length = XiaoheInlineAuxiliaryLength(keys[i..]);
+            if (length == 0) continue;
+            i += length;
+            if (i < keys.Length && keys[i] is '7' or '8' or '9' or '0') i++;
+            if (i == keys.Length) return slot;
+        }
+        return -1;
+    }
+
+    internal string InlineShapeHint(string candidate, int slot)
+    {
+        if (slot < 0 || string.IsNullOrEmpty(candidate)) return null;
+        foreach (Rune glyph in candidate.EnumerateRunes())
+            if (slot-- == 0) return AuxiliaryShapeCode(glyph.ToString());
+        return null;
+    }
+
     internal bool MatchesInlineAuxiliary(string keys, string candidate)
     {
         if (!UsesInlineAuxiliary(keys, CurrentInputScheme)) return true;

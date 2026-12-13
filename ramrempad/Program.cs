@@ -20,11 +20,16 @@ internal static class RAMREMPadProgram
         {
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new InvalidOperationException("RAMREMPad 需要 64 位 Windows。");
+            if (args.Length == 4 && args[0] == "--apply-update")
+                return DraftUpdate.Apply(args);
             if (args.Length > 1 || (!smoke && args.Length == 1 && args[0].StartsWith("--", StringComparison.Ordinal)))
                 throw new ArgumentException("请直接启动 RAMREMPad，或提供一个本地 Markdown 或纯文本文件。");
 
             string initialPath = smoke || args.Length == 0 ? null : Path.GetFullPath(args[0]);
-            return Run(smoke, initialPath);
+            if (!smoke) DraftUpdate.CleanupAfterRestart();
+            int result = Run(smoke, initialPath);
+            if (!smoke && result == 0) DraftUpdate.StartPending();
+            return result;
         }
         catch (Exception error)
         {

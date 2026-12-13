@@ -79,12 +79,12 @@ public sealed class CandidatePopup : IDisposable
             {
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 using var shape = RoundedPath(ClientRectangle, Radius);
-                using var fill = new SolidBrush(Active ? DraftPalette.Current.CandidateSelected : TrialDocumentEditor.Hover);
+                using var fill = new SolidBrush(Active ? DraftPalette.Current.Selected : TrialDocumentEditor.Hover);
                 e.Graphics.FillPath(fill, shape);
             }
             var bounds = Rectangle.Inflate(ClientRectangle, -Inset, -VerticalInset);
             if (bounds.Width <= 1) return;
-            Color color = Active ? DraftPalette.Current.CandidateInk : ForeColor;
+            Color color = Active ? DraftPalette.Current.SelectedInk : ForeColor;
             e.Graphics.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
             using var format = TrayTextFormat(Wrap);
             if (Number != null)
@@ -234,6 +234,9 @@ public sealed class CandidatePopup : IDisposable
             AccessibleName = "光标旁的输入候选"
         };
         popupHost = quietStyle ? surface : new DraftScrollFrame(surface) { BackColor = surface.BackColor };
+        popupHost.LocationChanged += (_, _) => VisibleBoundsChanged?.Invoke();
+        popupHost.SizeChanged += (_, _) => VisibleBoundsChanged?.Invoke();
+        popupHost.VisibleChanged += (_, _) => VisibleBoundsChanged?.Invoke();
         popupHost.Hide();
         owner.Controls.Add(popupHost);
         owner.ClientSizeChanged += PlacementChanged;
@@ -295,6 +298,7 @@ public sealed class CandidatePopup : IDisposable
     }
 
     public bool IsShowing => !disposed && popupHost.Visible;
+    internal event Action VisibleBoundsChanged;
     internal Rectangle VisibleBounds => IsShowing ? popupHost.Bounds : Rectangle.Empty;
 
     internal string ShapeHintAt(int index) => current?.ShapeHintAt(index);

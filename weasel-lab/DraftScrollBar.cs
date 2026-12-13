@@ -3,17 +3,51 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
+// Tall, narrow controls can exceed the shared WinForms buffer on every
+// frame. Hold one surface per rail and only resize it with the control.
+internal sealed class DraftRailBuffer : IDisposable
+{
+    private BufferedGraphicsContext context;
+    private BufferedGraphics surface;
+
+    internal void Draw(Graphics target, Size size, Action<Graphics> paint)
+    {
+        if (size.Width <= 0 || size.Height <= 0) return;
+        if (surface == null || context.MaximumBuffer != size)
+        {
+            Dispose();
+            context = new BufferedGraphicsContext { MaximumBuffer = size };
+            surface = context.Allocate(target, new Rectangle(Point.Empty, size));
+        }
+        Graphics graphics = surface.Graphics;
+        var state = graphics.Save();
+        try { paint(graphics); }
+        finally { graphics.Restore(state); }
+        surface.Render(target);
+    }
+
+    public void Dispose()
+    {
+        surface?.Dispose();
+        surface = null;
+        context?.Dispose();
+        context = null;
+    }
+}
+
 internal class DraftScrollBar : ScrollBar
 {
+    private readonly DraftRailBuffer buffer = new();
     private readonly Timer pageRepeat = new();
     private int dragOffset = -1;
+    internal bool DraggingThumb => dragOffset >= 0 && Capture;
     private int pageDirection;
     private bool hovered;
 
     internal DraftScrollBar()
     {
         SetStyle(ControlStyles.UserPaint | ControlStyles.UserMouse | ControlStyles.AllPaintingInWmPaint |
-            ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            ControlStyles.Opaque | ControlStyles.ResizeRedraw, true);
         SetStyle(ControlStyles.Selectable, false);
         TabStop = false;
         pageRepeat.Tick += (_, _) =>
@@ -70,7 +104,11 @@ internal class DraftScrollBar : ScrollBar
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        var graphics = e.Graphics;
+        buffer.Draw(e.Graphics, ClientSize, DrawScrollBar);
+    }
+
+    private void DrawScrollBar(Graphics graphics)
+    {
         bool highContrast = SystemInformation.HighContrast;
         graphics.Clear(highContrast ? SystemColors.Window : BackColor);
         if (LastValue <= Minimum) return;
@@ -184,6 +222,7 @@ internal class DraftScrollBar : ScrollBar
         {
             if (Capture) Capture = false;
             pageRepeat.Dispose();
+            buffer.Dispose();
         }
         base.Dispose(disposing);
     }
