@@ -40,7 +40,7 @@ public sealed partial class TypingWindow
             new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedScript });
         var decoder = TrialCloudDecoder.FromSettings(endpoint.AbsoluteUri, "launcher-fixture", "");
 
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(24));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(36));
         var token = timeout.Token;
 
         var (temporaryResult, temporaryStarted) = await TestDraftLocalConnectionAsync(launch, decoder, token);
@@ -77,10 +77,19 @@ public sealed partial class TypingWindow
         var previousLaunch = draftLocalServiceLaunch;
         var previousPreferences = draftCandidatePreferences;
         var previousDecoder = draftCandidateDecoder;
+        var previousCloud = draftCloudPreferences;
+        var previousSetting = draftCloudSetting;
+        var previousManual = draftDecoder;
+        var previousIndependent = independentAutoDecoder;
+        var previousAutoCandidate = autoCandidateDecoder;
+        bool previousAutoRequested = autoCandidateRequested;
+        var previousAutoDecoder = autoLocalDecoder;
+        var previousAutoLaunch = autoLocalLaunch;
         bool previouslyEnabled = enableModel.Checked;
         try
         {
             if (previouslyEnabled) enableModel.Checked = false;
+            await VerifyLocalAutoCandidates(require, waitUntil);
             draftCandidatePreferences = previousPreferences with { Endpoint = endpoint.AbsoluteUri, Model = "launcher-fixture" };
             draftLocalServiceLaunch = launch;
             ApplyDraftCandidateDecoder(decoder);
@@ -89,7 +98,7 @@ public sealed partial class TypingWindow
             var second = SharedLocalService.Acquire(decoder, launch, out bool startedAgain);
             try
             {
-                require(!startedAgain && second != null && second == draftLocalService, "并发开启本地纠词重复启动了服务");
+                require(!startedAgain && second != null && second == draftLocalService, "并发开启本地预测重复启动了服务");
                 enableModel.Checked = false;
                 await second.Ready.WaitAsync(token);
                 require(!HasDraftLocalModelService && second.OwnedProcess is { HasExited: false } &&
@@ -101,21 +110,75 @@ public sealed partial class TypingWindow
                     "测试连接重复启动或关闭了共享服务");
                 enableModel.Checked = true;
                 await waitUntil(() => draftLocalServiceStartup == null && HasDraftLocalModelService);
-                require(draftLocalService == second, "重新启用本地纠词未复用运行中的服务");
+                require(draftLocalService == second, "重新启用本地预测未复用运行中的服务");
             }
             finally { second?.Release(); }
             require(HasDraftLocalModelService && await decoder.ProbeLocalEndpointAsync(token), "其他窗口退出时关闭了共享服务");
             enableModel.Checked = false;
             require(!HasDraftLocalModelService && !await LocalPortIsListeningAsync(endpoint, token),
-                "关闭本地纠词后仍有应用拥有的服务在运行");
+                "关闭本地预测后仍有应用拥有的服务在运行");
+
+            // Review can start the candidate server on its own. Either user can
+            // release the same listener first, and only the last one stops it.
+            var linked = new AutoModelOptions(false, "", null, UseCandidate: true);
+            draftCloudPreferences = new DraftCloudPreferences("", "", Enabled: true, UseEnvironmentKey: false,
+                AutoReview: new AutoReviewOptions(Enabled: true, Model: linked));
+            ApplyDraftCloudSettings(null, true);
+            var shared = autoLocalService;
+            require(shared != null && autoCandidateDecoder == decoder && draftDecoder == null &&
+                AutoReviewConfigured && !enableModel.Checked && !AutoLocalServiceReady(),
+                "沿用本地预测的自动校对未独立启动服务或未等待就绪");
+            await shared.Ready.WaitAsync(token);
+            require(AutoLocalServiceReady() && shared.OwnedProcess is { HasExited: false } &&
+                await decoder.ProbeLocalEndpointAsync(token), "自动校对启动的本地预测服务不可用");
+            enableModel.Checked = true;
+            await waitUntil(() => draftLocalServiceStartup == null && HasDraftLocalModelService);
+            require(draftLocalService == shared, "实时纠词没有复用自动校对已启动的服务");
+            enableModel.Checked = false;
+            require(autoLocalService == shared && shared.OwnedProcess is { HasExited: false } &&
+                await decoder.ProbeLocalEndpointAsync(token), "关闭实时纠词中断了自动校对");
+            enableModel.Checked = true;
+            await waitUntil(() => draftLocalServiceStartup == null && HasDraftLocalModelService);
+            ApplyDraftCloudSettings(null);
+            require(autoLocalService == null && draftLocalService == shared && HasDraftLocalModelService &&
+                await decoder.ProbeLocalEndpointAsync(token), "关闭自动校对中断了实时纠词");
+            enableModel.Checked = false;
+            require(!await LocalPortIsListeningAsync(endpoint, token), "全部停用后共享模型服务未退出");
+
+            var independent = new AutoModelOptions(false, "automatic-fixture", null, endpoint.AbsoluteUri, Launcher: launch);
+            draftCloudPreferences = draftCloudPreferences with { AutoReview = DraftAutoOptions with { Model = independent } };
+            draftLocalServiceLaunch = null;
+            ApplyDraftCandidateDecoder(null);
+            ApplyDraftCloudSettings(null, true);
+            var standalone = autoLocalService;
+            require(standalone != null && standalone != shared && draftDecoder == null &&
+                autoCandidateDecoder == null && independentAutoDecoder != null, "独立自动校对错误依赖其他模型配置");
+            await standalone.Ready.WaitAsync(token);
+            require(AutoLocalServiceReady() && standalone.OwnedProcess is { HasExited: false } &&
+                await decoder.ProbeLocalEndpointAsync(token), "独立自动校对服务未启动");
+            ApplyDraftCloudSettings(null);
+            require(autoLocalService == null && !await LocalPortIsListeningAsync(endpoint, token),
+                "关闭自动校对后独立服务未退出");
         }
         finally
         {
+            ApplyDraftCloudSettings(null);
+            enableModel.Checked = false;
             StopDraftLocalService();
             draftCandidatePreferences = previousPreferences;
             draftLocalServiceLaunch = previousLaunch;
             ApplyDraftCandidateDecoder(previousDecoder);
             enableModel.Checked = previouslyEnabled;
+            draftCloudPreferences = previousCloud;
+            draftCloudSetting = previousSetting;
+            draftDecoder = previousManual;
+            independentAutoDecoder = previousIndependent;
+            autoCandidateDecoder = previousAutoCandidate;
+            autoCandidateRequested = previousAutoRequested;
+            SetAutoLocalService(previousAutoDecoder, previousAutoLaunch);
+            UpdateDraftReviewSwitchDescription();
+            SizeDraftFooterContent();
+            UpdateDraftCloudFooter();
         }
     }
 

@@ -37,6 +37,7 @@ public sealed partial class TypingWindow
         draftCandidateConnected = false;
         draftCandidateError = null;
         if (optionalDraftModel) ChangeAutomaticMode();
+        RefreshAutoCandidateRoute();
     }
 
     private void CancelDraftCandidateRequest()
@@ -62,7 +63,7 @@ public sealed partial class TypingWindow
             StopDraftLocalService();
             draftLocalServiceFailed = true;
             draftCandidateConnected = false;
-            draftCandidateError = "本地模型服务已停止，可重新开启本地纠词";
+            draftCandidateError = "本地模型服务已停止，可重新开启本地预测";
             RenderStatus();
             return;
         }
@@ -97,11 +98,13 @@ public sealed partial class TypingWindow
                     StringSplitOptions.RemoveEmptyEntries).Length, out _)) candidate = null;
             // A local model can reorder candidates but must honor explicitly entered inline shape codes.
             if (candidate != null && RimeLab.UsesInlineAuxiliary(request.Keys, request.Scheme) &&
-                !lab.MatchesInlineAuxiliary(request.Keys, candidate)) candidate = null;
+                !lab.MatchesInlineAuxiliary(lab.DelimitInlineShapes(keys, offset)[offset..], candidate)) candidate = null;
+            string native = nativeCandidates[Math.Clamp(lab.HighlightedIndex(), 0, nativeCandidates.Length - 1)];
+            candidate = ProtectLocalWords(request, native, candidate);
             draftCandidateEvaluated = result.Evaluated;
             checkedMode = candidate == null ? "skip" : "whole";
             checkedMs = Environment.TickCount64 - started;
-            if (!string.IsNullOrEmpty(candidate) && candidate != nativeCandidates[Math.Clamp(lab.HighlightedIndex(), 0, nativeCandidates.Length - 1)])
+            if (!string.IsNullOrEmpty(candidate) && candidate != native)
                 correction = candidate;
         }
         catch (OperationCanceledException) when (work.IsCancellationRequested)
@@ -109,7 +112,7 @@ public sealed partial class TypingWindow
             if (IsCurrentCandidateRequest())
             {
                 draftCandidateConnected = false;
-                draftCandidateError = "本地纠词请求超时";
+                draftCandidateError = "本地预测请求超时";
             }
         }
         catch (InvalidOperationException error)
@@ -117,7 +120,7 @@ public sealed partial class TypingWindow
             if (IsCurrentCandidateRequest())
             {
                 draftCandidateConnected = false;
-                draftCandidateError = "本地纠词 · " + error.Message;
+                draftCandidateError = "本地预测 · " + error.Message;
             }
         }
         finally
@@ -130,6 +133,84 @@ public sealed partial class TypingWindow
         }
 
         bool IsCurrentCandidateRequest() => draftCandidateRequest == work && draftCandidateRevision == revision;
+    }
+
+    // Only the unselected suffix reaches here. Preserve whole learned words but
+    // still allow the local model to improve the rest of the sentence.
+    private string ProtectLocalWords(TrialModelCandidateRequest request, string original, string candidate,
+        TrialDraftSession.Code[] replay = null)
+    {
+        string keys = request.Keys, scheme = request.Scheme;
+        if (original.Length is < 2 or > 128 || keys.Length > 384 || !lab.HasInputScheme(scheme) ||
+            (replay == null && scheme != lab.CurrentInputScheme) || keys.Contains('/') ||
+            RimeLab.AuxiliaryShapeStart(keys, scheme) >= 0) return candidate;
+        bool preferences = lab.HasReviewPreferredWords && !keys.Any(char.IsAsciiDigit);
+        string mask = candidate == null || candidate == original ? "" :
+            lab.LearnedWordMask(original, replay == null ? null : keys, scheme);
+        if (mask.Length == 0 && !preferences) return candidate;
+
+        int count = original.EnumerateRunes().Count();
+        if (count is < 2 or > 64 || !HanText.TryHanOffsets(original, count, out var source)) return candidate;
+        if (mask.Length != count) mask = "";
+        string proposed = candidate ?? original;
+        if (!HanText.TryHanOffsets(proposed, count, out var output))
+            return mask.Length == 0 ? candidate : original;
+
+        // Reuse the editor's syllable alignment for full pinyin, double pinyin
+        // and delimited input. Explicit tones and shape codes take priority.
+        var codes = replay;
+        if (preferences && codes == null)
+        {
+            using var pending = new TrialDraftSession();
+            pending.RecordCommit(0, original, keys, TrialDraftSession.Selection.None, request.Preedit, scheme);
+            codes = pending.CodesFor(0, original.Length);
+        }
+        if (preferences && codes.Length != count) preferences = false;
+        if (!preferences && mask.Length == 0) return candidate;
+        var merged = new StringBuilder(proposed.Length);
+        for (int i = 0; i < count;)
+        {
+            if (preferences)
+            {
+                int length = Math.Min(4, count - i);
+                for (; length >= 2; length--)
+                {
+                    string spelling = scheme == RimeLab.FullPinyinSchema
+                        ? string.Join("'", codes.Skip(i).Take(length).Select(code => code.Keys))
+                        : string.Concat(codes[i].Keys, codes[i + 1].Keys,
+                            length >= 3 ? codes[i + 2].Keys : "", length == 4 ? codes[i + 3].Keys : "");
+                    string word = lab.ReviewPreferredWord(spelling, scheme);
+                    if (word == null || !HanText.TryHanOffsets(word, length, out _)) continue;
+                    // Background checks can preserve an accepted word, never
+                    // insert a different historical spelling into the document.
+                    if (replay != null && !original.AsSpan(source[i], source[i + length] - source[i]).SequenceEqual(word)) continue;
+                    merged.Append(word);
+                    break;
+                }
+                if (length >= 2) { i += length; continue; }
+            }
+            if (mask.Length != 0 && mask[i] == '1') merged.Append(original, source[i], source[i + 1] - source[i]);
+            else merged.Append(proposed, output[i], output[i + 1] - output[i]);
+            i++;
+        }
+        string result = merged.ToString();
+        return result == proposed ? candidate : result;
+    }
+
+    private void VerifyLearnedLocalCandidate(string keys, int prefixLength, Action<bool, string> require)
+    {
+        string first = CurrentCandidate();
+        var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys, preeditText, "", nativeCandidates);
+        string leading = prefixLength == 0 ? "" : "折个";
+        string replaced = leading + "代选款";
+        string expected = leading + "待选框";
+        require(ProtectLocalWords(request, first, replaced) == expected,
+            "实时纠词覆盖了已学习整词或影响了相邻候选");
+        using var sample = new TrialDraftSession();
+        sample.RecordCommit(0, first, keys, TrialDraftSession.Selection.None, preeditText, request.Scheme);
+        var codes = sample.CodesFor(0, first.Length);
+        require(ProtectLocalWords(request, first, replaced, codes) == expected && lab.Input() == keys &&
+            CurrentCandidate() == first, "本机自动校对未保留用户词或干扰了待选拼音");
     }
 
     private void LoadDraftLocalServiceLaunch()
@@ -264,7 +345,7 @@ public sealed partial class TypingWindow
         }
         catch (OperationCanceledException)
         {
-            if (draftLocalServiceStartup == startup) SetDraftLocalServiceFailure("本地模型服务启动超时，可重新开启本地纠词重试");
+            if (draftLocalServiceStartup == startup) SetDraftLocalServiceFailure("本地模型服务启动超时，可重新开启本地预测重试");
         }
         catch (InvalidOperationException error)
         {
@@ -408,13 +489,20 @@ public sealed partial class TypingWindow
             enableModel.Checked = true;
             DraftEditor.DocumentText = sample;
             DraftEditor.SetSourceSelection(sample.Length, 0);
+            // The scheme tests already committed 世界 nine times. Verify its
+            // protection, then exercise an ordinary unlearned homophone.
             foreach (char key in "shijie") require(DispatchEditorCharacter(key), "全拼未进入纠词");
-            await waitUntil(() => CurrentCandidate() == "视界");
+            await waitUntil(() => checkedMode != null);
+            require(CurrentCandidate() == "世界" && correction == null, "本地预测覆盖了多次上屏的已学词");
+            CancelComposition();
+            foreach (char key in "youxiang") require(DispatchEditorCharacter(key), "全拼未进入新词纠词");
+            await waitUntil(() => checkedMode != null);
+            require(CurrentCandidate() == "油箱", "未学习词未参与本地预测");
             require(draftModelActivity.StartsWith("本地模型已换首选", StringComparison.Ordinal), "本地换词状态未显示");
-            require(DispatchEditorCharacter(' ') && draft.Text == sample + "视界", "接口返回的全拼候选未正常上屏");
+            require(DispatchEditorCharacter(' ') && draft.Text == sample + "油箱", "接口返回的全拼候选未正常上屏");
             enableModel.Checked = false;
             foreach (char key in "shijie") require(DispatchEditorCharacter(key), "停用纠词后无法继续打字");
-            require(DispatchEditorCharacter(' ') && draft.Text == sample + "视界世界", "停用后未回到 Rime 候选");
+            require(DispatchEditorCharacter(' ') && draft.Text == sample + "油箱世界", "停用后未回到 Rime 候选");
             enableModel.Checked = true;
             DraftEditor.DocumentText = sample;
             DraftEditor.SetSourceSelection(sample.Length, 0);
@@ -426,7 +514,7 @@ public sealed partial class TypingWindow
             foreach (char key in "qibu") require(DispatchEditorCharacter(key), "并发验收未进入最新组词");
             await Task.Delay(DebounceMs * 3);
             require(fixture.RequestCount == sent && lab.Input() == "qibu" && correction == null,
-                "上一条本地纠词仍在运行时发出了新请求");
+                "上一条本地预测仍在运行时发出了新请求");
             fixture.ReleaseHeldRequest();
             await waitUntil(() => fixture.RequestCount == sent + 1 &&
                 draftModelActivity?.StartsWith("本地模型已校对 · 首选未变", StringComparison.Ordinal) == true);
@@ -435,7 +523,7 @@ public sealed partial class TypingWindow
             foreach (var (keys, statusText) in new[]
             {
                 ("qibu", "本地模型已校对 · 首选未变"), ("nihao", "本地模型跳过"),
-                ("zaijian", "本地服务已响应"), ("zheli", "本地纠词 · 模型请求失败（HTTP 503）")
+                ("zaijian", "本地服务已响应"), ("zheli", "本地预测 · 模型请求失败（HTTP 503）")
             })
             {
                 CancelComposition();
@@ -521,11 +609,11 @@ public sealed partial class TypingWindow
                 await release.Task.WaitAsync(cancellationToken);
             }
             if (keys == "zheli") return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
-            string candidate = keys == "shijie" &&
+            string candidate = keys == "youxiang" ? "油箱" : keys == "shijie" &&
                 payload.GetProperty("candidates").EnumerateArray().Any(item => item.GetString() == "世界") ? "视界" : PartialReply;
             string result = keys switch
             {
-                "shijie" => JsonSerializer.Serialize(new { candidate, evaluated = true }),
+                "shijie" or "youxiang" => JsonSerializer.Serialize(new { candidate, evaluated = true }),
                 "qibu" => "{\"candidate\":null,\"evaluated\":true}",
                 "nihao" => "{\"candidate\":null,\"evaluated\":false}",
                 _ => JsonSerializer.Serialize(new { candidate })

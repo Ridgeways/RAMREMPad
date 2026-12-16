@@ -12,11 +12,19 @@ public sealed partial class TypingWindow
         private bool hovered;
         private bool spacePressed;
         private bool selected;
+        protected bool Hot => Enabled && hovered;
+        protected bool Pressed => Enabled && (spacePressed || (hovered && Capture && (MouseButtons & MouseButtons.Left) != 0));
 
         public DraftSettingsButtonStyle VisualStyle { get; init; }
         public Color? Swatch { get; set; }
         public bool Chevron { get; init; }
-        public bool Cloud { get; init; }
+        private bool cloud;
+        public bool ModelColors { get; set; }
+        public bool Cloud
+        {
+            get => cloud;
+            set { if (cloud == value) return; cloud = value; Invalidate(); }
+        }
         public bool Selected
         {
             get => selected;
@@ -53,10 +61,10 @@ public sealed partial class TypingWindow
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            var palette = DraftPalette.Current;
+            var palette = ModelColors ? DraftPalette.Current.Footer : DraftPalette.Current;
             bool contrast = SystemInformation.HighContrast;
-            bool hot = Enabled && hovered;
-            bool pressed = Enabled && (spacePressed || (hot && Capture && (MouseButtons & MouseButtons.Left) != 0));
+            bool hot = Hot;
+            bool pressed = Pressed;
             bool primary = VisualStyle == DraftSettingsButtonStyle.Primary;
             bool outlined = VisualStyle == DraftSettingsButtonStyle.Outline;
             bool leftAligned = VisualStyle == DraftSettingsButtonStyle.Navigation || Chevron;

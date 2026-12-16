@@ -1,20 +1,69 @@
 local tones = '7890'
 
-local function phonetic_slot(input, caret)
+local function phonetic_slot(input, caret, widths)
     local separator = input:find(';', 1, true)
     if separator and caret >= separator then return end
     while caret > 0 and input:sub(caret, caret):match('[ `]') do caret = caret - 1 end
     local start = input:find('[^ `]') or #input + 1
+    local index = 0
     while start + 1 <= caret do
         if not input:sub(start, start + 1):match('^[a-z][a-z]$') then return end
         local pair_end = start + 1
         local tone_end = pair_end + (input:sub(pair_end + 1, pair_end + 1):match('[7890]') and 1 or 0)
         local slash = input:sub(tone_end + 1, tone_end + 1) == '/'
-        local last = slash and (tone_end + 1 + #input:match('^[a-z]?[a-z]?', tone_end + 2)) or tone_end
+        local last = tone_end
+        if slash then
+            index = index + 1
+            local width = tonumber(widths:sub(index, index)) or 2
+            last = tone_end + 1 + math.min(width, #input:match('^[a-z]?[a-z]?', tone_end + 2))
+        end
         if caret <= last then return pair_end, tone_end, slash end
         start = last + 1
         while input:sub(start, start):match('[ `]') do start = start + 1 end
     end
+end
+
+-- A slash inserted before an existing syllable can take zero, one or two
+-- letters. Keep its right boundary even after Tab moves past that syllable.
+local function insert_shape(ctx, input, caret)
+    local _, before = input:sub(1, caret):gsub('/', '')
+    local _, after = input:sub(caret + 1):gsub('/', '')
+    local widths = ctx:get_property('ramrempad_inline_widths') or ''
+    widths = (widths .. string.rep('2', before + after)):sub(1, before + after)
+    local width = input:sub(caret + 1, caret + 1):match('[a-z]') and '0' or '2'
+    ctx:set_property('ramrempad_inline_widths', widths:sub(1, before) .. width .. widths:sub(before + 1))
+    ctx:push_input('/')
+end
+
+local function edit_shape(ctx, key)
+    local widths = ctx:get_property('ramrempad_inline_widths')
+    if not widths or widths == '' then return end
+    local deleting = key == 0xff08 or key == 0xffff
+    if not deleting and not widths:find('[01]') then return end
+    local input = ctx.input
+    if not input:find('/', 1, true) then
+        ctx:set_property('ramrempad_inline_widths', '')
+        return
+    end
+    local pos = ctx.caret_pos + (key == 0xff08 and 0 or 1)
+    if deleting and (pos < 1 or pos > #input) then return end
+    local prefix = input:sub(1, pos - 1)
+    local _, index = prefix:gsub('/', '')
+    if deleting and input:sub(pos, pos) == '/' then
+        ctx:set_property('ramrempad_inline_widths', widths:sub(1, index) .. widths:sub(index + 2))
+        return
+    end
+    local code = prefix:match('/([a-z]?)$')
+    if not code then return end
+    local width = tonumber(widths:sub(index, index)) or 2
+    if deleting and input:sub(pos, pos):match('[a-z]') and #code < width then
+        width = width - 1
+    elseif not deleting and #code <= width and width < 2 then
+        width = width + 1
+    else
+        return
+    end
+    ctx:set_property('ramrempad_inline_widths', widths:sub(1, index - 1) .. width .. widths:sub(index + 1))
 end
 
 local function binding(context, name, fallback)
@@ -71,6 +120,24 @@ local function process(key, env)
         return 1
     end
     local code = key.keycode
+    if ((code >= 0x61 and code <= 0x7a) or code == 0xff08 or code == 0xffff) and
+        not key:release() and not key:ctrl() and not key:alt() and not key:super() then
+        edit_shape(env.engine.context, code)
+        return 2
+    end
+    if (code == 0xff09 or code == 0xfe20) and not key:release() and
+        not key:ctrl() and not key:alt() and not key:super() then
+        local ctx = env.engine.context
+        if ctx:is_composing() and not ctx:get_option('ascii_mode') then
+            local raw = ctx.input
+            local inline = raw:find('/', 2, true) and not ctx:get_option('ramrempad_no_inline_aux')
+            local rear = raw:find(';', 2, true) and not ctx:get_option('ramrempad_no_shape_codes')
+            if (inline or rear) and require('xiaohe_inline_aux').move_caret(ctx, key:shift() or code == 0xfe20) then
+                return 1
+            end
+        end
+        return 2
+    end
     if code < 0x20 or code > 0x7e or (code >= 0x41 and code <= 0x5a) or
         (code >= 0x61 and code <= 0x7a) or (code >= 0x31 and code <= 0x36) or
         key:release() or key:ctrl() or key:alt() or key:shift() or key:super() then return 2 end
@@ -82,9 +149,9 @@ local function process(key, env)
     local limit = env.engine.schema.config:get_int('codeLengthLimit_processor')
     local inline_enabled = not ctx:get_option('ramrempad_no_inline_aux')
     if inline_enabled and character == binding(ctx, 'ramrempad_inline_aux_trigger', '/') then
-        local _, tone_end, slash = phonetic_slot(input, caret)
+        local _, tone_end, slash = phonetic_slot(input, caret, ctx:get_property('ramrempad_inline_widths') or '')
         if tone_end == caret and not slash and (not limit or #input < limit) then
-            ctx:push_input('/')
+            insert_shape(ctx, input, caret)
             return 1
         end
     end
@@ -109,7 +176,7 @@ local function process(key, env)
     local triggers = binding(ctx, 'ramrempad_tone_triggers', tones)
     local tone_index = not ctx:get_option('ramrempad_no_tone_keys') and triggers:find(character, 1, true)
     if tone_index then
-        local pair_end, tone_end = phonetic_slot(input, caret)
+        local pair_end, tone_end = phonetic_slot(input, caret, ctx:get_property('ramrempad_inline_widths') or '')
         if pair_end then
             local extra = pair_end + 1 - tone_end
             if limit and #input + extra > limit then return 0 end

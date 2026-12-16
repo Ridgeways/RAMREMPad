@@ -8,9 +8,15 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
-public sealed record TrialParagraphVisual(long Id, string Preview, int? EditorY, bool ReviewReady = false);
+[Flags]
+public enum TrialReviewSources : byte { None = 0, Local = 1, Cloud = 2 }
 
-public sealed class TrialParagraphChrome : UserControl
+public sealed record TrialParagraphVisual(long Id, string Preview, int? EditorY, TrialReviewSources ReviewSources = TrialReviewSources.None)
+{
+    internal (int Start, int End) SourceRange { get; init; }
+}
+
+public sealed partial class TrialParagraphChrome : UserControl
 {
     private static Color Paper => TrialDocumentEditor.Paper;
     private static Color SourcePaper => TrialDocumentEditor.SourcePaper;
@@ -30,7 +36,10 @@ public sealed class TrialParagraphChrome : UserControl
     {
         None, Toggle, Copy, ParagraphMenu, Navigate, CopySelection, ScrollBack, ScrollForward, ScrollToFirst, ScrollToLast
     }
-    private readonly record struct Target(ActionKind Action, long Id = 0);
+    private readonly record struct Target(ActionKind Action, long Id = 0, (int Start, int End) SourceRange = default)
+    {
+        internal static Target Chip(TrialParagraphVisual item) => new(ActionKind.Toggle, item.Id, item.SourceRange);
+    }
     private readonly record struct TopStrip(int Start, int Count, int Step, int LeftArrow, int RightArrow,
         bool ShowEnds, int LastStart);
 
@@ -53,13 +62,13 @@ public sealed class TrialParagraphChrome : UserControl
     private bool sourceLinesVisible;
     private HashSet<long> selected = new HashSet<long>();
     private long? active;
+    private long? topJump;
+    private int jumpCaret;
     private int firstTopItem;
     private int rightAnchor = -1;
     private int rightWheelDelta;
     private int preciseRightRow = -1;
     private int preciseRightIndex = -1;
-    private bool[] rightReviewRows = Array.Empty<bool>();
-    private bool rightReviewRowsDirty = true;
     private Target copied;
     private TrialDocumentEditor documentEditor;
     private Control navigationPane;
@@ -90,7 +99,9 @@ public sealed class TrialParagraphChrome : UserControl
     internal Control NavigationDividerControl => navigationDivider;
     public event Action<long> CopyParagraph;
     public event Action<long, Point> ShowParagraphMenu;
-    public event Action<long, bool, bool> SelectParagraphs;
+    public event Action<long, bool> SelectParagraphs;
+    internal Func<long, Action> CaptureParagraphSelection { get; set; }
+    internal event Action<long> UncheckOrClearParagraphs;
     internal event Action<int, int, bool> SweepParagraphs;
     public event Action<long> NavigateParagraph;
     public event Action CopySelectedParagraphs;
@@ -178,6 +189,8 @@ public sealed class TrialParagraphChrome : UserControl
         {
             ClearRightHover();
             left.ClearHover();
+            active = topJump = null;
+            firstTopItem = 0;
             rightAnchor = -1;
         }
         documentEditor = editor;
@@ -339,11 +352,12 @@ public sealed class TrialParagraphChrome : UserControl
         long? activeId, int caret, IReadOnlySet<long> selectedIds, bool bodyScrolled)
     {
         bool activeChanged = active != activeId;
+        bool resumeEditing = topJump.HasValue && documentEditor?.SourceSelectionStart != jumpCaret;
         bool selectionChanged = !selected.SetEquals(selectedIds);
         bool metadataChanged = !ReferenceEquals(paragraphs, metadata);
         bool positionsChanged = metadataChanged || firstPosition != first || visiblePositions == null ||
             positions == null || !visiblePositions.SequenceEqual(positions);
-        if (!activeChanged && !selectionChanged && !positionsChanged && !bodyScrolled &&
+        if (!activeChanged && !resumeEditing && !selectionChanged && !positionsChanged && !bodyScrolled &&
             (rightAnchor >= 0 || metadata.Length == 0)) return;
 
         int previousRow = RightRowForIndex(rightAnchor);
@@ -352,7 +366,7 @@ public sealed class TrialParagraphChrome : UserControl
         visiblePositions = positions;
         if (metadataChanged)
         {
-            top.EndSweep();
+            top.ResetChipGesture();
             left.ResetFocus();
             if (viewed >= 0 && viewed < paragraphs.Length)
             {
@@ -362,20 +376,24 @@ public sealed class TrialParagraphChrome : UserControl
             else viewed = -1;
             bool countChanged = paragraphs.Length != metadata.Length;
             paragraphs = metadata;
-            rightReviewRowsDirty = true;
+            ResetRightPrecision();
+            if (topJump is long jump && !Array.Exists(metadata, item => item.Id == jump)) topJump = null;
             if (countChanged)
             {
-                ResetRightPrecision();
                 ArrangeTopCommands(ClientSize.Width, top.Height);
             }
         }
         if (selectionChanged) selected = new HashSet<long>(selectedIds);
         active = activeId;
-        if (activeChanged) RevealActiveItem(caret);
+        if (activeChanged || resumeEditing)
+        {
+            topJump = null;
+            RevealActiveItem(caret);
+        }
         else if (metadataChanged) ClampTopOffset();
         FollowRightParagraph(viewed, caret, activeChanged, bodyScrolled);
 
-        if (metadataChanged || activeChanged || selectionChanged) top.RefreshTargets();
+        if (metadataChanged || activeChanged || resumeEditing || selectionChanged) top.RefreshTargets();
         if (positionsChanged || activeChanged) left.RefreshTargets();
         int nextRow = RightRowForIndex(rightAnchor);
         if (metadataChanged || previousRow != nextRow)
@@ -531,6 +549,7 @@ public sealed class TrialParagraphChrome : UserControl
         if (Visible && FindForm()?.WindowState != FormWindowState.Minimized)
         {
             ClampTopOffset();
+            if (top.Hover.Action != ActionKind.None) top.RefreshTargets();
             right.RefreshTargets();
         }
     }
@@ -609,12 +628,32 @@ public sealed class TrialParagraphChrome : UserControl
 
     private void SetTopOffset(int offset)
     {
+        topJump = null;
         firstTopItem = offset;
         ClampTopOffset();
         top.RefreshTargets();
     }
 
+    // Browsing the overview must not move the insertion point or change the copy selection.
+    private void ShowTopJump(int index)
+    {
+        topJump = paragraphs[index].Id;
+        jumpCaret = documentEditor?.SourceSelectionStart ?? -1;
+        firstTopItem = index - MeasureTop(1).Count / 2;
+        ClampTopOffset();
+        top.RefreshTargets();
+    }
+
     private Rectangle TopCopyBounds() => new Rectangle(Px(5), Px(7), Px(30), Px(28));
+
+    private Rectangle TopChipBounds(TopStrip strip, int column) =>
+        new(strip.Start + column * strip.Step + Px(3), Px(8), Px(26), Px(26));
+
+    private bool InsideTopChip(Point point)
+    {
+        var strip = MeasureTop();
+        return TopChipBounds(strip, (point.X - strip.Start) / strip.Step).Contains(point);
+    }
 
     private Rectangle LeftCopyBounds(int center) => new Rectangle(ParagraphMenuWidth, center - Px(22) / 2,
         ParagraphActionsWidth - ParagraphMenuWidth, Px(22));
@@ -671,18 +710,11 @@ public sealed class TrialParagraphChrome : UserControl
         return row < RightItemCount ? row : -1;
     }
 
-    private int RightBucketStart(int row) => (int)((long)row * paragraphs.Length / RightItemCount);
-
-    private int RightRowForIndex(int index) => index < 0 || RightItemCount == 0
-        ? -1 : (int)(((long)(index + 1) * RightItemCount - 1) / paragraphs.Length);
-
     private int RightTargetIndex(int row)
     {
         if (row < 0 || row >= RightItemCount) return -1;
         if (row == preciseRightRow && preciseRightIndex >= 0) return preciseRightIndex;
-        if (row == 0) return 0;
-        if (row == RightItemCount - 1) return paragraphs.Length - 1;
-        return (RightBucketStart(row) + RightBucketStart(row + 1) - 1) / 2;
+        return RightRows[row].Target;
     }
 
     private void FollowRightParagraph(int viewed, int caret, bool activeChanged, bool bodyScrolled)
@@ -706,7 +738,11 @@ public sealed class TrialParagraphChrome : UserControl
     internal void ClearRightHover()
     {
         if (!right.IsDisposed) right.ClearHover();
-        if (!top.IsDisposed) top.ClearHover();
+        if (!top.IsDisposed)
+        {
+            top.ResetChipGesture();
+            top.ClearHover();
+        }
         ResetRightPrecision();
     }
 
@@ -734,6 +770,42 @@ public sealed class TrialParagraphChrome : UserControl
         return true;
     }
 
+    internal (Control Rail, Point Center) TopChipAt(int index)
+    {
+        var strip = MeasureTop();
+        return (top, new Point(strip.Start + (index - firstTopItem) * strip.Step + strip.Step / 2, Px(21)));
+    }
+
+    internal void VerifyTopHover(int index, Action<bool, string> require)
+    {
+        var editor = documentEditor;
+        var viewport = editor.GetViewport();
+        int start = editor.SourceSelectionStart, length = editor.SourceSelectionLength;
+        var marked = selected.ToArray();
+        int Sample(Bitmap image, int position) => image.GetPixel(image.Width / 2,
+            editor.GetPositionFromSourceIndex(position).Y + editor.WritingLineHeight / 2).ToArgb();
+        var range = paragraphs[index].SourceRange;
+        int next = paragraphs[index + 1].SourceRange.Start;
+        int blue = AccentWash.ToArgb();
+        using var before = editor.CaptureWritingFrame();
+        try
+        {
+            top.UpdatePointer(TopChipAt(index).Center);
+            using var shown = editor.CaptureWritingFrame();
+            require(Sample(shown, range.Start) == blue && Sample(shown, range.End - 1) == blue &&
+                Sample(shown, next) == Sample(before, next), "悬停段号未准确覆盖多行逻辑段");
+            top.UpdatePointer(TopChipAt(index + 1).Center);
+            using var moved = editor.CaptureWritingFrame();
+            require(Sample(moved, range.Start) == Sample(before, range.Start) && Sample(moved, next) == blue,
+                "划过相邻段号时正文提示没有同步移动");
+        }
+        finally { top.ClearHover(); }
+        using var after = editor.CaptureWritingFrame();
+        require(Sample(after, next) == Sample(before, next) && editor.GetViewport() == viewport &&
+            editor.SourceSelectionStart == start && editor.SourceSelectionLength == length && selected.SetEquals(marked),
+            "移开段号后残留底色，或悬停改变了选区、标记或滚动位置");
+    }
+
     internal void VerifyRightOverview(Action<bool, string> require)
     {
         TrialParagraphVisual[] previous = paragraphs;
@@ -742,6 +814,8 @@ public sealed class TrialParagraphChrome : UserControl
         int anchor = rightAnchor;
         int topOffset = firstTopItem;
         long? previousActive = active;
+        long? previousJump = topJump;
+        int previousJumpCaret = jumpCaret;
         try
         {
             firstPosition = 0;
@@ -759,8 +833,8 @@ public sealed class TrialParagraphChrome : UserControl
             {
                 var point = new Point(right.Width / 2, RightTrackTop + i * RightStep + RightStep / 2);
                 Target target = FindTarget(RailKind.Right, point);
-                require(target.Action == ActionKind.Navigate && target.Id > RightBucketStart(i) &&
-                    target.Id <= RightBucketStart(i + 1), "导航标记未命中文档对应区段");
+                require(target.Action == ActionKind.Navigate && target.Id > i * paragraphs.Length / count &&
+                    target.Id <= (i + 1) * paragraphs.Length / count, "无改句时导航标记未命中等分区段");
             }
             require(RightTargetIndex(0) == 0 && RightTargetIndex(count - 1) == paragraphs.Length - 1,
                 "导航没有覆盖全文首尾");
@@ -774,8 +848,41 @@ public sealed class TrialParagraphChrome : UserControl
             require(firstTopItem == 0 && rightAnchor == caret, "重排窗口时丢失了当前定位");
 
             TrialParagraphVisual[] transient = paragraphs.ToArray();
-            transient[caret] = transient[caret] with { EditorY = null, ReviewReady = true };
+            transient[caret] = transient[caret] with { EditorY = null, ReviewSources = TrialReviewSources.Cloud };
             transient[24] = transient[24] with { EditorY = 0 };
+            transient[0] = transient[0] with { ReviewSources = TrialReviewSources.Local };
+            int early = RightRows[1].Start;
+            transient[early] = transient[early] with { ReviewSources = TrialReviewSources.Cloud };
+            transient[^1] = transient[^1] with { ReviewSources = TrialReviewSources.Local | TrialReviewSources.Cloud };
+            UpdateParagraphs(transient, active, selected);
+            require(RightRows[0].Sources == TrialReviewSources.Local &&
+                RightRows[RightRowForIndex(early)].Sources == TrialReviewSources.Cloud &&
+                RightRows[^1].Sources == (TrialReviewSources.Local | TrialReviewSources.Cloud),
+                "段落导航没有保留本机、云端或混合来源标记");
+            var tail = transient.ToArray();
+            for (int i = 2; i <= 5; i++)
+                tail[^i] = tail[^i] with { ReviewSources = TrialReviewSources.Cloud };
+            tail[^1] = tail[^1] with { ReviewSources = TrialReviewSources.None };
+            UpdateParagraphs(tail, active, selected);
+            var mapped = RightRows;
+            if (count >= 10)
+            {
+                for (int i = tail.Length - 5; i < tail.Length - 1; i++)
+                {
+                    int row = RightRowForIndex(i);
+                    require(mapped[row].Marked == 1 && RightTargetIndex(row) == i &&
+                        FindTarget(RailKind.Right, new Point(right.Width / 2, RightTrackTop + row * RightStep + RightStep / 2)).Id == tail[i].Id,
+                        "文末相邻改句没有独立标记或点击跳到了未改段");
+                }
+                require(RightTargetIndex(count - 1) == tail.Length - 1, "密集改句遮挡文末");
+            }
+            ShowTopJump(tail.Length - 3);
+            require(topJump == tail[^3].Id && FindTarget(RailKind.Top, TopChipAt(tail.Length - 3).Center).Id == topJump &&
+                active == tail[caret].Id, "右栏定位未带动顶部段号，或改动了编辑段");
+            var dense = BuildOverview(tail, 4);
+            require(dense.Sum(group => group.Marked) == 7 && dense.Any(group => group.Marked > 1) &&
+                dense.All(group => group.Marked == 0 || tail[group.Target].ReviewSources != TrialReviewSources.None),
+                "小窗口的合并刻度丢失改句段或指向无改句段");
             UpdateParagraphs(transient, active, selected);
             require(rightAnchor == caret, "光标未动却被临时正文坐标重置了导航");
             UpdateParagraphs(transient, active, selected, bodyScrolled: true);
@@ -837,9 +944,9 @@ public sealed class TrialParagraphChrome : UserControl
             left.ClearHover();
             left.ResetScroll();
             int topEdge = LeftViewport.Top;
-            var tail = new List<int?> { topEdge - line * 3, topEdge + line };
-            PinParagraphTools(tail, topEdge - Px(5));
-            UpdateViewport(transient, 25, tail, 0, selected, true);
+            var tailPositions = new List<int?> { topEdge - line * 3, topEdge + line };
+            PinParagraphTools(tailPositions, topEdge - Px(5));
+            UpdateViewport(transient, 25, tailPositions, 0, selected, true);
             require(FindTarget(RailKind.Left, new Point(copyPoint.X, topEdge - 1)) == default &&
                 FindTarget(RailKind.Left, new Point(copyPoint.X, topEdge + 1)) == new Target(ActionKind.Copy, transient[25].Id),
                 "段尾移出正文时，复制按钮可见部分与点击范围不一致");
@@ -857,12 +964,13 @@ public sealed class TrialParagraphChrome : UserControl
             paragraphs = previous;
             firstPosition = previousFirst;
             visiblePositions = previousPositions;
-            rightReviewRowsDirty = true;
             ArrangeTopCommands(ClientSize.Width, top.Height);
             firstTopItem = topOffset;
             rightAnchor = anchor;
             ClearRightHover();
             active = previousActive;
+            topJump = previousJump;
+            jumpCaret = previousJumpCaret;
             top.RefreshTargets();
             left.RefreshTargets();
             right.RefreshTargets();
@@ -903,7 +1011,7 @@ public sealed class TrialParagraphChrome : UserControl
             }
             int offset = point.X - strip.Start;
             if (offset >= 0 && offset < strip.Count * strip.Step && firstTopItem + offset / strip.Step < paragraphs.Length)
-                return new Target(ActionKind.Toggle, paragraphs[firstTopItem + offset / strip.Step].Id);
+                return Target.Chip(paragraphs[firstTopItem + offset / strip.Step]);
         }
         else if (kind == RailKind.Left)
         {
@@ -925,21 +1033,22 @@ public sealed class TrialParagraphChrome : UserControl
         return default;
     }
 
-    private void Activate(Target target, Keys modifiers)
+    private void Activate(Target target, Keys modifiers, bool fromOverview = false)
     {
         switch (target.Action)
         {
             case ActionKind.Toggle:
-                SelectParagraphs?.Invoke(target.Id, (modifiers & Keys.Shift) != 0, (modifiers & Keys.Control) != 0);
+                SelectParagraphs?.Invoke(target.Id, (modifiers & Keys.Shift) != 0);
                 break;
             case ActionKind.Copy: CopyParagraph?.Invoke(target.Id); break;
             case ActionKind.ParagraphMenu: OpenParagraphMenu(target.Id); break;
             case ActionKind.Navigate:
                 int index = Array.FindIndex(paragraphs, item => item.Id == target.Id);
                 if (index < 0) break;
-                rightAnchor = index;
-                right.Invalidate();
                 NavigateParagraph?.Invoke(target.Id);
+                rightAnchor = index;
+                if (fromOverview) ShowTopJump(index);
+                right.Invalidate();
                 break;
             case ActionKind.CopySelection: if (selected.Count > 0) CopySelectedParagraphs?.Invoke(); break;
             case ActionKind.ScrollBack: ScrollTop(-1); break;
@@ -960,6 +1069,12 @@ public sealed class TrialParagraphChrome : UserControl
 
     private void ShowParagraphPeek(Rail rail, Point point, Target target)
     {
+        // A visible paragraph already provides its own preview. Never cover it with the popup.
+        if (target.Action == ActionKind.Toggle && documentEditor?.ParagraphHoverVisible == true)
+        {
+            HideParagraphPeek(rail);
+            return;
+        }
         int row = rail.Kind == RailKind.Right ? RightRowAt(point) : -1;
         int index = row >= 0 ? RightTargetIndex(row) : Array.FindIndex(paragraphs, item => item.Id == target.Id);
         int gap = Px(8), inset = Px(6);
@@ -973,8 +1088,13 @@ public sealed class TrialParagraphChrome : UserControl
 
         TrialParagraphVisual item = paragraphs[index];
         string title = $"第 {index + 1} 段";
+        if (row >= 0)
+        {
+            var group = RightRows[RightRowForIndex(index)];
+            if (group.End - group.Start > 1) title += $" · {group.Start + 1}–{group.End} 段";
+            if (group.Marked > 1) title += $" · {group.Marked} 段改句";
+        }
         if (target.Action == ActionKind.Toggle && selected.Contains(item.Id)) title += " · 已选";
-        if (target.Action == ActionKind.Navigate && item.ReviewReady) title += " · 云端结果";
         int height = string.IsNullOrEmpty(item.Preview) ? Px(35) : Math.Min(Px(85), area.Height);
         int x = rail.Kind == RailKind.Right ? rail.Left - gap - width : rail.Left + point.X - Px(12);
         float rowCenter = rail.Top + RightTrackTop + RightStep * (row + 0.5f);
@@ -1112,21 +1232,28 @@ public sealed class TrialParagraphChrome : UserControl
             }
         }
 
+        var palette = DraftPalette.Current;
+        using var localMark = ReviewBrush(rail, palette.Footer.LocalSignal);
+        using var cloudMark = ReviewBrush(rail, palette.CloudSignal);
         for (int offset = 0; offset < strip.Count && firstTopItem + offset < paragraphs.Length; offset++)
         {
             int index = firstTopItem + offset;
             TrialParagraphVisual item = paragraphs[index];
-            var bounds = new Rectangle(strip.Start + offset * strip.Step + Px(3), Px(8), Px(26), Px(26));
-            bool hovered = rail.Hover == new Target(ActionKind.Toggle, item.Id);
+            var bounds = TopChipBounds(strip, offset);
+            bool hovered = rail.Hover == Target.Chip(item);
             bool current = item.Id == active;
+            bool viewed = item.Id == topJump;
             bool checkedItem = selected.Contains(item.Id);
-            Color background = checkedItem ? DraftPalette.Current.LocalSignal : hovered ? AccentWash : Color.Transparent;
-            Color border = current ? Accent : checkedItem ? Color.Transparent : Border;
+            Color background = checkedItem ? DraftPalette.Current.LocalSignal : viewed ? DraftPalette.Current.Selected :
+                hovered ? AccentWash : Color.Transparent;
+            Color border = current ? Accent : viewed && checkedItem ? Ink : checkedItem ? Color.Transparent : Border;
             DrawRounded(graphics, bounds, background, border, Px(7), current ? Px(1) + 0.45f : Px(1));
             if (checkedItem) DrawCenteredCheck(graphics, bounds, DraftPalette.Current.OnLocalSignal);
-            else TextRenderer.DrawText(graphics, (index + 1).ToString(), rail.Font, bounds, current ? Ink : QuietInk,
+            else TextRenderer.DrawText(graphics, (index + 1).ToString(), rail.Font, bounds, current || viewed ? Ink : QuietInk,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                 TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+            if (item.ReviewSources != TrialReviewSources.None)
+                DrawReviewDot(graphics, bounds.Left + bounds.Width / 2f, Px(38), item.ReviewSources, localMark, cloudMark);
         }
     }
 
@@ -1156,6 +1283,22 @@ public sealed class TrialParagraphChrome : UserControl
         }
     }
 
+    private static SolidBrush ReviewBrush(Rail rail, Color signal) =>
+        new(DraftPalette.Blend(rail.BackColor, signal, DraftPalette.Current.IsDark ? 0.53 : 0.85));
+
+    private void DrawReviewDot(Graphics graphics, float centerX, float centerY, TrialReviewSources sources,
+        Brush localMark, Brush cloudMark)
+    {
+        float size = Math.Max(2.5f, Px(3));
+        float x = centerX - size / 2, y = centerY - size / 2;
+        if (sources == (TrialReviewSources.Local | TrialReviewSources.Cloud))
+        {
+            graphics.FillPie(localMark, x, y, size, size, 90, 180);
+            graphics.FillPie(cloudMark, x, y, size, size, -90, 180);
+        }
+        else graphics.FillEllipse(sources == TrialReviewSources.Local ? localMark : cloudMark, x, y, size, size);
+    }
+
     private void PaintRight(Graphics graphics, Rail rail)
     {
         int count = RightItemCount;
@@ -1165,21 +1308,14 @@ public sealed class TrialParagraphChrome : UserControl
         Color activeInk = DraftPalette.Blend(rail.BackColor, palette.Accent, 0.84);
         using var highlighted = new Pen(activeInk, normal.Width);
         using var hover = new Pen(palette.Ink, normal.Width);
-        using var reviewMark = new SolidBrush(DraftPalette.Blend(rail.BackColor, palette.CloudSignal, palette.IsDark ? 0.53 : 0.85));
+        using var localMark = ReviewBrush(rail, palette.Footer.LocalSignal);
+        using var cloudMark = ReviewBrush(rail, palette.CloudSignal);
         normal.StartCap = normal.EndCap = highlighted.StartCap = highlighted.EndCap =
             hover.StartCap = hover.EndCap = LineCap.Round;
         int activeRow = RightRowForIndex(rightAnchor);
-        if (rightReviewRowsDirty || rightReviewRows.Length != count)
-        {
-            if (rightReviewRows.Length != count) rightReviewRows = new bool[count];
-            else Array.Clear(rightReviewRows);
-            for (int i = 0; i < paragraphs.Length; i++)
-                if (paragraphs[i].ReviewReady) rightReviewRows[RightRowForIndex(i)] = true;
-            rightReviewRowsDirty = false;
-        }
+        var rows = RightRows;
         float rightEdge = rail.Width - Px(7);
         float widthScale = Math.Clamp((rightEdge - Px(4)) / Px(26), 0f, 1f);
-        float dotSize = Math.Max(2.5f, Px(3));
         for (int row = 0; row < count; row++)
         {
             float emphasis = rail.IndicatorAt(row, activeRow);
@@ -1190,8 +1326,12 @@ public sealed class TrialParagraphChrome : UserControl
                     DraftPalette.Blend(DraftPalette.Blend(rail.BackColor, Ink, 0.22), activeInk, emphasis);
             var pen = row == rail.FocusedRow ? hover : emphasis > 0 ? highlighted : normal;
             graphics.DrawLine(pen, rightEdge - length * widthScale, y, rightEdge, y);
-            if (rightReviewRows[row])
-                graphics.FillEllipse(reviewMark, rightEdge + Px(2), y - dotSize / 2f, dotSize, dotSize);
+            var sources = rows[row].Sources;
+            if (sources == TrialReviewSources.None) continue;
+            float x = rightEdge + Px(4);
+            float delta = rows[row].Marked > 1 ? RightStep * 0.18f : 0;
+            DrawReviewDot(graphics, x, y - delta, sources, localMark, cloudMark);
+            if (delta > 0) DrawReviewDot(graphics, x, y + delta, sources, localMark, cloudMark);
         }
     }
 
@@ -1496,10 +1636,11 @@ public sealed class TrialParagraphChrome : UserControl
         private float outgoingWeight;
         private Point lastMouse;
         private Target pressedTarget;
+        private Action restoreBeforeClick;
         private Keys clickModifiers;
         private readonly Timer sweepTimer;
         private int sweepIndex = -1;
-        private bool sweeping, sweepSelect;
+        private bool sweeping, sweepSelect, rightClick;
         private Point sweepPoint;
         private readonly DraftRailBuffer buffer = new();
         public RailKind Kind { get; }
@@ -1517,6 +1658,7 @@ public sealed class TrialParagraphChrome : UserControl
             SetStyle(ControlStyles.Selectable, false);
             if (kind == RailKind.Top)
             {
+                SetStyle(ControlStyles.StandardDoubleClick, true);
                 sweepTimer = new Timer();
                 sweepTimer.Tick += (_, _) =>
                 {
@@ -1703,18 +1845,31 @@ public sealed class TrialParagraphChrome : UserControl
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left) clickModifiers = ModifierKeys;
-            if (Kind == RailKind.Top && e.Button == MouseButtons.Left && clickModifiers == Keys.None)
+            if (Kind == RailKind.Top)
             {
+                EndSweep();
                 var start = owner.FindTarget(Kind, e.Location);
-                if (start.Action == ActionKind.Toggle)
+                bool plain = e.Button == MouseButtons.Left && clickModifiers == Keys.None;
+                // A second right press on the same chip must not clear the rest
+                // just because the first press unchecked it. Exclude gaps too.
+                rightClick = e.Button == MouseButtons.Right && start.Action == ActionKind.Toggle &&
+                    (e.Clicks != 2 || start != pressedTarget) && owner.InsideTopChip(e.Location);
+                if (!plain || e.Clicks != 2 || start != pressedTarget || start.Action != ActionKind.Toggle)
+                    restoreBeforeClick = null;
+                pressedTarget = start;
+                if (start.Action == ActionKind.Toggle && (plain || e.Button == MouseButtons.Right))
                 {
                     hoverDelay.Stop();
                     owner.HideParagraphPeek(this);
-                    sweepPoint = e.Location;
-                    sweepIndex = Array.FindIndex(owner.paragraphs, p => p.Id == start.Id);
-                    sweepSelect = !owner.selected.Contains(start.Id);
-                    sweepTimer.Interval = 270;
-                    sweepTimer.Start();
+                    // A held second press is still a jump, never a new sweep.
+                    if (restoreBeforeClick == null)
+                    {
+                        sweepPoint = e.Location;
+                        sweepIndex = Array.FindIndex(owner.paragraphs, p => p.Id == start.Id);
+                        sweepSelect = e.Button == MouseButtons.Left;
+                        sweepTimer.Interval = 270;
+                        sweepTimer.Start();
+                    }
                 }
             }
             if (Kind == RailKind.Left)
@@ -1748,14 +1903,23 @@ public sealed class TrialParagraphChrome : UserControl
             sweepTimer.Interval = 90;
             int previous = sweepIndex;
             sweepIndex = next;
+            // Sweeping over an unchecked chip can never clear other chips.
             owner.SweepParagraphs?.Invoke(previous, next, sweepSelect);
         }
 
-        internal void EndSweep()
+        internal void ResetChipGesture()
+        {
+            restoreBeforeClick = null;
+            pressedTarget = default;
+            EndSweep();
+        }
+
+        private void EndSweep()
         {
             sweepTimer?.Stop();
             sweepIndex = -1;
             sweeping = false;
+            rightClick = false;
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)
@@ -1766,7 +1930,7 @@ public sealed class TrialParagraphChrome : UserControl
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left) EndSweep();
+            if (e.Button is MouseButtons.Left or MouseButtons.Right) EndSweep();
             base.OnMouseUp(e);
         }
 
@@ -1797,15 +1961,46 @@ public sealed class TrialParagraphChrome : UserControl
         protected override void OnMouseClick(MouseEventArgs e)
         {
             base.OnMouseClick(e);
+            HandleClick(e);
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            if (Kind == RailKind.Top && pressedTarget.Action == ActionKind.Toggle) HandleClick(e);
+        }
+
+        private void HandleClick(MouseEventArgs e)
+        {
             if (sweeping || (sweepIndex >= 0 && owner.FindTarget(Kind, e.Location).Action != ActionKind.Toggle)) return;
             if (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right) return;
             Target target = owner.FindTarget(Kind, e.Location);
-            if (Kind == RailKind.Left)
+            if (Kind == RailKind.Top && target.Action == ActionKind.Toggle)
+            {
+                if (target != pressedTarget) return;
+                if (e.Button == MouseButtons.Right)
+                {
+                    if (rightClick && owner.InsideTopChip(e.Location))
+                        owner.UncheckOrClearParagraphs?.Invoke(target.Id);
+                    return;
+                }
+                // Only the same chip may complete the first click. Windows
+                // detects double-clicks across the whole rail, including its gaps.
+                if (e.Clicks == 2 && restoreBeforeClick is Action restore)
+                {
+                    restoreBeforeClick = null;
+                    restore();
+                    owner.Activate(new Target(ActionKind.Navigate, target.Id), Keys.None);
+                    return;
+                }
+                if (clickModifiers == Keys.None) restoreBeforeClick = owner.CaptureParagraphSelection?.Invoke(target.Id);
+            }
+            else if (Kind == RailKind.Left)
             {
                 if (target != pressedTarget) return;
             }
-            else ClearHover();
-            if (e.Button == MouseButtons.Left) owner.Activate(target, clickModifiers);
+            else if (target.Action != ActionKind.Toggle) ClearHover();
+            if (e.Button == MouseButtons.Left) owner.Activate(target, clickModifiers, Kind == RailKind.Right);
             else if (target.Action is ActionKind.Copy or ActionKind.ParagraphMenu) owner.OpenParagraphMenu(target.Id);
         }
 
@@ -1813,6 +2008,7 @@ public sealed class TrialParagraphChrome : UserControl
         {
             if (Hover == target) return;
             Hover = target;
+            if (Kind == RailKind.Top) owner.documentEditor?.SetParagraphHover(target.SourceRange);
             hoverDelay.Stop();
             Cursor = target.Action == ActionKind.None || (target.Action == ActionKind.CopySelection && owner.selected.Count == 0)
                 ? Cursors.Default : Cursors.Hand;

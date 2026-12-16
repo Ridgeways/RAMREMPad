@@ -4,7 +4,7 @@ local max_whole_candidates = 48
 local max_shape_choices = 6
 local codes_by_glyph
 
-local function parse(input)
+local function parse(input, widths)
     local phonetic, terminal = input:match('^([^;]+)(;[a-z]?[a-z]?)$')
     phonetic = phonetic or input
     terminal = terminal or ''
@@ -12,6 +12,7 @@ local function parse(input)
     local offset = 1
     local constrained = false
     local tail = ''
+    local index = 0
 
     while offset <= #phonetic do
         local delimiter = phonetic:match('^[ `]*', offset)
@@ -27,7 +28,10 @@ local function parse(input)
         if tone then offset = offset + 1 end
         local aux
         if phonetic:sub(offset, offset) == '/' then
+            index = index + 1
             aux = phonetic:match('^[a-z]?[a-z]?', offset + 1)
+            local width = tonumber(widths:sub(index, index))
+            if width then aux = aux:sub(1, width) end
             offset = offset + #aux + 1
             if not tone then
                 tone = phonetic:match('^[7890]', offset)
@@ -35,17 +39,48 @@ local function parse(input)
             end
             constrained = true
         end
-        slots[#slots + 1] = { spelling = delimiter .. pair .. (tone or ''), aux = aux }
+        slots[#slots + 1] = { spelling = delimiter .. pair .. (tone or ''), aux = aux, last = offset - 1 }
     end
 
-    if constrained then return slots, tail, terminal end
+    if constrained or terminal ~= '' then return slots, tail, terminal end
+end
+
+-- Widths are local to this composition. Only the length of each shape code
+-- is recorded. Never insert synthetic delimiters into the user's keystrokes.
+local function shape_widths(ctx, start)
+    local widths = ctx:get_property('ramrempad_inline_widths') or ''
+    if widths == '' or start == 0 then return widths end
+    local _, count = ctx.input:sub(1, start):gsub('/', '')
+    return widths:sub(count + 1)
+end
+
+-- Inline translation emits one candidate for the whole segment. Its native
+-- navigation has no syllable boundaries, so use the same raw offsets as parse.
+local function move_caret(ctx, backwards)
+    local raw = ctx.input
+    local start = ctx.composition:toSegmentation():get_confirmed_position()
+    local input = raw:sub(start + 1)
+    local slots, tail, terminal = parse(input, shape_widths(ctx, start))
+    if not slots or #slots == 0 then return false end
+
+    if tail ~= '' then slots[#slots + 1] = { last = #input - #terminal } end
+    if terminal ~= '' then slots[#slots + 1] = { last = #input } end
+    local caret = ctx.caret_pos - start
+    if backwards and caret <= 0 then caret = #input end
+    local previous, following = 0, slots[1].last
+    for _, slot in ipairs(slots) do
+        if slot.last < caret then previous = slot.last end
+        if slot.last > caret then following = slot.last; break end
+    end
+    ctx.caret_pos = start + (backwards and previous or following)
+    return true
 end
 
 local function segmentor(segmentation, env)
     if env.engine.context:get_option('ramrempad_no_inline_aux') then return true end
     local start = segmentation:get_current_start_position()
     local input = segmentation.input:sub(start + 1)
-    if not input:find('/', 1, true) or not parse(input) then return true end
+    if not input:find('/', 1, true) or not parse(input, shape_widths(env.engine.context, start)) then return true end
     local segment = Segment(start, #segmentation.input)
     segment.tags = Set({ tag })
     segmentation:add_segment(segment)
@@ -147,7 +182,7 @@ end
 local function translate(input, seg, env)
     if not seg:has_tag(tag) then return end
 
-    local slots, tail, terminal = parse(input)
+    local slots, tail, terminal = parse(input, shape_widths(env.engine.context, seg.start))
     if not slots then return end
     env.base = env.base or Component.Translator(env.engine, lookup, 'script_translator')
     if not env.base then return end
@@ -196,6 +231,7 @@ local function translate(input, seg, env)
 end
 
 return {
+    move_caret = move_caret,
     segmentor = segmentor,
     translator = translate,
 }

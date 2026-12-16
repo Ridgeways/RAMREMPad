@@ -98,6 +98,7 @@ public sealed partial class TypingWindow
         };
         Deactivate += (_, _) =>
         {
+            EndDraftTabDrag();
             draftTabMouseActivation = null;
             HideDraftTabPath();
         };
@@ -182,6 +183,7 @@ public sealed partial class TypingWindow
 
     private void ActivateDraftTab(DraftTab tab)
     {
+        EndDraftTabDrag();
         draftTabMouseActivation = null;
         HideDraftTabPath();
         if (tab == null || tab == activeDraftTab) { editor.Focus(); return; }
@@ -256,15 +258,16 @@ public sealed partial class TypingWindow
         tab.SelectButton.MouseEnter += (_, _) =>
         {
             HideDraftTabPath();
-            if (tab.Path == null) return;
+            if (draftTabDrag != null || tab.Path == null) return;
             draftTabPathTarget = tab;
             draftTabPathDelay.Start();
         };
         tab.SelectButton.MouseLeave += (_, _) => { if (draftTabPathTarget == tab) HideDraftTabPath(); };
-        tab.SelectButton.MouseDown += (_, _) => HideDraftTabPath();
+        BindDraftTabDrag(tab);
         tab.CloseButton.MouseEnter += (_, _) => HideDraftTabPath();
         tab.SelectButton.Click += (_, e) =>
         {
+            if (draftTabDrag != null) return;
             // Activation may scroll the strip and put a different HWND under the pointer.
             (Point Screen, int Time)? click = tab != activeDraftTab && e is MouseEventArgs { Button: MouseButtons.Left } mouse
                 ? (tab.SelectButton.PointToScreen(mouse.Location), GetMessageTime()) : null;
@@ -314,6 +317,7 @@ public sealed partial class TypingWindow
     private void SizeDraftTabs()
     {
         if (draftTabsStrip == null || sizingDraftTabs) return;
+        EndDraftTabDrag();
         HideDraftTabPath();
         sizingDraftTabs = true;
         draftTabsFlow.SuspendLayout();
@@ -339,6 +343,7 @@ public sealed partial class TypingWindow
         for (int i = 0; i < draftTabs.Count; i++)
         {
             DraftTab tab = draftTabs[i];
+            tab.View.TabIndex = i;
             int label = TextRenderer.MeasureText(tab.SelectButton.Text, tab.SelectButton.Font).Width;
             int width = Math.Clamp(label + DraftPopupPixels(34), DraftPopupPixels(86), DraftPopupPixels(202));
             int left = i == 0 ? DraftPopupPixels(10) : gap / 2;

@@ -5,6 +5,96 @@ using System.Windows.Forms;
 
 public sealed partial class TypingWindow
 {
+    private void VerifyDraftParagraphClicks(Action<bool, string> require)
+    {
+        bool enabled = Enabled;
+        double opacity = Opacity;
+        try
+        {
+            // WinForms suppresses click events on fully transparent windows.
+            // Make this isolated test window hit-testable for the native mouse messages.
+            Enabled = true;
+            Opacity = 1;
+            require(SetKeyboardState(new byte[256]), "无法初始化段号鼠标测试");
+            string body = string.Join("\n", Enumerable.Repeat("正文", 80)) + "\n\n乙\n\n丙\n\n丁";
+            DraftEditor.DocumentText = body;
+            DraftEditor.SetSourceSelection(0, 1);
+            DraftEditor.RestoreViewport(Point.Empty);
+            long[] ids = draft.Paragraphs.Select(p => p.Id).ToArray();
+            UpdateDraftRails(bodyScrolled: false);
+            Click(0);
+            Click(2);
+            Click(2);
+            require(draft.Selected.SetEquals(new[] { ids[0], ids[2] }), "左键未追加或重复单击取消了勾选");
+            Click(1);
+            require(draft.Selected.SetEquals(ids[..3]), "段号单击未立即追加");
+            UpdateDraftRails(bodyScrolled: false);
+            Click(1, 0x0203);
+            require(draft.Selected.SetEquals(new[] { ids[0], ids[2] }) && DraftEditor.GetViewport().Y > 0 &&
+                DraftEditor.GetPositionFromSourceIndex(draft.Paragraphs[1].Start).Y < DraftEditor.ClientSize.Height &&
+                DraftEditor.SourceSelectionStart == 0 && DraftEditor.SourceSelectionLength == 1,
+                "双击段号未定位到屏外段落，或破坏多选、正文选区");
+            Click(0, 0x0204);
+            require(draft.Selected.SetEquals(new[] { ids[2] }), "右键未单独取消该段");
+            Click(0, 0x0206);
+            require(draft.Selected.SetEquals(new[] { ids[2] }), "双击右键误清空勾选");
+            Click(3, modifiers: Keys.Shift);
+            require(draft.Selected.SetEquals(ids[2..]), "双击或右键改变了 Shift 连选起点");
+            Click(0);
+            Click(2, modifiers: Keys.Control);
+            require(draft.Selected.SetEquals(new[] { ids[0], ids[2], ids[3] }), "Ctrl 单击取消了勾选");
+            Sweep(1, 3, right: true);
+            require(draft.Selected.SetEquals(new[] { ids[0] }), "右键划过漏取消、反向重选或误清空范围外的勾选");
+            Click(3, modifiers: Keys.Control | Keys.Shift);
+            require(draft.Selected.SetEquals(new[] { ids[0], ids[2], ids[3] }), "右键划过改变了连选起点或连选丢失已有勾选");
+            Click(1, 0x0204);
+            require(draft.Selected.Count == 0, "右键单击未勾选段号没有清空勾选");
+            Click(1);
+            Click(2, 0x0203);
+            require(draft.Selected.SetEquals(ids[1..3]), "相邻段号误判为双击");
+            Sweep(2, 0, right: false);
+            require(draft.Selected.SetEquals(ids[..3]) && draft.Text == body && DraftEditor.SourceSelectionStart == 0 &&
+                DraftEditor.SourceSelectionLength == 1, "左键从勾选段划过时取消了勾选或影响了正文选区");
+        }
+        finally
+        {
+            draftChrome.ClearRightHover();
+            draft.Selected.Clear();
+            Opacity = opacity;
+            Enabled = enabled;
+        }
+
+        void Click(int index, int down = 0x0201, Keys modifiers = Keys.None)
+        {
+            var (rail, point) = draftChrome.TopChipAt(index);
+            IntPtr at = (IntPtr)((point.Y << 16) | point.X);
+            bool right = down is 0x0204 or 0x0206;
+            var keys = new byte[256];
+            if ((modifiers & Keys.Shift) != 0) keys[(int)Keys.ShiftKey] = 0x80;
+            if ((modifiers & Keys.Control) != 0) keys[(int)Keys.ControlKey] = 0x80;
+            require(SetKeyboardState(keys), "无法设置段号测试修饰键");
+            try
+            {
+                SendDraftSmokeMessage(rail.Handle, down, (IntPtr)(right ? 2 : 1), at);
+                SendDraftSmokeMessage(rail.Handle, right ? 0x0205 : 0x0202, IntPtr.Zero, at);
+            }
+            finally { SetKeyboardState(new byte[256]); }
+        }
+
+        void Sweep(int start, int end, bool right)
+        {
+            var (rail, origin) = draftChrome.TopChipAt(start);
+            Point last = draftChrome.TopChipAt(end).Center;
+            IntPtr firstAt = (IntPtr)((origin.Y << 16) | origin.X);
+            IntPtr lastAt = (IntPtr)((last.Y << 16) | last.X);
+            IntPtr button = (IntPtr)(right ? 2 : 1);
+            SendDraftSmokeMessage(rail.Handle, right ? 0x0204 : 0x0201, button, firstAt);
+            SendDraftSmokeMessage(rail.Handle, 0x0200, button, lastAt);
+            SendDraftSmokeMessage(rail.Handle, 0x0200, button, firstAt);
+            SendDraftSmokeMessage(rail.Handle, right ? 0x0205 : 0x0202, IntPtr.Zero, firstAt);
+        }
+    }
+
     private void VerifyDraftParagraphStyles(Action<bool, string> require)
     {
         const string body = "甲乙丙";

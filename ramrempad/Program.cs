@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -15,20 +17,21 @@ internal static class RAMREMPadProgram
     [STAThread]
     private static int Main(string[] args)
     {
-        bool smoke = args.Length == 1 && args[0] == "--smoke";
+        bool smoke = args.Length > 0 && args[0] == "--smoke";
         try
         {
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new InvalidOperationException("RAMREMPad 需要 64 位 Windows。");
             if (args.Length == 4 && args[0] == "--apply-update")
                 return DraftUpdate.Apply(args);
-            if (args.Length > 1 || (!smoke && args.Length == 1 && args[0].StartsWith("--", StringComparison.Ordinal)))
+            if (smoke) return RunIsolatedSmoke(args);
+            if (args.Length > 1 || (args.Length == 1 && args[0].StartsWith("--", StringComparison.Ordinal)))
                 throw new ArgumentException("请直接启动 RAMREMPad，或提供一个本地 Markdown 或纯文本文件。");
 
-            string initialPath = smoke || args.Length == 0 ? null : Path.GetFullPath(args[0]);
-            if (!smoke) DraftUpdate.CleanupAfterRestart();
-            int result = Run(smoke, initialPath);
-            if (!smoke && result == 0) DraftUpdate.StartPending();
+            string initialPath = args.Length == 0 ? null : Path.GetFullPath(args[0]);
+            DraftUpdate.CleanupAfterRestart();
+            int result = Run(false, initialPath);
+            if (result == 0) DraftUpdate.StartPending();
             return result;
         }
         catch (Exception error)
@@ -37,6 +40,84 @@ internal static class RAMREMPadProgram
             else MessageBox.Show(error.Message, "RAMREMPad", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateDesktop(string name, IntPtr device, IntPtr mode, uint flags, uint access, IntPtr attributes);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetThreadDesktop(uint threadId);
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool GetUserObjectInformation(IntPtr handle, int index, StringBuilder value, int size, out int needed);
+    [DllImport("user32.dll")]
+    private static extern bool CloseDesktop(IntPtr desktop);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo
+    {
+        internal int Size;
+        internal string Reserved, Desktop, Title;
+        internal uint X, Y, Width, Height, Cols, Rows, Attributes, Flags;
+        internal ushort ShowWindow, ReservedSize;
+        internal IntPtr ReservedData, Input, Output, Error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInfo
+    {
+        internal IntPtr Process, Thread;
+        internal uint ProcessId, ThreadId;
+    }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateProcess(string application, StringBuilder command, IntPtr processAttributes,
+        IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory,
+        ref StartupInfo info, out ProcessInfo child);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr handle, out int code);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    // A transparent window can still take focus. Isolate the entire test process,
+    // including its IME and helper windows, and keep WinForms on its main STA.
+    private static int RunIsolatedSmoke(string[] args)
+    {
+        const string prefix = "RAMREMPad.Smoke.";
+        if (args.Length != 1)
+        {
+            var actual = new StringBuilder(128);
+            const int objectName = 2;
+            if (args.Length != 2 || !Guid.TryParseExact(args[1], "N", out _) ||
+                !GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), objectName, actual,
+                    actual.Capacity * sizeof(char), out _) || actual.ToString() != prefix + args[1])
+                throw new InvalidOperationException("自检桌面验证失败。");
+            return Run(true, null);
+        }
+        string id = Guid.NewGuid().ToString("N");
+        const uint readObjects = 1, createWindow = 2, createMenu = 4, enumerate = 64, writeObjects = 128;
+        IntPtr desktop = CreateDesktop(prefix + id, IntPtr.Zero,
+            IntPtr.Zero, 0, readObjects | createWindow | createMenu | enumerate | writeObjects, IntPtr.Zero);
+        if (desktop == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            string exe = Environment.ProcessPath;
+            string host = Path.GetFileName(exe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase)
+                ? $" \"{typeof(RAMREMPadProgram).Assembly.Location}\"" : "";
+            var command = new StringBuilder($"\"{exe}\"{host} --smoke {id}");
+            var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = prefix + id, Flags = 1 };
+            if (!CreateProcess(exe, command, IntPtr.Zero, IntPtr.Zero, false, 0x08000000,
+                IntPtr.Zero, null, ref info, out var child)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            CloseHandle(child.Thread);
+            try
+            {
+                if (WaitForSingleObject(child.Process, uint.MaxValue) != 0 ||
+                    !GetExitCodeProcess(child.Process, out int code)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                return code;
+            }
+            finally { CloseHandle(child.Process); }
+        }
+        finally { CloseDesktop(desktop); }
     }
 
     private static int Run(bool smoke, string initialPath)

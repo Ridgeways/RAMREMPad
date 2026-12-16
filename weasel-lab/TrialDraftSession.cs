@@ -20,7 +20,10 @@ internal sealed class TrialDraftSession : IDisposable
     internal sealed record Code(int Start, int Length, string Keys, Selection Choice, string Pinyin, string Scheme)
     {
         public int End => Start + Length;
+        public bool RawLetters { get; init; }
+        public int ConvertedPrefixLength { get; init; }
         public bool Locked => Choice != Selection.None;
+        internal bool AutoProtected { get; init; }
     }
 
     internal readonly record struct ProposalChange(int Offset, int Length, string Replacement);
@@ -28,7 +31,10 @@ internal sealed class TrialDraftSession : IDisposable
     internal sealed class Review
     {
         public bool Automatic;
+        public bool SentenceMode;
+        public bool LocalReview;
         public bool RequestedWhileComposing;
+        public int RequestedSelectionLength;
         public int Start;
         public int Length;
         public bool Stale;
@@ -54,6 +60,108 @@ internal sealed class TrialDraftSession : IDisposable
             }
         }
         public long ProposalSequence;
+        public bool PartlyApplied;
+        public bool UndoRebased;
+
+        // Keep the original alignment for neighbouring bubbles, including repeated words.
+        public bool ResolveChange(ProposalChange selected, bool apply, out string source)
+        {
+            source = proposalSource;
+            if (proposal == null || proposalSource == null) return false;
+            var remaining = ProposalChanges.ToList();
+            if (!remaining.Remove(selected)) return false;
+            if (apply)
+            {
+                source = source.Remove(selected.Offset, selected.Length).Insert(selected.Offset, selected.Replacement);
+                int delta = selected.Replacement.Length - selected.Length;
+                for (int i = 0; i < remaining.Count; i++)
+                    if (remaining[i].Offset > selected.Offset)
+                        remaining[i] = remaining[i] with { Offset = remaining[i].Offset + delta };
+            }
+            else proposal = WithChanges(source, remaining);
+            if (source == proposal) Proposal = ProposalSource = null;
+            else { proposalSource = source; changes = remaining; }
+            return true;
+        }
+
+        private static string WithChanges(string source, List<ProposalChange> edits)
+        {
+            if (edits.Count == 0) return source;
+            var text = new StringBuilder(source);
+            for (int i = edits.Count - 1; i >= 0; i--)
+            {
+                var edit = edits[i];
+                text.Remove(edit.Offset, edit.Length).Insert(edit.Offset, edit.Replacement);
+            }
+            return text.ToString();
+        }
+
+        // A pending insertion has no source characters. Typing at that exact
+        // point resolves it, even if it sits at the edge of the tracked clause.
+        public bool HasInsertionAt(int position) => proposal != null &&
+            ProposalChanges.Any(edit => edit.Length == 0 && Start + edit.Offset == position);
+
+        public bool KeepUntouchedChanges(string previous, string text, int at, int oldEnd, int inserted)
+        {
+            if (Automatic || Stale || Request != null || proposal == null || proposalSource == null ||
+                Start < 0 || Length <= 0 || Start > previous.Length - Length ||
+                at <= Start && oldEnd >= End || !previous.AsSpan(Start, Length).SequenceEqual(proposalSource))
+                return false;
+
+            int delta = at + inserted - oldEnd;
+            int start = at < Start || oldEnd == Start ? at + inserted : Start;
+            int end = oldEnd > End || at == End ? at : End + delta;
+            if (end <= start) return false;
+            string source = text.Substring(start, end - start);
+            var kept = MoveUntouched(ProposalChanges);
+            string target = WithChanges(source, kept);
+
+            // A partly accepted reply also has a reverse edit. Rebase that
+            // separately so undo cannot put the user's older wording back.
+            if (BeforeEdit != null)
+            {
+                var reverse = new List<ProposalChange>();
+                AppliedProposalDiff(proposalSource, BeforeEdit, Array.Empty<Code>(), reverse);
+                string undo = WithChanges(source, MoveUntouched(reverse));
+                if (undo == source)
+                {
+                    BeforeEdit = null;
+                    BeforeEditCodes = null;
+                    PartlyApplied = false;
+                    UndoRebased = false;
+                    Highlights.Clear();
+                }
+                else
+                {
+                    BeforeEditCodes = AppliedProposalDiff(BeforeEdit, undo, BeforeEditCodes ?? Array.Empty<Code>()).Codes;
+                    BeforeEdit = undo;
+                    UndoRebased = true;
+                    Highlights = AppliedProposalDiff(undo, source, Array.Empty<Code>()).Highlights;
+                }
+            }
+            if (target == source && BeforeEdit == null) return false;
+            Start = start;
+            Length = end - start;
+            if (target == source) Proposal = ProposalSource = null;
+            else { proposalSource = source; proposal = target; changes = kept; }
+            return true;
+
+            List<ProposalChange> MoveUntouched(IReadOnlyList<ProposalChange> edits)
+            {
+                var result = new List<ProposalChange>(edits.Count);
+                foreach (var edit in edits)
+                {
+                    int position = Start + edit.Offset;
+                    if (edit.Length == 0 && position == at && at == oldEnd) continue;
+                    if (position >= oldEnd) position += delta;
+                    else if (position + edit.Length > at) continue;
+                    if (position >= start && position + edit.Length <= end)
+                        result.Add(edit with { Offset = position - start });
+                }
+                return result;
+            }
+        }
+
         public string BeforeEdit;
         public Code[] BeforeEditCodes;
         public List<(int Start, int Length)> Highlights = new();
@@ -75,6 +183,7 @@ internal sealed class TrialDraftSession : IDisposable
     public HashSet<long> Selected { get; } = new();
     public List<Review> Reviews { get; } = new();
     internal DraftAutoQueue AutoQueue { get; } = new();
+    internal DraftAutoQueue SentenceQueue { get; } = new();
 
     public void Update(string text, int editStart = -1, int removed = -1, Review applying = null,
         IReadOnlyDictionary<long, int> paragraphPositions = null)
@@ -96,36 +205,50 @@ internal sealed class TrialDraftSession : IDisposable
         int oldEnd = editStart + removed;
         int delta = inserted - removed;
         AutoQueue.Edit(editStart, removed, inserted);
+        SentenceQueue.Edit(editStart, removed, inserted);
         for (int i = codes.Count - 1; i >= 0; i--)
         {
             Code code = codes[i];
             if (code.End <= editStart) continue;
-            if (code.Start >= oldEnd) codes[i] = code with { Start = code.Start + delta };
+            if (code.Start >= oldEnd)
+            {
+                // Text inserted between the two parts of a Space commit (or
+                // edited inside its prefix) breaks their original association.
+                int prefix = code.ConvertedPrefixLength;
+                if (oldEnd > code.Start - prefix) prefix = 0;
+                codes[i] = code with { Start = code.Start + delta, ConvertedPrefixLength = prefix };
+            }
             else codes.RemoveAt(i);
         }
 
-        foreach (Review review in Reviews)
+        for (int i = Reviews.Count - 1; i >= 0; i--)
         {
+            Review review = Reviews[i];
             if (review == applying)
             {
                 review.Length += delta;
                 continue;
             }
-            if (review.End <= editStart) continue;
-            if (review.Start >= oldEnd)
+            bool atInsertion = removed == 0 && (editStart == review.Start || editStart == review.End) &&
+                review.HasInsertionAt(editStart);
+            if (!atInsertion && review.End <= editStart) continue;
+            if (!atInsertion && review.Start >= oldEnd)
             {
                 review.Start += delta;
                 continue;
             }
-            int from = Math.Min(review.Start, editStart);
-            int to = review.End > oldEnd ? review.End + delta : editStart + inserted;
-            review.Start = from;
-            review.Length = to - from;
+            if (review.KeepUntouchedChanges(Text, text, editStart, oldEnd, inserted)) continue;
+            // An outstanding request has no anchored bubbles to preserve.
+            Reviews.RemoveAt(i);
             review.Stale = true;
-            if (review.Automatic) review.Request?.Cancel();
+            var request = review.Request;
+            review.Request = null;
+            review.Proposal = null;
+            review.ProposalSource = null;
             review.Highlights.Clear();
             review.BeforeEdit = null;
             review.BeforeEditCodes = null;
+            request?.Cancel();
         }
 
         Text = text;
@@ -195,7 +318,21 @@ internal sealed class TrialDraftSession : IDisposable
     public Paragraph AtCaret(int caret) => Paragraphs.FirstOrDefault(paragraph =>
         caret >= paragraph.Start && caret <= paragraph.End);
 
-    public void SelectParagraphs(long id, bool extend, bool additive, long? activeId)
+    // WinForms dispatches the first click immediately, before a double-click is known.
+    internal Action CaptureParagraphSelection(long id)
+    {
+        long? anchor = selectionAnchor;
+        bool alreadySelected = Selected.Contains(id);
+        var paragraphs = Paragraphs;
+        return () =>
+        {
+            if (!ReferenceEquals(Paragraphs, paragraphs)) return;
+            selectionAnchor = anchor;
+            if (!alreadySelected) Selected.Remove(id);
+        };
+    }
+
+    public void SelectParagraphs(long id, bool extend, long? activeId)
     {
         int target = Paragraphs.FindIndex(paragraph => paragraph.Id == id);
         if (target < 0) return;
@@ -203,17 +340,22 @@ internal sealed class TrialDraftSession : IDisposable
         if (!extend)
         {
             selectionAnchor = id;
-            if (!additive) Selected.Clear();
-            if (!additive || !Selected.Remove(id)) Selected.Add(id);
+            Selected.Add(id);
             return;
         }
 
         int anchor = Paragraphs.FindIndex(paragraph => paragraph.Id == (selectionAnchor ?? activeId ?? id));
         if (anchor < 0) anchor = target;
         selectionAnchor = Paragraphs[anchor].Id;
-        if (!additive) Selected.Clear();
         for (int index = Math.Min(anchor, target); index <= Math.Max(anchor, target); index++)
             Selected.Add(Paragraphs[index].Id);
+    }
+
+    internal void UncheckOrClearParagraphs(long id)
+    {
+        if (Selected.Remove(id) || !Paragraphs.Exists(p => p.Id == id)) return;
+        Selected.Clear();
+        selectionAnchor = null;
     }
 
     internal void SweepParagraphs(int from, int to, bool select)
@@ -225,7 +367,7 @@ internal sealed class TrialDraftSession : IDisposable
             if (select) Selected.Add(id);
             else Selected.Remove(id);
         }
-        selectionAnchor = Paragraphs[to].Id;
+        if (select) selectionAnchor = Paragraphs[to].Id;
     }
 
     internal static void VerifyParagraphSelection(Action<bool, string> require)
@@ -242,35 +384,55 @@ internal sealed class TrialDraftSession : IDisposable
         sample.SweepParagraphs(4, 3, false);
         require(sample.Selected.SetEquals(ids[..2]), "划过已选段时没有按区间取消");
 
-        Select(0, extend: false, additive: false);
-        Select(4, extend: false, additive: true);
-        require(sample.Selected.SetEquals(new[] { ids[0], ids[4] }), "Ctrl 点击未保留其他已选段");
-        Select(4, extend: false, additive: true);
-        require(sample.Selected.SetEquals(new[] { ids[0] }), "Ctrl 点击未取消已选段");
-        Select(2, extend: true, additive: false);
-        require(sample.Selected.SetEquals(ids[2..]), "Shift 点击未替换为从锚点开始的范围");
-        Select(0, extend: false, additive: true);
-        Select(1, extend: true, additive: true);
-        require(sample.Selected.SetEquals(ids), "Ctrl+Shift 未把区间加入已有选择");
-        Select(2, extend: false, additive: false);
-        require(sample.Selected.SetEquals(new[] { ids[2] }), "普通点击未改为单选");
+        Select(4);
+        Select(4);
+        require(sample.Selected.SetEquals(new[] { ids[0], ids[1], ids[4] }), "单击未追加或重复点击取消了勾选");
+        Select(3, extend: true);
+        require(sample.Selected.SetEquals(new[] { ids[0], ids[1], ids[3], ids[4] }), "Shift 连选未保留范围外的勾选");
+        sample.UncheckOrClearParagraphs(ids[1]);
+        require(sample.Selected.SetEquals(new[] { ids[0], ids[3], ids[4] }), "右击已选段未单独取消");
+        sample.UncheckOrClearParagraphs(ids[2]);
+        require(sample.Selected.Count == 0, "右击未选段未清空勾选");
+        Select(2, extend: true);
+        require(sample.Selected.SetEquals(ids[2..4]), "清空后连选未从正在编辑的段落开始");
+        sample.UncheckOrClearParagraphs(ids[3]);
+        Select(2);
 
         sample.Update("新增\n\n" + sample.Text, 0, 0);
-        Select(0, extend: true, additive: false);
+        Select(0, extend: true);
         require(sample.Selected.SetEquals(ids[..3]), "前方插入段落后范围锚点失效");
         Paragraph removed = sample.Paragraphs.Single(paragraph => paragraph.Id == ids[2]);
         int removedLength = removed.Length + 2;
         sample.Update(sample.Text.Remove(removed.Start, removedLength), removed.Start, removedLength);
-        Select(4, extend: true, additive: false);
-        require(sample.Selected.SetEquals(new[] { ids[3], ids[4] }), "锚点段删除后未回退到正在编辑的段落");
+        Select(4, extend: true);
+        require(sample.Selected.SetEquals(new[] { ids[0], ids[1], ids[3], ids[4] }), "锚点段删除后未保留勾选或未回退到正在编辑的段落");
 
-        void Select(int index, bool extend, bool additive) =>
-            sample.SelectParagraphs(ids[index], extend, additive, ids[3]);
+        void Select(int index, bool extend = false) =>
+            sample.SelectParagraphs(ids[index], extend, ids[3]);
     }
 
     public void RecordCommit(int start, string text, string keys, Selection choice, string preedit, string scheme = RimeLab.XiaoheSchema)
     {
         if (string.IsNullOrEmpty(keys)) return;
+        // Rime can commit the whole input verbatim or leave a raw suffix after
+        // a converted prefix. Keep the source scheme with this range across edits.
+        int end = text.Length;
+        while (end > 0 && (char.IsPunctuation(text[end - 1]) || char.IsWhiteSpace(text[end - 1]))) end--;
+        int raw = end;
+        while (raw > 0 && char.IsAsciiLetterLower(text[raw - 1])) raw--;
+        if (end - raw is >= 2 and <= 64 &&
+            keys.AsSpan().EndsWith(text.AsSpan(raw, end - raw), StringComparison.Ordinal))
+        {
+            codes.RemoveAll(code => code.Start < start + end && code.End > start);
+            // Space may confirm a Chinese prefix before committing the entire
+            // input. Preserve its syllables as well as the unconverted tail.
+            if (raw > 0 && scheme == RimeLab.XiaoheSchema && keys.Length > end - raw &&
+                text[..raw].EnumerateRunes().All(r => HanText.IsHan(r.Value)))
+                RecordCommit(start, text[..raw], keys[..^(end - raw)], choice, null, scheme);
+            codes.Add(new Code(start + raw, end - raw, text[raw..end], choice, null, scheme)
+                { RawLetters = true, ConvertedPrefixLength = raw });
+            return;
+        }
         int shape = RimeLab.AuxiliaryShapeStart(keys, scheme);
         int preeditShape = shape >= 0 ? RimeLab.AuxiliaryShapeStart(preedit, scheme) : -1;
         if (preeditShape >= 0) preedit = preedit[..preeditShape];
@@ -309,8 +471,6 @@ internal sealed class TrialDraftSession : IDisposable
             syllables[^1] = (last.Keys + keys[shape..], last.HasInlineShape);
             if (shape + 1 < keys.Length && char.IsAsciiLetterLower(keys[shape + 1])) choice |= Selection.Shape;
         }
-        int end = text.Length;
-        while (end > 0 && (char.IsPunctuation(text[end - 1]) || char.IsWhiteSpace(text[end - 1]))) end--;
         if (!HanText.TryHanOffsets(text[..end], syllables.Count, out int[] offsets)) return;
         bool aligned = pinyin.Length >= syllables.Count && pinyin.Take(syllables.Count).All(PinyinSyllable.IsMatch);
         codes.RemoveAll(code => code.Start >= start && code.End <= start + end);
@@ -359,6 +519,18 @@ internal sealed class TrialDraftSession : IDisposable
         for (int i = 0; i < spelling.Length; i++)
             if (keys[i] != spelling[i] && !(spelling[i] == 'v' && keys[i] == 'u')) return 0;
         return spelling.Length;
+    }
+
+    // A partial selection can lose its number/pointer marker on final commit.
+    // Keep the original code and reading for F8 without labelling the remaining syllables as selected.
+    internal void ProtectAutoPrefix(int start, int length)
+    {
+        for (int i = codes.Count - 1; i >= 0; i--)
+        {
+            var code = codes[i];
+            if (code.Start >= start && code.End <= start + length)
+                codes[i] = code with { AutoProtected = true };
+        }
     }
 
     public Code[] CodesFor(int start, int length) => codes
@@ -520,6 +692,11 @@ internal sealed class TrialDraftSession : IDisposable
             int limit = Math.Min(caret, candidate.End);
             if (limit <= candidate.Start) continue;
             int boundary = LastCloudBoundary(candidate.Start, limit);
+            // Space or Enter can commit an incomplete sequence without a delimiter.
+            if (!completedOnly && limit == caret && boundary < limit && char.IsAsciiLetterLower(Text[limit - 1]) &&
+                codes.Any(code => code.RawLetters && code.Scheme == RimeLab.XiaoheSchema && code.End == limit &&
+                    (code.ConvertedPrefixLength > 0 || DraftSpellingRepair.LooksLikeKeys(code.Keys, true))))
+                return ClauseSpan(boundary, limit, limit);
             if (boundary > candidate.Start) return ClosedCloudClause(candidate.Start, boundary, limit);
             if (completedOnly && candidate.End < caret)
                 return ClauseSpan(candidate.Start, candidate.End, candidate.End);
@@ -537,7 +714,7 @@ internal sealed class TrialDraftSession : IDisposable
         return last;
     }
 
-    private (int Start, int Length) ClosedCloudClause(int paragraphStart, int last, int limit)
+    internal (int Start, int Length) ClosedCloudClause(int paragraphStart, int last, int limit)
     {
         int first = last - 1;
         while (first > paragraphStart && IsCloudBoundary(first - 1)) first--;
@@ -568,7 +745,7 @@ internal sealed class TrialDraftSession : IDisposable
         return end;
     }
 
-    private bool IsCloudBoundary(int index) => IsClausePunctuation(Text, index) || IsExplicitLineBreak(index) ||
+    internal bool IsCloudBoundary(int index) => IsClausePunctuation(Text, index) || IsExplicitLineBreak(index) ||
         Text[index] == '\n' && IsExplicitLineBreak(index - 1);
 
     private bool IsExplicitLineBreak(int index)
@@ -591,7 +768,7 @@ internal sealed class TrialDraftSession : IDisposable
         return mark is '，' or ',' or '。' or '.' or '！' or '!' or '？' or '?' or '；' or ';' or '…';
     }
 
-    private static bool IsClosingMark(char mark) => mark is '”' or '’' or '」' or '』' or '）' or '】';
+    internal static bool IsClosingMark(char mark) => mark is '”' or '’' or '」' or '』' or '）' or '】';
 
     public static string Around(string source, int start, int length, int limit, bool before)
     {

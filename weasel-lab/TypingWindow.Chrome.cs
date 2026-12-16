@@ -26,7 +26,6 @@ public sealed partial class TypingWindow
     private readonly List<DraftCloudNotice> draftCloudNotices = new();
     private long draftCloudNoticeSequence;
     private long readDraftCloudNotice;
-    private string draftCloudTooltip;
 
     private sealed record DraftCloudNotice(long Sequence, string Summary, string Detail);
 
@@ -86,12 +85,14 @@ public sealed partial class TypingWindow
         bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
 
         draftLanguageButton = DraftCommand("中文", "切换中英文（单按 Shift）");
+        draftLanguageButton.Footer = true;
         draftLanguageButton.Margin = new Padding(0, 0, 5, 0);
         draftLanguageButton.Click += (_, _) => { ToggleDraftInputMode(); editor.Focus(); };
         bar.Controls.Add(draftLanguageButton, 0, 0);
 
-        enableModel.Text = "本地纠词";
-        enableModel.AccessibleName = "本地纠词";
+        enableModel.Text = "本地预测";
+        enableModel.AccessibleName = enableModel.Text;
+        if (enableModel is DraftModelSwitch localSwitch) localSwitch.Footer = true;
         enableModel.AutoCheck = false;
         enableModel.Click += (_, _) =>
         {
@@ -106,9 +107,9 @@ public sealed partial class TypingWindow
         enableModel.Dock = DockStyle.Fill;
         enableModel.Margin = new Padding(3, 0, 12, 0);
         enableModel.Cursor = Cursors.Hand;
-        draftTools.SetToolTip(enableModel, "启停已配置的本地纠词后端");
         bar.Controls.Add(enableModel, 1, 0);
 
+        status.AutoEllipsis = false;
         status.ForeColor = TrialDocumentEditor.SecondaryInk;
         status.Margin = new Padding(4, 0, 12, 0);
         bar.Controls.Add(status, 2, 0);
@@ -116,22 +117,24 @@ public sealed partial class TypingWindow
 
         draftCloudSwitch = new DraftModelSwitch
         {
-            Text = "云端改句", AccessibleName = "云端改句", AutoCheck = false, AutoSize = true, Dock = DockStyle.Fill,
-            Cursor = Cursors.Hand, Margin = new Padding(3, 0, 2, 0), Cloud = true
+            Text = DraftReviewSwitchLabel, AccessibleName = DraftReviewSwitchLabel, AutoCheck = false,
+            AutoSize = true, Dock = DockStyle.Fill, Cursor = Cursors.Hand, Footer = true
         };
         draftCloudSwitch.Click += (_, _) => ToggleDraftCloud();
-        ApplyDraftCloudShortcuts(draftCloudReviewShortcut, draftCloudUndoShortcut, draftCloudApplyShortcut);
         bar.Controls.Add(draftCloudSwitch, 4, 0);
 
-        draftStatus = DraftCommand("详情", "改句详情", quietCloud: true);
-        draftStatus.AccessibleRole = AccessibleRole.ButtonDropDown;
+        draftStatus = new DraftCommandButton
+        {
+            AccessibleName = "改句与校对", AccessibleRole = AccessibleRole.ButtonDropDown,
+            Dock = DockStyle.Fill, Margin = Padding.Empty, QuietCloud = true, Footer = true, Visible = false
+        };
         draftStatus.Click += (_, _) => ShowDraftReviewMenu();
         bar.Controls.Add(draftStatus, 5, 0);
 
         draftScrollToEnd = new DraftCommandButton
         {
             IconKind = DraftCommandIcon.ScrollToEnd, AccessibleName = "到文末",
-            Dock = DockStyle.Fill, Margin = Padding.Empty, Visible = false
+            Dock = DockStyle.Fill, Margin = Padding.Empty, Visible = false, Footer = true
         };
         draftScrollToEnd.Click += (_, _) =>
         {
@@ -143,6 +146,7 @@ public sealed partial class TypingWindow
         bar.Controls.Add(draftScrollToEnd, 6, 0);
 
         draftFooterBar = bar;
+        ApplyDraftCloudShortcuts(draftCloudReviewShortcut, draftCloudUndoShortcut, draftCloudApplyShortcut);
         bar.SizeChanged += (_, _) => SizeDraftFooterContent();
         draftCharacterCount.TextChanged += (_, _) => SizeDraftFooterContent();
         draftStatus.TextChanged += (_, _) => SizeDraftFooterContent();
@@ -155,6 +159,28 @@ public sealed partial class TypingWindow
         return footer;
     }
 
+    // A manually configured loopback decoder belongs next to local prediction.
+    private void PositionDraftReviewSwitch()
+    {
+        var bar = draftFooterBar;
+        if (bar == null) return;
+        int middle = draftCloudSwitch.Cloud ? 2 : 3;
+        if (bar.GetColumn(status) == middle) return;
+        bar.SuspendLayout();
+        try
+        {
+            bar.SetColumn(draftCloudSwitch, draftCloudSwitch.Cloud ? 4 : 2);
+            bar.SetColumn(status, middle);
+            bar.SetColumn(draftCharacterCount, middle + 1);
+            for (int column = 2; column <= 3; column++)
+            {
+                bar.ColumnStyles[column].SizeType = column == middle ? SizeType.Percent : SizeType.AutoSize;
+                bar.ColumnStyles[column].Width = column == middle ? 100 : 0;
+            }
+        }
+        finally { bar.ResumeLayout(true); }
+    }
+
     private void SizeDraftChrome()
     {
         int Px(int units) => DraftPopupPixels(units);
@@ -164,40 +190,43 @@ public sealed partial class TypingWindow
         draftChrome.ViewCommandsHost.Padding = new Padding(Px(2), Px(7), Px(14), Px(7));
         draftViewStrip.Padding = new Padding(Px(2));
         draftFooterRow.Height = Px(34);
-        draftFooterBar.Padding = new Padding(Px(12), Px(3), Px(6), Px(2));
-        draftFooterBar.ColumnStyles[0].Width = Px(55);
-        draftLanguageButton.Margin = new Padding(0, 0, Px(5), 0);
-        enableModel.Margin = new Padding(Px(3), 0, Px(12), 0);
-        draftCloudSwitch.Margin = new Padding(Px(3), 0, Px(2), 0);
-        draftScrollToEnd.Margin = new Padding(Px(4), 0, 0, 0);
-        draftCharacterCount.Margin = new Padding(Px(6), 0, Px(6), 0);
-        status.Margin = new Padding(Px(4), 0, Px(12), 0);
         SizeDraftFooterContent();
     }
+
+    private float draftFooterScale = 1f;
 
     private void SizeDraftFooterContent()
     {
         if (draftFooterBar == null || draftFooterBar.ClientSize.Width <= 0) return;
-        int details = Math.Min(Measure(draftStatus.Text) + DraftPopupPixels(12), DraftPopupPixels(96));
-        int navigation = draftScrollToEnd.Visible ? DraftPopupPixels(30) + draftScrollToEnd.Margin.Left : 0;
+        // Preserve both labels. Drop the transient notice and then the count if space runs out.
+        bool compact = draftFooterBar.ClientSize.Width < DraftPopupPixels(590);
+        draftFooterScale = compact ? Math.Min(1f, DraftUiScale) : DraftUiScale;
+        int Px(int n) => (int)Math.Round(n * DeviceDpi / 96f * draftFooterScale);
+        draftFooterBar.Font = compact && DraftUiScale > 1 && draftBaseUiFont != null ? draftBaseUiFont : Font;
+        draftFooterBar.Padding = new Padding(Px(compact ? 4 : 12), Px(3), Px(compact ? 3 : 6), Px(2));
+        draftFooterBar.ColumnStyles[0].Width = Px(compact ? 50 : 55);
+        draftLanguageButton.Margin = new Padding(0, 0, compact ? 0 : Px(5), 0);
+        var switchMargin = new Padding(Px(3), 0, compact ? 0 : Px(5), 0);
+        enableModel.Margin = draftCloudSwitch.Margin = switchMargin;
+        draftScrollToEnd.Margin = new Padding(Px(4), 0, 0, 0);
+        draftCharacterCount.Margin = new Padding(Px(6), 0, Px(6), 0);
+        status.Margin = compact ? Padding.Empty : new Padding(Px(4), 0, Px(12), 0);
+        status.Dock = DockStyle.None;
+        status.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+        status.Height = draftFooterBar.Font.Height + 1;
+        int details = draftStatus.Text.Length == 0 ? 0 : Math.Min(Measure(draftStatus.Text) + Px(12), Px(116));
+        int navigation = draftScrollToEnd.Visible ? Px(30) + draftScrollToEnd.Margin.Left : 0;
+        int remaining = draftFooterBar.ClientSize.Width - draftFooterBar.Padding.Horizontal -
+            (int)draftFooterBar.ColumnStyles[0].Width - navigation - details - 2 * switchMargin.Horizontal -
+            enableModel.GetPreferredSize(Size.Empty).Width - draftCloudSwitch.GetPreferredSize(Size.Empty).Width;
+        int count = draftCharacterCount.GetPreferredSize(Size.Empty).Width + draftCharacterCount.Margin.Horizontal;
         draftFooterBar.ColumnStyles[5].Width = details;
         draftFooterBar.ColumnStyles[6].Width = navigation;
-        int free = draftFooterBar.ClientSize.Width - draftFooterBar.Padding.Horizontal -
-            (int)draftFooterBar.ColumnStyles[0].Width - details - navigation -
-            enableModel.Margin.Horizontal - draftCloudSwitch.Margin.Horizontal;
-        int count = draftCharacterCount.GetPreferredSize(Size.Empty).Width + draftCharacterCount.Margin.Horizontal;
-        int switches = DraftPopupPixels(64);
-        int localNoticeRoom = DraftPopupPixels(84);
-        string reviewLabel = DraftReviewSwitchLabel;
-        bool compact = free < switches + Measure("本地纠词") + Measure(reviewLabel) + count + localNoticeRoom;
-        string local = compact ? "本地" : "本地纠词";
-        string cloud = compact ? reviewLabel[..2] : reviewLabel;
-        if (free < switches + Measure(local) + Measure(cloud) + localNoticeRoom) cloud = "";
-        enableModel.Text = local;
-        draftCloudSwitch.Text = cloud;
-        draftCharacterCount.Visible = free >= switches + Measure(local) + Measure(cloud) + count + localNoticeRoom;
+        bool showCount = remaining >= count + status.Margin.Horizontal;
+        draftCharacterCount.Visible = showCount;
+        status.Visible = remaining - (showCount ? count : 0) >= Px(86) + status.Margin.Horizontal;
 
-        int Measure(string text) => TextRenderer.MeasureText(text, Font).Width;
+        int Measure(string text) => TextRenderer.MeasureText(text, draftFooterBar.Font).Width;
     }
 
     private void UpdateDraftScrollToEnd()
@@ -214,17 +243,12 @@ public sealed partial class TypingWindow
         SizeDraftFooterContent();
     }
 
-    private DraftCommandButton DraftCommand(string text, string tooltip, DraftCommandIcon icon = DraftCommandIcon.None,
-        bool dropDown = false, bool quietCloud = false, bool cloud = false)
+    private DraftCommandButton DraftCommand(string text, string accessibleName, DraftCommandIcon icon = DraftCommandIcon.None,
+        bool dropDown = false) => new()
     {
-        var button = new DraftCommandButton
-        {
-            Text = text, AccessibleName = tooltip, Dock = DockStyle.Fill, Margin = Padding.Empty,
-            IconKind = icon, DropDownIndicator = dropDown, QuietCloud = quietCloud, Cloud = cloud
-        };
-        draftTools.SetToolTip(button, tooltip);
-        return button;
-    }
+        Text = text, AccessibleName = accessibleName, Dock = DockStyle.Fill, Margin = Padding.Empty,
+        IconKind = icon, DropDownIndicator = dropDown
+    };
 
     private void ShowDraftFileMenu()
     {
@@ -239,7 +263,7 @@ public sealed partial class TypingWindow
             AddFileCommand("关闭标签页", "Ctrl+W", () => CloseDraftTab(activeDraftTab));
             draftFileMenu.Items.Add(new ToolStripSeparator());
             AddFileCommand("设置…", "Ctrl+,", ShowDraftSettings);
-            AddFileCommand("模型设置…", "", ShowDraftCloudSettings);
+            AddFileCommand("模型设置…", "", () => ShowDraftModelSettings());
             AddFileCommand("云端用量", "", () => Post(ShowDraftCloudUsageFromFileMenu));
             draftFileMenu.Items.Add(new ToolStripSeparator());
             AddFileCommand("检查更新", "", () => Post(CheckDraftUpdates));
@@ -271,6 +295,11 @@ public sealed partial class TypingWindow
         UpdateDraftFooter();
     }
 
+    private void SetDraftReviewNotice(string message, DraftTab tab = null)
+    {
+        if (tab == null || tab == activeDraftTab) SetDraftStatus(message);
+    }
+
     private void SetDraftCloudStatus(string message, string summary = "消息", DraftTab tab = null)
     {
         if (!string.IsNullOrWhiteSpace(message))
@@ -293,33 +322,14 @@ public sealed partial class TypingWindow
     private void UpdateDraftCloudFooter()
     {
         if (draftStatus == null) return;
-        draftCloudSwitch.Checked = ReviewRunning;
-        int waiting = draft.Reviews.Count(item => item.Request != null) + draftReplies.Count;
-        int suggestions = draft.Reviews.Count(item => item.Proposal != null);
+        draftCloudSwitch.Checked = draftDecoder != null;
+        int suggestions = draft.Reviews.Count(CanApplyDraftProposal);
         var latest = LatestDraftCloudNotice(unread: true);
-        draftStatus.Selected = waiting > 0 || suggestions > 0 || latest != null;
-        bool automatic = draft.Reviews.Any(item => item.Automatic && item.Request != null) ||
-            draftReplies.Any(reply => reply.Review.Automatic);
-        string summary = waiting > 0 ? (waiting == 1 ? (automatic ? "校对中" : "重选中") : $"{waiting} 句重选中") :
-            suggestions > 0 ? (suggestions == 1 ? "建议" : $"{suggestions} 条建议") : latest?.Summary ?? "详情";
+        string summary = suggestions > 0 ? $"{suggestions} 条建议" : latest?.Summary ?? "";
+        draftStatus.Selected = summary.Length > 0;
         if (draftStatus.Text != summary) draftStatus.Text = summary;
-        string tooltip = "改句详情 · 建议、用量和模型设置";
-        if (waiting > 0) tooltip += $"\n正在处理 {waiting} 句";
-        if (suggestions > 0)
-        {
-            tooltip += $"\n有 {suggestions} 条建议";
-            if (draft.Reviews.Any(CanApplyDraftProposal))
-                tooltip += $"\n{ShortcutLabel(draftCloudApplyShortcut)} 应用下一条建议";
-        }
-        if (LatestDraftCloudNotice() is { } notice) tooltip += "\n" + notice.Detail;
-        if (draftLastCloudUsage is { } usage) tooltip += "\n最近用量：" +
-            FormatDraftCloudUsage(usage.InputTokens, usage.OutputTokens, usage.ReasoningTokens, usage.CachedInputTokens);
-        if (draftCloudTooltip != tooltip)
-        {
-            draftCloudTooltip = tooltip;
-            draftTools.SetToolTip(draftStatus, tooltip);
-            draftStatus.AccessibleName = tooltip.Replace('\n', ' ');
-        }
+        draftStatus.AccessibleName = summary;
+        draftStatus.Visible = summary.Length > 0;
     }
 
     private void UpdateDraftFooter()
@@ -331,7 +341,7 @@ public sealed partial class TypingWindow
         if (draftLanguageButton.Text != inputMode)
         {
             draftLanguageButton.Text = inputMode;
-            draftTools.SetToolTip(draftLanguageButton, capitals ? "Caps Lock 已开启，再按一次恢复原输入模式" : "切换中英文（单按 Shift）");
+            draftLanguageButton.AccessibleName = capitals ? "大写锁定已开启" : "切换中英文（单按 Shift）";
         }
         draftLanguageButton.Selected = capitals || english;
         string message = draftNotice ?? (DraftAutoSaveEnabled ? activeDraftTab?.AutoSaveIssue : null) ?? draftModelActivity ??
@@ -339,7 +349,6 @@ public sealed partial class TypingWindow
         status.ForeColor = DraftPalette.Current.SecondaryInk;
         if (status.Text == message) return;
         status.Text = message;
-        draftTools.SetToolTip(status, message);
     }
 
     private void ClearDraftNotice()
@@ -394,6 +403,18 @@ public sealed partial class TypingWindow
         DwmSetWindowAttribute(window, textColor, ref text, sizeof(int));
     }
 
+    private static Color CloseButtonFill(bool pressed)
+    {
+        if (SystemInformation.HighContrast) return SystemColors.Highlight;
+        var palette = DraftPalette.Current;
+        if (palette.IsDark)
+            return pressed ? palette.CloudSignal : DraftPalette.Blend(palette.CloudSignal, Color.White, 0.10);
+        return pressed ? DraftPalette.Blend(palette.CloudEmphasis, palette.CloudSignal, 0.18) : palette.CloudEmphasis;
+    }
+
+    private static Color CloseButtonInk => SystemInformation.HighContrast
+        ? SystemColors.HighlightText : DraftPalette.Current.InkOnSignal(CloseButtonFill(false));
+
     private enum DraftCommandIcon { None, File, ScrollToEnd, TabClose }
 
     private sealed class DraftCommandButton : Button
@@ -407,6 +428,7 @@ public sealed partial class TypingWindow
         internal bool HasTabFocus => Focused || TabPeer?.Focused == true;
         public bool Cloud { get; init; }
         public bool QuietCloud { get; init; }
+        public bool Footer { get; set; }
         public bool DropDownIndicator
         {
             get => dropDownIndicator;
@@ -438,13 +460,18 @@ public sealed partial class TypingWindow
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics graphics = e.Graphics;
-            var palette = DraftPalette.Current;
+            e.Graphics.Clear(Parent?.BackColor ?? TrialDocumentEditor.Chrome);
+            PaintFace(e.Graphics);
+        }
+
+        internal void PaintFace(Graphics graphics, bool dragging = false)
+        {
+            var palette = Footer ? DraftPalette.Current.Footer : DraftPalette.Current;
             Color accent = Cloud && !QuietCloud ? palette.CloudFocus : palette.Accent;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             float dpi = DeviceDpi / 96f * DraftControlUiScale(this);
             bool tabClose = IconKind == DraftCommandIcon.TabClose;
-            graphics.Clear(Parent?.BackColor ?? TrialDocumentEditor.Chrome);
+            bool closeHot = tabClose && hovered && !dragging;
             int contentWidth = Width - Padding.Horizontal;
             int labelWidth = contentWidth - (selected ? TabCloseSpace : 0);
             var bounds = new RectangleF(Padding.Left + dpi, Padding.Top + dpi,
@@ -470,11 +497,12 @@ public sealed partial class TypingWindow
                 float size = Math.Min(22 * dpi, Math.Min(bounds.Width, bounds.Height));
                 bounds = new RectangleF((Width - size) / 2, (Height - size) / 2, size, size);
             }
-            if (tabClose || scrollToEnd || selected && !QuietCloud || hovered || HasTabFocus)
+            if (tabClose || scrollToEnd || selected && !QuietCloud || hovered || HasTabFocus || dragging)
             {
                 using var shape = DraftChromeShape(bounds, 6 * dpi);
-                Color background = tabClose ? (hovered ? palette.CloudEmphasis : palette.Selected) :
-                    QuietCloud ? palette.PopupPaper :
+                Color background = closeHot ? CloseButtonFill(Capture && (MouseButtons & MouseButtons.Left) != 0) :
+                    tabClose ? palette.Selected :
+                    QuietCloud || dragging && !selected ? palette.PopupPaper :
                     Cloud ? (selected ? palette.CloudSelected : palette.CloudPaper) :
                     (selected ? palette.Selected : palette.Hover);
                 if (scrollToEnd && !hovered && !Focused) background = palette.Segment;
@@ -491,7 +519,7 @@ public sealed partial class TypingWindow
                 }
                 // The close button overlaps the label's right edge. Both paint
                 // their portion of the same outline, without an internal seam.
-                if (HasTabFocus && (TabPeer != null || ShowFocusCues))
+                if (dragging || HasTabFocus && (TabPeer != null || ShowFocusCues))
                 {
                     using var outline = new Pen(accent, dpi);
                     graphics.DrawPath(outline, shape);
@@ -503,7 +531,7 @@ public sealed partial class TypingWindow
             if (tabClose)
             {
                 // Use the same typeface and stroke weight as the file name.
-                ink = hovered ? palette.CloudEmphasisInk : palette.SecondaryInk;
+                ink = closeHot ? CloseButtonInk : palette.SecondaryInk;
             }
             if (scrollToEnd)
             {
@@ -546,7 +574,13 @@ public sealed partial class TypingWindow
 
     private sealed class DraftModelSwitch : CheckBox
     {
-        public bool Cloud { get; init; }
+        private bool cloud;
+        public bool Footer { get; set; }
+        public bool Cloud
+        {
+            get => cloud;
+            set { if (cloud != value) { cloud = value; Invalidate(); } }
+        }
 
         public DraftModelSwitch()
         {
@@ -563,7 +597,7 @@ public sealed partial class TypingWindow
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics graphics = e.Graphics;
-            var palette = DraftPalette.Current;
+            var palette = Footer ? DraftPalette.Current.Footer : DraftPalette.Current;
             bool highContrast = SystemInformation.HighContrast;
             Color background = highContrast ? SystemColors.Window : Parent?.BackColor ?? palette.Chrome;
             Color accent = highContrast ? SystemColors.Highlight : Cloud ? palette.CloudFocus : palette.Accent;
@@ -612,6 +646,8 @@ public sealed partial class TypingWindow
 
     private static float DraftControlUiScale(Control control) => control.FindForm() switch
     {
+        TypingWindow window when control is DraftModelSwitch { Footer: true } or DraftCommandButton { Footer: true } =>
+            window.draftFooterScale,
         TypingWindow window => window.DraftUiScale,
         { Owner: TypingWindow owner } => owner.DraftUiScale,
         _ => 1f

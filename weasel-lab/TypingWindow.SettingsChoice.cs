@@ -14,6 +14,7 @@ public sealed partial class TypingWindow
 
         public event EventHandler SelectedIndexChanged;
         public event EventHandler SelectionChangeCommitted;
+        public Func<int, bool> OptionIsCloud { get; set; }
 
         public DraftSettingsChoice(TypingWindow window, bool cloud = true, bool cycleWithArrow = false)
         {
@@ -22,7 +23,14 @@ public sealed partial class TypingWindow
             Chevron = true;
             Cloud = cloud;
             AccessibleRole = AccessibleRole.ButtonDropDown;
-            choices = window.CreateDraftPopupMenu(cloud, minimumWidth: () => Width);
+            choices = window.CreateDraftPopupMenu(cloud, minimumWidth: () => Width,
+                cloudSource: () => Cloud, modelColors: () => ModelColors);
+            choices.Opening += (_, _) =>
+            {
+                if (OptionIsCloud == null) return;
+                for (int i = 0; i < choices.Items.Count; i++)
+                    choices.Items[i].Tag = OptionIsCloud(i) ? DraftCloudMenuItemTag : DraftLocalMenuItemTag;
+            };
             choices.Opened += (_, _) =>
             {
                 Selected = true;
@@ -51,6 +59,7 @@ public sealed partial class TypingWindow
             if (!options.SequenceEqual(labels, StringComparer.Ordinal))
             {
                 choices.Close();
+                choices.SuspendLayout();
                 var previousItems = choices.Items.Cast<ToolStripItem>().ToArray();
                 choices.Items.Clear();
                 foreach (ToolStripItem item in previousItems) item.Dispose();
@@ -61,6 +70,7 @@ public sealed partial class TypingWindow
                     int choiceIndex = i;
                     choices.Items.Add(options[i], null, (_, _) => Choose(choiceIndex));
                 }
+                choices.ResumeLayout(false);
             }
             SelectedIndex = index;
         }

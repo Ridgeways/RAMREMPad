@@ -35,6 +35,29 @@ public sealed partial class TrialDocumentEditor
 
     internal bool IsCodeBlockPosition(int position) => CodeBlockAt(position) != null;
 
+    internal bool ProtectFromSpellingRepair(int position)
+    {
+        if (IsLiteralPosition(position)) return true;
+        int start = LineStart(lastDocument, position);
+        int end = LineEnd(lastDocument, position);
+        // An unfinished formula with spaces next to its delimiters may not
+        // be recognized by the renderer yet. Leave its identifiers alone.
+        if (lastDocument.AsSpan(start, position - start).Contains('$') &&
+            lastDocument.AsSpan(position, end - position).Contains('$')) return true;
+        return InInlineCodeOrLink(position, start, end);
+    }
+
+    internal bool UseWordNavigation(int position) => IsLiteralPosition(position) ||
+        InInlineCodeOrLink(position, LineStart(lastDocument, position), LineEnd(lastDocument, position));
+
+    private bool InInlineCodeOrLink(int position, int start, int end)
+    {
+        if (lastDocument.AsSpan(start, end - start).IndexOfAny('`', '[') < 0) return false;
+        foreach (var run in NestedInlineRuns(MaskMath(lastDocument[start..end], start), 0))
+            if ((run.Kind is "code" or "link") && position >= start + run.Start && position < start + run.End) return true;
+        return false;
+    }
+
     internal bool IsCodeBodyPosition(int position) => CodeBlockAt(position) is { } block &&
         position >= block.BodyStart && (position < block.BodyEnd || !block.IsClosed && position == block.BodyEnd);
 
@@ -109,7 +132,7 @@ public sealed partial class TrialDocumentEditor
                 var bounds = Rectangle.FromLTRB(margin, top, right, bottom);
                 var visible = Rectangle.Intersect(bounds, viewport);
                 if (visible.Width <= 0 || visible.Height <= 0) continue;
-                PaintCodeSurface(graphics, bounds, visible, fill, CodePixels(6), edge);
+                PaintPaperSurface(graphics, bounds, visible, fill, CodePixels(6), edge);
 
                 if (block.Language.Length == 0 || block.BodyStart <= openingBreak ||
                     !TryLineEdge(block.BodyStart, bottom: false, out int bodyTop) || bodyTop <= top) continue;
@@ -203,7 +226,7 @@ public sealed partial class TrialDocumentEditor
                             Rectangle badge = Rectangle.Inflate(cell, CodePixels(4), -vertical);
                             Rectangle visible = Rectangle.Intersect(viewport, badge);
                             if (visible.Width > 0 && visible.Height > 0)
-                                PaintCodeSurface(graphics, badge, visible, fill, CodePixels(5));
+                                PaintPaperSurface(graphics, badge, visible, fill, CodePixels(5));
                         }
                     }
                 }
@@ -219,7 +242,7 @@ public sealed partial class TrialDocumentEditor
 
     private int CodePixels(int size) => Math.Max(2, (int)Math.Round(size * DeviceDpi * ZoomFactor / 96));
 
-    private void PaintCodeSurface(Graphics graphics, Rectangle bounds, Rectangle visible, Brush fill, int radius, Pen edge = null)
+    private void PaintPaperSurface(Graphics graphics, Rectangle bounds, Rectangle visible, Brush fill, int radius, Pen edge = null)
     {
         // Keep the native glyphs and native selection colors. Only the editor-paper pixels are transparent.
         using var frame = new Bitmap(visible.Width, visible.Height, PixelFormat.Format32bppRgb);

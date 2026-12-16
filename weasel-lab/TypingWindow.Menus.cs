@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -33,7 +34,8 @@ public sealed partial class TypingWindow
         var reviewSeparator = new ToolStripSeparator();
         draftBodyMenu.Items.Add(reviewSeparator);
         var retry = AddCommand("重选此句", null, _ => RetryDraftReview(contextReview));
-        retry.Tag = DraftCloudMenuItemTag;
+        TrialDraftSession.Review undoable = null;
+        var undoReview = AddCommand("撤回改词", null, _ => UndoDraftReview(undoable));
         draftBodyMenu.Closed += (_, e) =>
         {
             if (e.CloseReason != ToolStripDropDownCloseReason.Keyboard) return;
@@ -68,7 +70,14 @@ public sealed partial class TypingWindow
             if (screenPoint != null && !contextUsesSelection && contextReview == null)
                 DraftEditor.SetSourceSelection(contextPosition, 0);
             cut.Enabled = copy.Enabled = contextUsesSelection;
-            retry.Available = reviewSeparator.Available = contextReview != null;
+            undoable = draft.Reviews.LastOrDefault(item => !item.Stale && item.BeforeEdit != null &&
+                contextPosition >= item.Start && contextPosition < item.End);
+            undoReview.Available = undoable != null;
+            undoReview.ShortcutKeyDisplayString = ShortcutLabel(draftCloudUndoShortcut);
+            undoReview.Tag = undoable?.LocalReview == true ? DraftLocalMenuItemTag : DraftCloudMenuItemTag;
+            retry.Available = contextReview != null;
+            reviewSeparator.Available = retry.Available || undoReview.Available;
+            retry.Tag = DraftUsesLocalReviewEndpoint ? DraftLocalMenuItemTag : DraftCloudMenuItemTag;
             try { paste.Enabled = Clipboard.ContainsText(TextDataFormat.UnicodeText); }
             catch (ExternalException) { paste.Enabled = false; }
             before.Enabled = after.Enabled = draft.AtCaret(contextPosition) != null;
@@ -101,6 +110,13 @@ public sealed partial class TypingWindow
     private void InsertDraftParagraph(int position, bool before)
     {
         if (draft.AtCaret(position) is not { } paragraph) return;
+        // The paragraph span excludes line endings already present in the file.
+        if (!before && paragraph == draft.Paragraphs[^1])
+        {
+            AppendDraftParagraph();
+            DraftEditor.Focus();
+            return;
+        }
         int offset = before ? paragraph.Start : paragraph.End;
         ReplaceDraftFormatting(offset, 0, "\n\n", before ? offset : offset + 2, 0);
     }

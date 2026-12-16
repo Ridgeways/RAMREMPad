@@ -29,9 +29,8 @@ public sealed partial class TypingWindow
         {
             AutoSize = true, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleRight,
             Margin = new Padding(6, 0, 6, 0), ForeColor = TrialDocumentEditor.SecondaryInk,
-            AccessibleName = "文档及选区字符数"
+            AccessibleName = "文档及选区字符数", AccessibleDescription = "含标点和 Markdown 符号，空白不计"
         };
-        draftTools.SetToolTip(draftCharacterCount, "字符数含标点和 Markdown 符号，空白不计");
         draftSelectionCountTimer = new System.Windows.Forms.Timer { Interval = 50 };
         draftSelectionCountTimer.Tick += (_, _) => UpdateDraftCharacterCount();
         draftCharacterCount.Disposed += (_, _) => draftSelectionCountTimer.Dispose();
@@ -95,23 +94,18 @@ public sealed partial class TypingWindow
         return count;
     }
 
-    private async Task<TrialCloudDecoder.DecodeResult> DecodeAndRecordDraftCloudAsync(TrialCloudDecoder decoder,
+    private Task<TrialCloudDecoder.DecodeResult> DecodeAndRecordDraftCloudAsync(TrialCloudDecoder decoder,
         string model, TrialCloudRequest request, CancellationToken cancellationToken)
     {
-        bool recorded = false;
-        model = (request.Automatic ? "自动校对 · " : "手动改句 · ") + model;
-        var response = await decoder.DecodeWithUsageAsync(request, cancellationToken, usage =>
+        if (decoder.IsLoopback) return decoder.DecodeWithUsageAsync(request, cancellationToken);
+        int round = 0;
+        return decoder.DecodeWithUsageAsync(request, cancellationToken, usage =>
         {
-            recorded = true;
-            Post(() => RecordDraftCloudUsage(model, usage));
-        }).ConfigureAwait(false);
-        if (!recorded)
-        {
-            var usage = new TrialCloudDecoder.CloudUsage(response.InputTokens, response.OutputTokens,
-                response.ReasoningTokens, response.CachedInputTokens, response.CacheWriteTokens);
-            Post(() => RecordDraftCloudUsage(model, usage));
-        }
-        return response;
+            round++;
+            string label = request.Automatic ? (request.SentenceMode ? "自动改句" : "自动校对")
+                : round == 1 ? "手动改句" : "二次重选";
+            Post(() => RecordDraftCloudUsage(label + " · " + model, usage));
+        });
     }
 
     private void RecordDraftCloudUsage(string model, TrialCloudDecoder.CloudUsage usage)
@@ -131,9 +125,6 @@ public sealed partial class TypingWindow
 
         static long? AddTotal(long? total, int? value) => value.HasValue ? total.GetValueOrDefault() + value.Value : total;
     }
-
-    private void ShowDraftCloudUsage() => ShowDraftCloudUsageCard(draftStatus,
-        new Point(draftStatus.Width, 0), ToolStripDropDownDirection.AboveLeft);
 
     private void ShowDraftCloudUsageFromFileMenu() => ShowDraftCloudUsageCard(draftFileButton,
         new Point(0, draftFileButton.Height), ToolStripDropDownDirection.BelowRight);

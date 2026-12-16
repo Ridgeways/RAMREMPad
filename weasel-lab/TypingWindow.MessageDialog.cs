@@ -13,22 +13,13 @@ public sealed partial class TypingWindow
         internal Rectangle Heading { get; set; }
         internal Label Body { get; set; }
         internal int Radius { get; set; }
+        internal bool CompactHeading { get; init; }
 
         internal DraftMessageForm()
         {
             FormBorderStyle = FormBorderStyle.None;
             DoubleBuffered = true;
             ResizeRedraw = true;
-        }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                var parameters = base.CreateParams;
-                parameters.ClassStyle |= 0x00020000; // CS_DROPSHADOW
-                return parameters;
-            }
         }
 
         protected override void OnSizeChanged(EventArgs e)
@@ -45,8 +36,8 @@ public sealed partial class TypingWindow
             using var frame = DraftPopupFrame(new Rectangle(0, 0, Width - 1, Height - 1), Radius);
             using var edge = new Pen(SystemInformation.HighContrast ? ForeColor : DraftPopupEdge);
             e.Graphics.DrawPath(edge, frame);
-            using var heading = new Font(Font.FontFamily, Font.SizeInPoints * 1.32f, FontStyle.Bold);
-            TextRenderer.DrawText(e.Graphics, Text, heading, Heading, ForeColor,
+            using var heading = CompactHeading ? null : new Font(Font.FontFamily, Font.SizeInPoints * 1.32f, FontStyle.Bold);
+            TextRenderer.DrawText(e.Graphics, Text, heading ?? Font, Heading, ForeColor,
                 TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
                 TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
@@ -66,15 +57,50 @@ public sealed partial class TypingWindow
     {
         protected override void OnPaint(PaintEventArgs e)
         {
-            base.OnPaint(e);
+            bool hot = Hot || Pressed;
+            if (!hot || SystemInformation.HighContrast) base.OnPaint(e);
+            else
+            {
+                e.Graphics.Clear(Parent.BackColor);
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using var shape = DraftChromeShape(new RectangleF(0, 0, Width, Height), Width / 5f);
+                using var fill = new SolidBrush(CloseButtonFill(Pressed));
+                e.Graphics.FillPath(fill, shape);
+            }
             float x = Width / 2f, y = Height / 2f, d = Width / 6f;
-            using var stroke = new Pen(SystemInformation.HighContrast ? SystemColors.WindowText :
-                DraftPalette.Current.SecondaryInk, Math.Max(1, Width / 23f))
+            Color ink = hot ? CloseButtonInk : SystemInformation.HighContrast ? SystemColors.WindowText : DraftPalette.Current.SecondaryInk;
+            using var stroke = new Pen(ink, Math.Max(1, Width / 23f))
                 { StartCap = LineCap.Round, EndCap = LineCap.Round };
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             e.Graphics.DrawLine(stroke, x - d, y - d, x + d, y + d);
             e.Graphics.DrawLine(stroke, x - d, y + d, x + d, y - d);
         }
+    }
+
+    // Keep the same draggable heading and accessible close action as our message
+    // dialogs. A native caption would also display a separate system tooltip.
+    private DraftMessageForm CreateDraftToolDialog(string caption, Size body, Color ink, Color paper,
+        AutoScaleMode scale = AutoScaleMode.None)
+    {
+        int Px(int units) => DraftPopupPixels(units);
+        int height = Math.Max(Px(32), Font.Height + Px(8));
+        int side = height - Px(4);
+        var dialog = new DraftMessageForm
+        {
+            Text = caption, Font = Font, ForeColor = ink, BackColor = paper, CompactHeading = true,
+            AutoScaleMode = scale, StartPosition = FormStartPosition.CenterParent,
+            ShowIcon = false, ShowInTaskbar = false, MaximizeBox = false, MinimizeBox = false,
+            Radius = Px(9), Padding = new Padding(1, height, 1, 1),
+            ClientSize = new Size(body.Width + 2, body.Height + height + 1),
+            Heading = new Rectangle(Px(12), 0, body.Width - side - Px(20), height)
+        };
+        dialog.Controls.Add(new DraftMessageClose
+        {
+            AccessibleName = "关闭", TabStop = false, DialogResult = DialogResult.Cancel,
+            Bounds = new Rectangle(dialog.ClientSize.Width - side - Px(4), Px(2), side, side),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right
+        });
+        return dialog;
     }
 
     private DialogResult ShowDraftMessage(string message, string caption, DraftMessageKind kind = DraftMessageKind.Notice)
@@ -201,6 +227,12 @@ public sealed partial class TypingWindow
 
     private void VerifyDraftMessageDialogs(Action<bool, string> require)
     {
+        using var link = CreateDraftLinkDialog(out var field);
+        var close = link.Controls.OfType<DraftMessageClose>().Single();
+        require(link.FormBorderStyle == FormBorderStyle.None && !close.TabStop && close.AccessibleName == "关闭" &&
+            close.DialogResult == DialogResult.Cancel && link.AcceptButton.DialogResult == DialogResult.OK &&
+            link.Controls.Cast<Control>().All(c => c == close || c.Top >= close.Bottom) &&
+            string.IsNullOrEmpty(draftTabPathTip.GetToolTip(close)), "工具窗口出现原生标题提示、关闭操作异常或遮住输入区");
         using var save = CreateDraftMessage(new string('甲', 256), "保存更改", DraftMessageKind.SaveChanges);
         var buttons = save.Controls.OfType<Button>().Where(item => item.TabStop).OrderBy(item => item.TabIndex).ToArray();
         require(save.FormBorderStyle == FormBorderStyle.None &&

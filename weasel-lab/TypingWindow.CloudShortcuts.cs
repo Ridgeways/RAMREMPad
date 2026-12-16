@@ -19,7 +19,6 @@ public sealed partial class TypingWindow
         draftCloudUndoShortcut = undoShortcut;
         draftCloudApplyShortcut = applyShortcut ?? AvailableCloudApplyShortcut(reviewShortcut, undoShortcut);
         UpdateDraftReviewSwitchDescription();
-        UpdateDraftCloudFooter();
     }
 
     private static Keys AvailableCloudApplyShortcut(Keys reviewShortcut, Keys undoShortcut)
@@ -32,8 +31,11 @@ public sealed partial class TypingWindow
     private void UpdateDraftReviewSwitchDescription()
     {
         if (draftCloudSwitch == null) return;
-        draftCloudSwitch.AccessibleName = DraftReviewSwitchLabel;
-        draftTools.SetToolTip(draftCloudSwitch, $"改句快捷键 {ShortcutLabel(draftCloudReviewShortcut)}");
+        draftCloudSwitch.Cloud = !DraftUsesLocalReviewEndpoint;
+        string source = draftCloudSwitch.Cloud ? "云端" : "本机";
+        draftCloudSwitch.AccessibleDescription = $"{source}，快捷键 {ShortcutLabel(draftCloudReviewShortcut)}";
+        PositionDraftReviewSwitch();
+        UpdateDraftCloudFooter();
     }
 
     private static string CloudShortcutError(Keys reviewShortcut, Keys undoShortcut, Keys applyShortcut) =>

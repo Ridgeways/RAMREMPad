@@ -26,12 +26,11 @@ public sealed partial class TypingWindow
         draftInlineBar = new ToolStrip
         {
             GripStyle = ToolStripGripStyle.Hidden, Dock = DockStyle.None, AutoSize = false, Visible = false,
-            LayoutStyle = ToolStripLayoutStyle.HorizontalStackWithOverflow, ShowItemToolTips = true,
+            LayoutStyle = ToolStripLayoutStyle.HorizontalStackWithOverflow, ShowItemToolTips = false,
             BackColor = DraftPopupPaper, ForeColor = TrialDocumentEditor.Ink,
             CanOverflow = false, TabStop = false,
             AccessibleName = "选中文字的格式工具"
         };
-        DraftToolTip.UseForItems(draftInlineBar);
         draftInlineBar.Renderer = new DraftPopupRenderer(this);
         AddMark(DraftIcon.Bold, "加粗", "**", "**");
         AddMark(DraftIcon.Italic, "斜体", "*", "*");
@@ -124,8 +123,10 @@ public sealed partial class TypingWindow
     }
 
     private static readonly object DraftCloudMenuItemTag = new();
+    private static readonly object DraftLocalMenuItemTag = new();
 
-    private ContextMenuStrip CreateDraftPopupMenu(bool cloud = false, Func<int> minimumWidth = null)
+    private ContextMenuStrip CreateDraftPopupMenu(bool cloud = false, Func<int> minimumWidth = null,
+        Func<bool> cloudSource = null, Func<bool> modelColors = null)
     {
         var menu = new DraftContextMenu
         {
@@ -135,6 +136,11 @@ public sealed partial class TypingWindow
         StyleDraftDropDown(menu);
         menu.Opening += (_, _) =>
         {
+            if (cloudSource != null)
+            {
+                cloud = cloudSource();
+                menu.Renderer = new DraftPopupRenderer(this, cloud, modelColors?.Invoke() == true);
+            }
             menu.BackColor = cloud ? DraftPalette.Current.CloudPaper : DraftPopupPaper;
             menu.ForeColor = TrialDocumentEditor.Ink;
             SizeDraftContextMenu(menu, minimumWidth?.Invoke() ?? 0);
@@ -191,7 +197,7 @@ public sealed partial class TypingWindow
     private void StyleDraftDropDown(ToolStripDropDown menu)
     {
         menu.DropShadowEnabled = false;
-        DraftToolTip.UseForItems(menu);
+        menu.ShowItemToolTips = false;
         menu.SizeChanged += (_, _) => ShapeDraftPopup(menu, DraftPopupPixels(12));
         menu.Opened += (_, _) => ShapeDraftPopup(menu, DraftPopupPixels(12));
     }
@@ -201,8 +207,10 @@ public sealed partial class TypingWindow
         private readonly TypingWindow window;
         private readonly bool cloud;
 
-        public DraftPopupRenderer(TypingWindow window, bool cloud = false)
+        private readonly bool modelColors;
+        public DraftPopupRenderer(TypingWindow window, bool cloud = false, bool modelColors = false)
         {
+            this.modelColors = modelColors;
             this.window = window;
             this.cloud = cloud;
             RoundedEdges = false;
@@ -230,7 +238,9 @@ public sealed partial class TypingWindow
             if (e.Item.Selected || e.Item.Pressed)
             {
                 FillDraftPopup(e.Graphics, Rectangle.Inflate(new Rectangle(Point.Empty, e.Item.Size), -Px(2), -Px(1)),
-                    Px(7), IsCloud(e.Item) ? DraftPalette.Current.CloudSelected : TrialDocumentEditor.Hover);
+                    Px(7), IsCloud(e.Item) ? DraftPalette.Current.CloudSelected :
+                        modelColors || ReferenceEquals(e.Item.Tag, DraftLocalMenuItemTag)
+                            ? DraftPalette.Current.Footer.Selected : TrialDocumentEditor.Hover);
             }
         }
 
@@ -275,7 +285,8 @@ public sealed partial class TypingWindow
                 e.Graphics.DrawLine(rule, Px(8), e.Item.Height / 2, e.Item.Width - Px(8), e.Item.Height / 2);
         }
 
-        private bool IsCloud(ToolStripItem item) => cloud || ReferenceEquals(item.Tag, DraftCloudMenuItemTag);
+        private bool IsCloud(ToolStripItem item) => ReferenceEquals(item.Tag, DraftCloudMenuItemTag) ||
+            cloud && !ReferenceEquals(item.Tag, DraftLocalMenuItemTag);
     }
 
     private static void FillDraftPopup(Graphics graphics, Rectangle bounds, int radius, Color color)
@@ -317,7 +328,7 @@ public sealed partial class TypingWindow
         public DraftInlineButton(DraftIcon icon, string name) : base(name)
         {
             this.icon = icon;
-            AccessibleName = ToolTipText = name;
+            AccessibleName = name;
             AutoToolTip = false;
             AutoSize = false;
             DisplayStyle = ToolStripItemDisplayStyle.None;
@@ -532,6 +543,8 @@ public sealed partial class TypingWindow
             int start = DraftEditor.SourceSelectionStart;
             int length = DraftEditor.SourceSelectionLength;
             if (length == 0 || start > draft.Text.Length - length || lab.Input().Length != 0 ||
+                draft.Reviews.Exists(item => item.Start == start && item.RequestedSelectionLength == length &&
+                    !item.Stale && (ReviewIsWaiting(item) || !item.PreviewHidden && CanApplyDraftProposal(item))) ||
                 !PrepareDraftInlineBar(start, length))
             {
                 if (length == 0) draftInlineSelection = default;
@@ -609,7 +622,7 @@ public sealed partial class TypingWindow
         AddCommand(DraftIcon.Add, "在下方新建段落", null, 168, () =>
         {
             if (draft.Paragraphs.Find(item => item.Id == id) is { } span)
-                ReplaceDraftFormatting(span.End, 0, "\n\n", span.End + 2, 0);
+                InsertDraftParagraph(span.Start, before: false);
         });
         AddCommand(DraftIcon.Table, "插入表格", null, 203, () =>
         {
@@ -637,7 +650,6 @@ public sealed partial class TypingWindow
         {
             var item = new DraftCardButton(text, highlighted: currentMarker == marker) { UiScale = DraftUiScale };
             item.AccessibleName = name;
-            draftTools.SetToolTip(item, name);
             Connect(item, () => ApplyDraftBlock(id, marker));
             Put(item, x, y, width, 34);
         }
@@ -906,7 +918,7 @@ public sealed partial class TypingWindow
         DraftEditor.DocumentText = multiParagraph;
         DraftEditor.ClearUndo();
         long[] paragraphIds = draft.Paragraphs.Select(paragraph => paragraph.Id).ToArray();
-        draft.SelectParagraphs(paragraphIds[1], extend: false, additive: false, activeId: null);
+        draft.SelectParagraphs(paragraphIds[1], extend: false, activeId: null);
         draft.RecordCommit(multiParagraph.IndexOf('待'), "待", "dd", TrialDraftSession.Selection.None, "dai");
         draftInlineSelection = (0, multiParagraph);
         ToggleDraftInline("**", "**");
@@ -1094,26 +1106,21 @@ public sealed partial class TypingWindow
     private Form CreateDraftLinkDialog(out TextBox field)
     {
         int Px(int units) => DraftPopupPixels(units);
-        var dialog = new Form
-        {
-            Text = "插入链接", StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, AutoScaleMode = AutoScaleMode.None,
-            ClientSize = new Size(Px(385), Px(112)), Font = Font,
-            BackColor = TrialDocumentEditor.Paper, ForeColor = TrialDocumentEditor.Ink
-        };
-        dialog.HandleCreated += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
+        var dialog = CreateDraftToolDialog("插入链接", new Size(Px(385), Px(112)),
+            TrialDocumentEditor.Ink, TrialDocumentEditor.Paper);
+        int top = dialog.Padding.Top;
         field = new TextBox { PlaceholderText = "https://", AccessibleName = "链接地址" };
         var surface = DraftFieldSurface(field);
         surface.Dock = DockStyle.None;
-        surface.SetBounds(Px(16), Px(14), Px(353), Px(36));
+        surface.SetBounds(Px(16), top + Px(14), Px(353), Px(36));
         var ok = new DraftSettingsButton
         {
             Text = "插入", VisualStyle = DraftSettingsButtonStyle.Primary,
-            Left = Px(293), Top = Px(64), Size = new Size(Px(76), Px(34)), DialogResult = DialogResult.OK
+            Left = Px(293), Top = top + Px(64), Size = new Size(Px(76), Px(34)), DialogResult = DialogResult.OK
         };
         var cancel = new DraftSettingsButton
         {
-            Text = "取消", Left = Px(209), Top = Px(64), Size = new Size(Px(76), Px(34)), DialogResult = DialogResult.Cancel
+            Text = "取消", Left = Px(209), Top = top + Px(64), Size = new Size(Px(76), Px(34)), DialogResult = DialogResult.Cancel
         };
         dialog.Controls.AddRange(new Control[] { surface, cancel, ok });
         dialog.AcceptButton = ok;
@@ -1129,7 +1136,7 @@ public sealed partial class TypingWindow
         if (bodies.Count == 0) return;
         using var dialog = CreateDraftLinkDialog(out var field);
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        if (!Uri.TryCreate(field.Text.Trim(), UriKind.Absolute, out Uri target) || target.Scheme is not ("https" or "http" or "mailto"))
+        if (!TryExternalDraftLink(field.Text.Trim(), out var target))
         {
             SetDraftStatus("请输入有效的网址或邮箱链接");
             return;

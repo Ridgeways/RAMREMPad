@@ -202,6 +202,9 @@ public sealed partial class TypingWindow
                 palette.CloudEmphasisInk == palette.Ink, "选中标签和改句建议应沿用主题文字色");
             require(palette.CloudPaper != palette.CloudSelected && palette.CloudSelected != palette.CloudEmphasis,
                 "原文标记、建议气泡和悬停底色应能区分");
+            require(palette.Footer.LocalSignal == DraftThemeSettings.RemBlue && palette.Footer.CloudSignal == palette.CloudSignal &&
+                palette.LocalReviewSelected != palette.CloudSelected && palette.LocalReviewPaper != palette.CloudPaper,
+                "底栏和正文须以蓝色标记本机、粉色标记云端");
             require(palette.InkOnSignal(palette.CloudSignal) == (palette.IsDark ? palette.Paper : palette.Ink),
                 "粉色主按钮应使用主题里的深色文字");
         }
@@ -243,10 +246,30 @@ public sealed partial class TypingWindow
         require(!DraftCheckUpdates, "保存布局或重读设置时丢失了更新检查开关");
         require(draftCloudReviewShortcut == configured.CloudReviewShortcut && draftCloudUndoShortcut == configured.CloudUndoShortcut &&
             draftCloudApplyShortcut == configured.CloudApplyShortcut &&
-            draftTools.GetToolTip(draftCloudSwitch) == "改句快捷键 Ctrl+Shift+R" &&
+            draftCloudSwitch.AccessibleDescription.Contains("Ctrl+Shift+R") &&
+            new Control[] { addDraftTab, draftFileButton, draftRenderButton, draftSourceButton, draftNavigationButton,
+                draftSearchPrevious, draftSearchNext, draftLanguageButton, draftCharacterCount, enableModel,
+                draftCloudSwitch, draftStatus }
+                .All(control => string.IsNullOrEmpty(draftTabPathTip.GetToolTip(control))) &&
+            !draftInlineBar.ShowItemToolTips && !string.IsNullOrWhiteSpace(addDraftTab.AccessibleName) &&
             CloudShortcutError(Keys.Control | Keys.S) != null && CloudShortcutError(Keys.Shift | Keys.F10) != null &&
             CloudShortcutError(Keys.F8, Keys.F10, Keys.F8) != null && CloudShortcutError(Keys.F8, Keys.F10, Keys.F10) != null,
             "快捷键保存、重读或冲突检查失败");
+
+        try
+        {
+            foreach (bool remote in new[] { true, false })
+            {
+                draftCloudSwitch.Cloud = remote;
+                PositionDraftReviewSwitch();
+                require(draftFooterBar.Controls.OfType<DraftModelSwitch>().Count() == 2 &&
+                    draftFooterBar.GetColumn(enableModel) == 1 && draftFooterBar.GetColumn(draftCloudSwitch) == (remote ? 4 : 2) &&
+                    draftFooterBar.ColumnStyles[draftFooterBar.GetColumn(status)].SizeType == SizeType.Percent &&
+                    enableModel.Text == "本地预测" && draftCloudSwitch.Text == "手动改句",
+                    "底栏只保留预测和手动改句，且应按实际连接分组");
+            }
+        }
+        finally { UpdateDraftReviewSwitchDescription(); }
 
         var samples = new[]
         {
@@ -409,15 +432,9 @@ public sealed partial class TypingWindow
     {
         int Px(int value) => DraftPopupPixels(value);
         Rectangle available = Screen.FromControl(this).WorkingArea;
-        var dialog = new Form
-        {
-            Text = "RAMREMPad 设置", Font = Font, ForeColor = TrialDocumentEditor.Ink, BackColor = TrialDocumentEditor.Paper,
-            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
-            AutoScaleMode = AutoScaleMode.Dpi, ClientSize = new Size(
-                Math.Min(Px(398), available.Width - Px(22)), Math.Min(Px(464), available.Height - Px(38))),
-            MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false
-        };
-        dialog.HandleCreated += (_, _) => ApplyDraftCaptionColors(dialog.Handle);
+        var dialog = CreateDraftToolDialog("RAMREMPad 设置",
+            new Size(Math.Min(Px(398), available.Width - Px(22)), Math.Min(Px(464), available.Height - Px(38))),
+            TrialDocumentEditor.Ink, TrialDocumentEditor.Paper, AutoScaleMode.Dpi);
 
         var frame = new TableLayoutPanel
         {
@@ -442,7 +459,7 @@ public sealed partial class TypingWindow
         tabs.TabPages.Add(shortcutsPage);
         // This is a fixed dialog. Setting ItemSize on every resize would
         // re-enter TabControl.UpdateSize when its native inset changes.
-        int tabWidth = (dialog.ClientSize.Width - frame.Padding.Horizontal - 8) / tabs.TabCount;
+        int tabWidth = (dialog.DisplayRectangle.Width - frame.Padding.Horizontal - 8) / tabs.TabCount;
         tabs.ItemSize = new Size(Math.Max(1, tabWidth), Math.Max(Font.Height + 8, Px(32)));
         frame.Controls.Add(tabs, 0, 0);
         dialog.Controls.Add(frame);
@@ -515,8 +532,8 @@ public sealed partial class TypingWindow
             Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, AutoSize = true,
             Margin = Padding.Empty
         };
-        var save = new DraftCommandButton { Text = "保存", Selected = true, Size = new Size(Px(86), Px(34)), Margin = Padding.Empty };
-        var cancel = new DraftCommandButton
+        var save = new DraftSettingsButton { Text = "保存", Selected = true, Size = new Size(Px(86), Px(34)), Margin = Padding.Empty };
+        var cancel = new DraftSettingsButton
         {
             Text = "取消", DialogResult = DialogResult.Cancel, Size = new Size(Px(72), Px(34)), Margin = new Padding(0, 0, Px(6), 0)
         };

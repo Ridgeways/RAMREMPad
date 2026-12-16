@@ -571,8 +571,11 @@ public sealed class RimeLab : IDisposable
         RimeSetProperty(Session, resultProperty, "");
         RimeSetProperty(Session, "ramrempad_probe_candidate", absoluteIndex.ToString(CultureInfo.InvariantCulture));
         var result = new byte[2];
-        return RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) != 0 &&
-            result[0] == (byte)'1' && RimeDeleteCandidateOnCurrentPage(Session, (UIntPtr)(uint)index) != 0;
+        if (RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) == 0 ||
+            result[0] != (byte)'1' || RimeDeleteCandidateOnCurrentPage(Session, (UIntPtr)(uint)index) == 0) return false;
+        foreach (var key in root.reviewPreferences.Where(p => p.Value.Text == expectedText).Select(p => p.Key).ToArray())
+            root.reviewPreferences.Remove(key);
+        return true;
     }
 
     public void SetOption(string option, bool enabled) => RimeSetOption(Session, option, enabled ? 1 : 0);
@@ -596,6 +599,36 @@ public sealed class RimeLab : IDisposable
         !string.IsNullOrEmpty(candidate) && Rune.TryGetRuneAt(candidate, 0, out Rune character) &&
         character.Utf16SequenceLength == candidate.Length
             ? auxiliaryShapeCodes.GetValueOrDefault(candidate) : null;
+
+    // A short shape inserted mid-composition abuts the next spelling. Use
+    // separators only for parsing, never in Rime's input or the document.
+    internal string DelimitInlineShapes(string keys, int offset = 0)
+    {
+        if (!UsesInlineAuxiliary(keys, CurrentInputScheme)) return keys;
+        byte[] widths = new byte[keys.Length + 1];
+        if (RimeGetProperty(Session, "ramrempad_inline_widths", widths, (UIntPtr)widths.Length) == 0) return keys;
+        StringBuilder result = null;
+        int index = 0, copied = 0;
+        for (int slash = keys.IndexOf('/'); slash >= 0; slash = keys.IndexOf('/', slash + 1))
+        {
+            int width = widths[index++] - '0';
+            if (slash < offset || width is < 0 or > 1) continue;
+            int next = slash + 1 + width;
+            if (next >= keys.Length || !char.IsAsciiLetterLower(keys[next])) continue;
+            result ??= new StringBuilder(keys.Length + 1);
+            result.Append(keys, copied, next - copied).Append(' ');
+            copied = next;
+        }
+        return result == null ? keys : result.Append(keys, copied, keys.Length - copied).ToString();
+    }
+
+    internal int CurrentInlineShapeSlot(string keys)
+    {
+        int start = ConfirmedKeyCount();
+        int caret = ReadKeyPosition("ramrempad_caret_pos", keys.Length);
+        if (caret <= start || caret > keys.Length) return -1;
+        return InlineShapeSlot(DelimitInlineShapes(keys[..caret], start).AsSpan(start));
+    }
 
     // The inline translator returns a whole phrase even when only one
     // syllable has a shape constraint. Count slots, not UTF-16 units.
@@ -767,6 +800,25 @@ public sealed class RimeLab : IDisposable
 
     public string Input() => ReadText(getInput(Session));
 
+    // Native per-character protection, relative to the unconfirmed candidate.
+    // A replay must use its own session so a delayed local review cannot affect typing.
+    internal string LearnedWordMask(string text, string replayKeys = null, string scheme = null)
+    {
+        if (replayKeys == null) return ReadMask();
+        return Preview("", scheme, "", () => RimeSetInput(Session, replayKeys) != 0 ? ReadMask() : "");
+
+        string ReadMask()
+        {
+            const string property = "ramrempad_learned_word_mask";
+            RimeSetProperty(Session, property, "");
+            RimeSetProperty(Session, "ramrempad_probe_learned_words", text);
+            byte[] value = new byte[text.Length + 1];
+            if (RimeGetProperty(Session, property, value, (UIntPtr)value.Length) == 0) return "";
+            int end = Array.IndexOf(value, (byte)0);
+            return end > 0 && Array.IndexOf(value, (byte)'1') >= 0 ? Encoding.ASCII.GetString(value, 0, end) : "";
+        }
+    }
+
     internal (int Start, int Length)[] LearnedPhraseSpans()
     {
         const int nativeUserPhraseQuery = 0xffe0; // F35, handled by the project Lua processor.
@@ -915,7 +967,8 @@ public sealed class RimeLab : IDisposable
             !original.All(IsPhoneticCandidateLetter) || !output.All(IsPhoneticCandidateLetter)) return;
 
         string scheme = CurrentInputScheme;
-        string raw = string.Concat(syllableKeys);
+        // Keep the boundary after single-letter shapes when validating learned words.
+        string raw = string.Join(' ', syllableKeys);
         if (!MatchesInlineAuxiliary(raw, accepted)) return;
         string[] phonetic = (string[])syllableKeys.Clone();
         int rear = AuxiliaryShapeStart(phonetic[^1], scheme);
@@ -964,6 +1017,149 @@ public sealed class RimeLab : IDisposable
             }
             return true;
         });
+    }
+
+    // A manual correction is stronger evidence than an ordinary space commit.
+    // Keep only short spellings, never the review, note, context or model prompt.
+    private sealed record ReviewPreference(string Text, WeakReference<object> Owner, bool Created, string Input);
+    private readonly Dictionary<(string Scheme, string Keys), ReviewPreference> reviewPreferences = new();
+    internal bool HasReviewPreferredWords => root.reviewPreferences.Count != 0;
+    internal string ReviewPreferredWord(string keys, string scheme) =>
+        root.reviewPreferences.GetValueOrDefault((scheme, ReviewSpelling(keys, scheme)))?.Text;
+
+    private static string ReviewSpelling(string keys, string scheme)
+    {
+        // fang'an and fan'gan must remain different words.
+        if (scheme == FullPinyinSchema) return keys;
+        keys = keys.Replace("'", "");
+        if (scheme != XiaoheSchema || !keys.Contains('v')) return keys;
+        // Xiaohe accepts both u and v for ü after j, q, x and y.
+        var letters = keys.ToCharArray();
+        for (int i = 1; i < letters.Length; i += 2)
+            if (letters[i] == 'v' && letters[i - 1] is 'j' or 'q' or 'x' or 'y') letters[i] = 'u';
+        return new string(letters);
+    }
+
+    internal void RespectExplicitWord(string keys, string text)
+    {
+        if (!HasReviewPreferredWords || string.IsNullOrEmpty(keys)) return;
+        var key = (CurrentInputScheme, ReviewSpelling(keys, CurrentInputScheme));
+        if (root.reviewPreferences.TryGetValue(key, out var recent) && text != recent.Text)
+            root.reviewPreferences.Remove(key);
+    }
+
+    internal void ForgetReviewPreference(object owner)
+    {
+        foreach (var (key, word) in root.reviewPreferences.ToArray())
+        {
+            if (!word.Owner.TryGetTarget(out var source) || source != owner) continue;
+            root.reviewPreferences.Remove(key);
+            // Never clear a pre-existing word's personal history on undo.
+            if (!word.Created) continue;
+            Preview("", key.Scheme, false, () =>
+            {
+                if (RimeSetInput(Session, word.Input) == 0 || LearnedWordMask(word.Text).Length != 0) return false;
+                return TryDeleteUserCandidate(Array.IndexOf(Candidates(), word.Text), word.Text);
+            });
+        }
+    }
+
+    internal void LearnReviewRun(object owner, string scheme, string[] keys, string[] before,
+        string[] after, long deadline)
+    {
+        if (owner == null || !availableSchemes.Contains(scheme) || keys.Length == 0 ||
+            keys.Length != before.Length || keys.Length != after.Length || Stopwatch.GetTimestamp() >= deadline) return;
+        string separator = scheme == FullPinyinSchema ? "'" : "";
+        bool traditional = GetOption("transcription");
+        Preview("", scheme, false, () =>
+        {
+            SetOption("transcription", traditional);
+            SetOption("emoji_suggestion", false);
+            string[] native = null;
+            int first = 0;
+            for (int i = 0; i < keys.Length && Stopwatch.GetTimestamp() < deadline; i++)
+            {
+                if (before[i] == after[i]) continue;
+                var match = FindModelWord(i, first, after, keys, separator, deadline);
+                bool created = false;
+                // A one-character diff can belong to a new word. Compare with
+                // the native segmentation before falling back to the single.
+                if (match == null || match.Value.Text == after[i])
+                {
+                    if (native == null)
+                    {
+                        Clear();
+                        native = RimeSetInput(Session, string.Join(separator, keys)) == 0 ? Array.Empty<string>() :
+                            (FirstCandidates(1).FirstOrDefault() ?? "").EnumerateRunes().Select(r => r.ToString()).ToArray();
+                    }
+                    int left = i, end = i + 1;
+                    while (end < keys.Length && before[end] != after[end]) end++;
+                    if (end == i + 1 && native.Length == after.Length)
+                    {
+                        while (left > first && native[left - 1] != after[left - 1]) left--;
+                        while (end < keys.Length && native[end] != after[end]) end++;
+                    }
+                    if (end - left is >= 2 and <= 4)
+                    {
+                        string input = string.Join(separator, keys, left, end - left);
+                        string word = string.Concat(after[left..end]);
+                        // Do not infer a boundary across arbitrary neighbours.
+                        // For an expanded change require a matching native word.
+                        bool aligned = before[left] != after[left] && before[end - 1] != after[end - 1] ||
+                            native.Length == after.Length &&
+                            FindLexicalCandidate(input, string.Concat(native[left..end]), deadline) >= 0;
+                        if (aligned && FindLexicalCandidate(input, word, deadline) < 0 &&
+                            SelectReviewPhrase(input, keys, after, left, end, deadline))
+                        {
+                            match = (input, word, end);
+                            created = true;
+                        }
+                    }
+                }
+                if (match is not { } chosen) continue;
+                if (!created)
+                {
+                    int row = FindLexicalCandidate(chosen.Input, chosen.Text, deadline);
+                    if (row < 0 || RimeSelectCandidate(Session, (UIntPtr)(uint)row) == 0) continue;
+                    if (TakeCommit() != chosen.Text) { Clear(); continue; }
+                }
+                Clear();
+                if (chosen.Text != after[i])
+                {
+                    var preferences = root.reviewPreferences;
+                    var key = (scheme, ReviewSpelling(chosen.Input, scheme));
+                    if (preferences.Count >= 128 && !preferences.ContainsKey(key)) preferences.Remove(preferences.Keys.First());
+                    preferences[key] = new(chosen.Text, new(owner), created, chosen.Input);
+                }
+                first = chosen.End;
+                i = first - 1;
+            }
+            return true;
+        });
+    }
+
+    private bool SelectReviewPhrase(string input, string[] keys, string[] text, int start, int end, long deadline)
+    {
+        // Verify each original syllable before making a single native commit.
+        // Selecting all characters in one composition lets Rime learn the word.
+        for (int i = start; i < end; i++)
+            if (FindLexicalCandidate(keys[i], text[i], deadline) < 0) return false;
+        Clear();
+        if (RimeSetInput(Session, input) == 0) return false;
+        try
+        {
+            for (int i = start; i < end; i++)
+            {
+                if (Stopwatch.GetTimestamp() >= deadline) return false;
+                int row = Array.IndexOf(FirstCandidates(160), text[i]);
+                if (row < 0 || RimeSelectCandidate(Session, (UIntPtr)(uint)row) == 0) return false;
+                string commit = TakeCommit();
+                if (i == end - 1) return commit == string.Concat(text[start..end]);
+                if (commit.Length > 0) return false;
+            }
+            return false;
+        }
+        finally { Clear(); }
     }
 
     private (string Input, string Text, int End)? FindModelWord(int changed, int first,
@@ -1079,10 +1275,15 @@ public sealed class RimeLab : IDisposable
         const string property = "ramrempad_confirmed_keys";
         RimeSetProperty(Session, property, "");
         RimeSetProperty(Session, "ramrempad_probe_confirmed", "1");
+        return ReadKeyPosition(property, 0);
+    }
+
+    private int ReadKeyPosition(string property, int fallback)
+    {
         byte[] value = new byte[16];
-        if (RimeGetProperty(Session, property, value, (UIntPtr)value.Length) == 0) return 0;
+        if (RimeGetProperty(Session, property, value, (UIntPtr)value.Length) == 0) return fallback;
         int length = Array.IndexOf(value, (byte)0);
-        return length > 0 && int.TryParse(value.AsSpan(0, length), out int count) ? count : 0;
+        return length > 0 && int.TryParse(value.AsSpan(0, length), out int count) ? count : fallback;
     }
 
     public string TakeCommit()

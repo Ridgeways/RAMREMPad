@@ -78,7 +78,7 @@ public sealed partial class TypingWindow
     {
         const int getMinMaxInfo = 0x0024;
         const int calculateClient = 0x0083;
-        const int nonClientMove = 0x00A0, nonClientDown = 0x00A1, nonClientUp = 0x00A2;
+        const int nonClientMove = 0x00A0, nonClientDown = 0x00A1, nonClientUp = 0x00A2, nonClientHover = 0x02A0;
         const int mouseMove = 0x0200, buttonUp = 0x0202, captureChanged = 0x0215, nonClientLeave = 0x02A2;
         if (message.Msg == getMinMaxInfo)
         {
@@ -133,6 +133,11 @@ public sealed partial class TypingWindow
                     TrackMouseEvent(ref tracking);
                 }
                 return false;
+            case nonClientHover when overMaximize:
+                // Keep HTMAXBUTTON and mouse tracking for Snap, without a
+                // second caption text hint over our own painted button.
+                message.Result = IntPtr.Zero;
+                return true;
             case nonClientDown when message.WParam == new IntPtr(CaptionDrag):
                 // Give up the insertion caret without consuming Windows' drag,
                 // double-click, or Snap handling for the caption.

@@ -114,7 +114,8 @@ public sealed partial class TypingWindow
                 Press(Keys.Shift | Keys.Tab) && second.SelectButton.Focused, "标签与关闭按钮没有共用一个焦点");
             addDraftTab.Focus();
             require(Press(Keys.Tab) && draftLanguageButton.Focused && Press(Keys.Tab) && enableModel.Focused &&
-                Press(Keys.Tab) && draftCloudSwitch.Focused && Press(Keys.Tab) && draftStatus.Focused &&
+                Press(Keys.Tab) && draftCloudSwitch.Focused &&
+                (!draftStatus.Visible || Press(Keys.Tab) && draftStatus.Focused) &&
                 Press(Keys.Tab) && editor.Focused, "底栏焦点顺序不正确或无法回到正文");
             CloseDraftTab(second);
 

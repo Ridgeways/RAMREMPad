@@ -138,14 +138,12 @@ public sealed partial class TypingWindow : Form
     {
         if (optionalDraftModel) return;
         optionalDraftModel = true;
-        LoadDraftLocalServiceLaunch();
         enableModel.Checked = LoadDraftLocalModelEnabled();
         enableModel.CheckedChanged += (_, _) =>
         {
             if (!applyingDraftLocalSwitch) SaveDraftLocalModelEnabled(enableModel.Checked);
         };
         Shown += (_, _) => SynchronizeDraftLocalService();
-        draftTools.SetToolTip(enableModel, "启停本地纠词，可在模型设置中配置连接和自动启停");
     }
 
     private void ChangeAutomaticMode()
@@ -159,6 +157,12 @@ public sealed partial class TypingWindow : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (draftTabDrag != null && keyData == Keys.Escape)
+        {
+            EndDraftTabDrag();
+            editor.Focus();
+            return true;
+        }
         if (draft != null && (TryDraftFocusShortcut(keyData, msg.LParam) ||
             TryDraftTabShortcut(keyData) || TryDraftNavigationShortcut(keyData) ||
             TryDraftZoomShortcut(keyData))) return true;
@@ -188,6 +192,13 @@ public sealed partial class TypingWindow : Form
         }
         if (e.Control || e.Alt)
         {
+            if (e.Modifiers == Keys.Control && e.KeyCode is (Keys.Left or Keys.Right or Keys.Up or Keys.Down) &&
+                draft != null &&
+                (composing || queuedConfirmation.HasValue || TryDraftArrowNavigation(e.KeyCode)))
+            {
+                e.SuppressKeyPress = true;
+                return;
+            }
             if (e.Control && e.KeyCode is (Keys.V or Keys.A or Keys.X or Keys.Z or Keys.Y or Keys.Back or
                 Keys.Delete or Keys.Left or Keys.Right or Keys.Up or Keys.Down or Keys.Home or Keys.End or
                 Keys.PageUp or Keys.PageDown))
@@ -276,7 +287,8 @@ public sealed partial class TypingWindow : Form
             FlushConfirmation();
         SendIfDue();
         ApplyDraftReplies();
-        if (draft != null && !draft.AutoQueue.Empty && Enabled) PumpAutoReview(Environment.TickCount64);
+        if (draft != null && (!draft.SentenceQueue.Empty || !draft.AutoQueue.Empty) && Enabled)
+            PumpAutoReview(Environment.TickCount64);
     }
 
     private bool DispatchEditorCharacter(char key) => DraftEditor.DispatchCharacter(key);
@@ -401,8 +413,11 @@ public sealed partial class TypingWindow : Form
         try { editor.SelectedText = text; }
         finally { writingEditor = false; }
         UpdateDraftDocument(start, replaced);
-        draft?.RecordCommit(start, text, keys, choice, preedit, lab.CurrentInputScheme);
-        if (draft != null && DraftAutoOptions.Enabled && AutoDecoder != null)
+        draft?.RecordCommit(start, text, lab.DelimitInlineShapes(keys), choice, preedit, lab.CurrentInputScheme);
+        if (draft != null && (choice is DraftSelection.Number or DraftSelection.Pointer))
+            lab.RespectExplicitWord(keys, text);
+        if (draft != null && (DraftAutoOptions.Enabled && AutoReviewConfigured ||
+            DraftSentenceOptions.Enabled && SentenceReviewConfigured))
             TrackAutoCommit(start, text, keys, choice);
         if (editor is TrialDocumentEditor document) document.RevealWritingCaret();
     }
@@ -492,6 +507,15 @@ public sealed partial class TypingWindow : Form
             int syllables = preeditText.Split(DraftSyllableSeparators, StringSplitOptions.RemoveEmptyEntries).Length;
             draftLongComposition = keys.Length != 0 && (syllables >= DraftLongCompositionSyllables ||
                 draftLongComposition && syllables >= DraftLongCompositionSyllables - 2);
+            // A recent F8/F9 correction should be available before any model
+            // returns, even if older native counts still favour another word.
+            if (!modelSuspended && correction == null && lab.HasReviewPreferredWords &&
+                selectedPreeditPrefix.Length == 0 && nativeCandidates.Length > 0 && syllables >= 2 &&
+                !lab.GetOption("ascii_mode") && !lab.GetOption("transcription") && lab.CaretAtEnd())
+            {
+                var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys, preeditText, "", nativeCandidates);
+                correction = ProtectLocalWords(request, nativeCandidates[0], null);
+            }
         }
         RenderCandidates();
     }
@@ -561,11 +585,7 @@ public sealed partial class TypingWindow : Form
                 shapeHints = entries.Select(entry => lab.AuxiliaryShapeCode(entry.Text)).ToArray();
             else if (snapshotKeys.Contains('/') && lab.InlineAuxiliaryShapeEnabled)
             {
-                // Rime retains the confirmed keys, but the menu and the inline
-                // translator start at the first unconfirmed syllable.
-                int offset = selectedPreeditPrefix.Length == 0 ? 0 : lab.ConfirmedKeyCount();
-                int slot = (uint)offset < (uint)snapshotKeys.Length
-                    ? RimeLab.InlineShapeSlot(snapshotKeys.AsSpan(offset)) : -1;
+                int slot = lab.CurrentInlineShapeSlot(snapshotKeys);
                 if (slot >= 0) shapeHints = entries.Select(entry => lab.InlineShapeHint(entry.Text, slot)).ToArray();
             }
         }
@@ -584,9 +604,9 @@ public sealed partial class TypingWindow : Form
     {
         string current;
         if (queuedConfirmation.HasValue) current = "确认当前首选";
-        else if (!DraftLocalModelActive) current = enableModel.Checked ? "请在模型设置中配置本地纠词" : "原生候选";
+        else if (!DraftLocalModelActive) current = enableModel.Checked ? "请在模型设置中配置本地预测" : "原生候选";
         else if (optionalDraftModel && draftLocalServiceStartup != null) current = "正在启动本地模型";
-        else if (optionalDraftModel && draftCandidateRequest != null && lab.Input().Length > 0) current = "正在请求本地纠词";
+        else if (optionalDraftModel && draftCandidateRequest != null && lab.Input().Length > 0) current = "正在请求本地预测";
         else if (optionalDraftModel && draftCandidateError != null) current = draftCandidateError;
         else if (optionalDraftModel && checkedMode != null)
         {
@@ -599,8 +619,8 @@ public sealed partial class TypingWindow : Form
                 _ => "本地服务已响应 · 首选未变"
             };
         }
-        else current = "本地纠词 已就绪";
-        draftModelActivity = current is "原生候选" or "本地纠词 已就绪" ? "" : current;
+        else current = "本地预测 已就绪";
+        draftModelActivity = current is "原生候选" or "本地预测 已就绪" ? "" : current;
         UpdateDraftFooter();
     }
 
@@ -613,7 +633,6 @@ public sealed partial class TypingWindow : Form
         draftCloudUsagePopup?.Dispose();
         DisposeDraftContextMenu();
         draftNoticeTimer?.Dispose();
-        draftTools?.Dispose();
         draftParagraphMenu?.Dispose();
         timer.Dispose();
         popup.Dispose();

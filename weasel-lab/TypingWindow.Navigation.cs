@@ -68,7 +68,7 @@ public sealed partial class TypingWindow
         draftSearchHint = new Label
         {
             Text = "查找正文", TextAlign = ContentAlignment.MiddleLeft, BackColor = Color.Transparent,
-            Cursor = Cursors.IBeam, AutoEllipsis = true
+            Cursor = Cursors.IBeam
         };
         draftSearchSurface.Controls.AddRange(new Control[] { draftSearch, draftSearchHint });
         draftSearchHint.BringToFront();

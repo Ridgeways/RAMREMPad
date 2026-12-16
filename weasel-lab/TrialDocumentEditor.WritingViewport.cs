@@ -10,6 +10,7 @@ using Timer = System.Windows.Forms.Timer;
 public sealed partial class TrialDocumentEditor
 {
     private int writingDocumentBottom = -1;
+    private int? manualTailClearance;
     private Timer writingWheelTimer;
     private int writingWheelTarget, writingWheelLast;
     private double writingWheelRemainder;
@@ -64,7 +65,9 @@ public sealed partial class TrialDocumentEditor
     }
 
     internal int WritingLineHeight => Math.Max(1, (int)Math.Ceiling(Font.GetHeight(DeviceDpi) * ZoomFactor));
-    internal int WritingTailHeight => ClientSize.Height / 3;
+    internal int WritingTailHeight => ClientSize.Height * 7 / 10;
+    private int WritingCaretClearance => ClientSize.Height * 2 / 5;
+    internal int WritingContinueHeight => Math.Min(3 * WritingLineHeight / 2, ClientSize.Height / 9);
 
     // Snapshot the viewport once per batch. Paragraphs and list markers stay
     // at the same document coordinates throughout a scroll.
@@ -112,19 +115,18 @@ public sealed partial class TrialDocumentEditor
         return WritingParagraphCenter(last, top);
     }
 
-    internal int WritingScrollMaximum
+    internal int WritingScrollMaximum => WritingScrollForClearance(WritingTailHeight);
+
+    private int WritingScrollForClearance(int clearance)
     {
-        get
+        if (!IsHandleCreated || TextLength == 0 || ClientSize.Height == 0) return 0;
+        if (writingDocumentBottom < 0)
         {
-            if (!IsHandleCreated || TextLength == 0 || ClientSize.Height == 0) return 0;
-            if (writingDocumentBottom < 0)
-            {
-                if (!TryGetDocumentLineBottom(TextLength, out int bottom)) return GetViewport().Y;
-                writingDocumentBottom = Math.Max(0, GetViewport().Y + bottom);
-            }
-            // The scrollbar extends past the real line boxes. RichEdit paints only the document itself.
-            return Math.Max(0, writingDocumentBottom + WritingTailHeight - ClientSize.Height);
+            if (!TryGetDocumentLineBottom(TextLength, out int bottom)) return GetViewport().Y;
+            writingDocumentBottom = Math.Max(0, GetViewport().Y + bottom);
         }
+        // Include the full input row even when it is a new, empty paragraph.
+        return Math.Max(0, writingDocumentBottom + clearance - ClientSize.Height);
     }
 
     protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
@@ -138,16 +140,22 @@ public sealed partial class TrialDocumentEditor
         Point before = GetViewport();
         int oldMaximum = WritingScrollMaximum;
         int distanceFromEnd = Math.Max(0, oldMaximum - before.Y);
-        bool viewingTail = oldMaximum > 0 && distanceFromEnd <= WritingTailHeight;
+        int oldTail = WritingTailHeight;
+        bool viewingTail = before.Y > 0 && oldMaximum > 0 && distanceFromEnd <= oldTail;
         base.SetBoundsCore(x, y, width, height, specified);
         if (ClientSize.Width == 0 || ClientSize.Height == 0) return;
 
         // RichEdit scrolls in pixels and may keep an offset beyond the new end after reflow.
         // Settle the viewport during resize, while preserving the user's position within the tail.
         Point resized = GetViewport();
-        RestoreViewport(viewingTail
-            ? new Point(resized.X, Math.Max(0, WritingScrollMaximum - distanceFromEnd))
-            : resized);
+        if (viewingTail && oldTail > 0)
+        {
+            int distance = (int)Math.Round((double)distanceFromEnd * WritingTailHeight / oldTail);
+            resized.Y = Math.Max(0, WritingScrollMaximum - distance);
+            if (manualTailClearance is int gap)
+                manualTailClearance = (int)Math.Round((double)gap * WritingTailHeight / oldTail);
+        }
+        RestoreViewport(resized);
     }
 
     internal void ScrollWritingViewport(int y)
@@ -178,7 +186,12 @@ public sealed partial class TrialDocumentEditor
             }
         }
         writingWheelLast = after.Y;
-        if (after.Y != before.Y) WritingViewportScrolled?.Invoke();
+        if (after.Y == before.Y) return;
+        // A user can also choose to keep the last row closer to the bottom.
+        // Forget that choice when scrolling the row completely out of view.
+        int gap = after.Y + ClientSize.Height - writingDocumentBottom;
+        manualTailClearance = gap >= 0 && gap < WritingCaretClearance ? gap : null;
+        WritingViewportScrolled?.Invoke();
     }
 
     [DllImport("user32.dll")]
@@ -726,6 +739,22 @@ public sealed partial class TrialDocumentEditor
 
     internal void RevealWritingCaret()
     {
+        if (!IsHandleCreated || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
+        bool atEnd = SelectionLength == 0 && SelectionStart == TextLength;
+        if (atEnd)
+        {
+            int target = WritingScrollForClearance(manualTailClearance ?? WritingCaretClearance);
+            if (writingDocumentBottom >= 0 || TextLength == 0)
+            {
+                // Only advance once the text has used up the extra room. Never
+                // pull a manually positioned viewport back to the default.
+                Point current = GetViewport();
+                if (target > current.Y) RestoreViewport(new Point(current.X, target));
+                return;
+            }
+        }
+        else manualTailClearance = null;
+
         if (!TryGetWritingCaretBounds(out Rectangle caret)) return;
         if (caret.Top < 0 || caret.Bottom > ClientSize.Height)
         {
@@ -733,8 +762,8 @@ public sealed partial class TrialDocumentEditor
             TryGetWritingCaretBounds(out caret);
         }
 
-        int clearSpace = SelectionLength == 0 && SelectionStart == TextLength ? WritingTailHeight
-            : Math.Min(caret.Height * 3, WritingTailHeight);
+        int clearSpace = atEnd ? manualTailClearance ?? WritingCaretClearance
+            : Math.Min(caret.Height * 3, ClientSize.Height / 3);
         int needed = caret.Bottom + clearSpace - ClientSize.Height;
         if (needed > 0)
         {

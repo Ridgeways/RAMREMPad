@@ -54,57 +54,6 @@ internal sealed class DraftToolTip : ToolTip
         finally { Marshal.FreeHGlobal(windowClass.Name); }
     }
 
-    // ToolStrip creates its own native provider. Keep its per-item hover events
-    // and screen placement while directing the hints to an app-owned provider.
-    internal static void UseForItems(ToolStrip strip)
-    {
-        if (!strip.ShowItemToolTips) return;
-        strip.ShowItemToolTips = false;
-        var tooltip = new DraftToolTip();
-        ToolStripItem active = null;
-        foreach (ToolStripItem item in strip.Items) Bind(item);
-        strip.ItemAdded += (_, e) => Bind(e.Item);
-        strip.ItemRemoved += (_, e) =>
-        {
-            if (active == e.Item) Hide();
-            e.Item.MouseHover -= Show;
-            e.Item.MouseLeave -= Leave;
-        };
-        strip.VisibleChanged += (_, _) => { if (!strip.Visible) Hide(); };
-        strip.ItemClicked += (_, _) => Hide();
-        strip.Disposed += (_, _) => tooltip.Dispose();
-
-        void Bind(ToolStripItem item)
-        {
-            item.MouseHover += Show;
-            item.MouseLeave += Leave;
-        }
-
-        void Show(object sender, EventArgs e)
-        {
-            var item = (ToolStripItem)sender;
-            if (active == item || !strip.Visible || string.IsNullOrEmpty(item.ToolTipText) ||
-                Cursor.Current is not { } cursor) return;
-            Hide();
-            active = item;
-            Point screen = Cursor.Position;
-            screen.Y = Math.Min(screen.Y + cursor.Size.Height - cursor.HotSpot.Y, Screen.FromPoint(screen).Bounds.Bottom - 1);
-            tooltip.Show(item.ToolTipText, strip, strip.PointToClient(screen), tooltip.AutoPopDelay);
-        }
-
-        void Leave(object sender, EventArgs e)
-        {
-            if (active == sender) Hide();
-        }
-
-        void Hide()
-        {
-            if (active == null) return;
-            active = null;
-            if (strip.IsHandleCreated) tooltip.Hide(strip);
-        }
-    }
-
     [StructLayout(LayoutKind.Sequential)]
     private struct WindowClass
     {

@@ -57,6 +57,37 @@ local function is_lexical_candidate(candidate, input)
     return phrase and phrase.entry.remaining_code_length == 0
 end
 
+-- The current candidate excludes any prefix the user has already selected.
+-- Use character positions, not byte offsets in a particular pinyin scheme.
+local function learned_word_mask(ctx, original)
+    local candidate = ctx:get_selected_candidate()
+    local genuine = candidate and candidate:get_genuine()
+    if not genuine or genuine._end ~= #ctx.input or
+        genuine.start ~= ctx.composition:toSegmentation():get_confirmed_position() then return '' end
+    local parts, position = {}, 1
+    local function append(entry)
+        local count = utf8.len(entry.text)
+        local next_pos = utf8.offset(original, count + 1, position)
+        if not next_pos then return false end
+        local protect = count >= 2 and entry.commit_count >= 2 and entry.remaining_code_length == 0
+            and original:sub(position, next_pos - 1) == entry.text
+        parts[#parts + 1] = string.rep(protect and '1' or '0', count)
+        position = next_pos
+        return true
+    end
+    if genuine.type == 'user_phrase' or genuine.type == 'phrase' then
+        local phrase = genuine:to_phrase()
+        if not phrase or not append(phrase.entry) then return '' end
+    else
+        local sentence = genuine:to_sentence()
+        if not sentence then return '' end
+        for _, entry in ipairs(sentence.entrys) do
+            if not append(entry) then return '' end
+        end
+    end
+    return position == #original + 1 and table.concat(parts) or ''
+end
+
 local function init(env)
     local context = env.engine.context
     env.learning_connection = context.commit_notifier:connect(limit_learning)
@@ -65,6 +96,9 @@ local function init(env)
             -- Selection offsets in the C API count UTF-8 preedit bytes, not keystrokes.
             local pos = ctx.composition:toSegmentation():get_confirmed_position()
             ctx:set_property('ramrempad_confirmed_keys', tostring(pos))
+            ctx:set_property('ramrempad_caret_pos', tostring(ctx.caret_pos))
+        elseif name == 'ramrempad_probe_learned_words' then
+            ctx:set_property('ramrempad_learned_word_mask', learned_word_mask(ctx, ctx:get_property(name)))
         elseif name == 'ramrempad_probe_candidate' then
             local index = tonumber(ctx:get_property(name))
             local segment = ctx.composition:back()

@@ -5,7 +5,7 @@ using System.Globalization;
 internal sealed record DraftThemeSettings(string Preset = "default", string Background = "#F5F6F8",
     string Text = "#292E36", string Accent = "#8EBCF6")
 {
-    private static readonly Color RemBlue = Color.FromArgb(142, 188, 246);
+    internal static readonly Color RemBlue = Color.FromArgb(142, 188, 246);
     internal static readonly DraftThemeSettings Default = new();
     internal static readonly (string Id, string Name)[] Presets =
         { ("default", "素白"), ("warm", "暖纸"), ("dark", "深色"), ("custom", "自定义") };
@@ -41,6 +41,9 @@ internal sealed record DraftThemeSettings(string Preset = "default", string Back
 internal sealed class DraftPalette
 {
     internal static DraftPalette Current { get; set; } = FromSettings(DraftThemeSettings.Default);
+    private DraftPalette footer;
+    internal DraftPalette Footer => LocalSignal == DraftThemeSettings.RemBlue ? this :
+        (footer ??= new DraftPalette(Paper, Ink, DraftThemeSettings.RemBlue, standard: false));
 
     internal Color Paper { get; }
     internal Color Ink { get; }
@@ -72,6 +75,9 @@ internal sealed class DraftPalette
     internal Color Highlight { get; }
     internal Color CloudPaper { get; }
     internal Color CloudSelected { get; }
+    internal Color LocalReviewPaper { get; }
+    internal Color LocalReviewSelected { get; }
+    internal Color LocalReviewEmphasis { get; }
     internal Color CloudSelectedInk { get; }
     internal Color CloudEmphasis { get; }
     internal Color CloudEmphasisInk { get; }
@@ -121,6 +127,9 @@ internal sealed class DraftPalette
         Color cloudBase = IsDark ? Paper : Neutral(Paper);
         CloudPaper = Blend(IsDark ? PopupPaper : Neutral(PopupPaper), CloudSignal, IsDark ? 0.10 : 0.13);
         CloudSelected = Blend(cloudBase, CloudSignal, IsDark ? 0.24 : 0.30);
+        LocalReviewPaper = Blend(IsDark ? PopupPaper : Neutral(PopupPaper), DraftThemeSettings.RemBlue, IsDark ? 0.10 : 0.13);
+        LocalReviewSelected = Blend(cloudBase, DraftThemeSettings.RemBlue, IsDark ? 0.24 : 0.30);
+        LocalReviewEmphasis = Blend(cloudBase, DraftThemeSettings.RemBlue, IsDark ? 0.34 : 0.52);
         CloudSelectedInk = Readable(Ink, CloudSelected, 4.5);
         CloudEmphasis = Blend(cloudBase, CloudSignal, IsDark ? 0.34 : 0.52);
         CloudEmphasisInk = Readable(Ink, CloudEmphasis, 4.5);

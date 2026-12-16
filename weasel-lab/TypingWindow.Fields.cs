@@ -7,10 +7,11 @@ public sealed partial class TypingWindow
 {
     // Keep the native edit control for IME, selection, undo and accessibility.
     // Its host owns the border and focus state for every settings dialog.
-    private Panel DraftFieldSurface(TextBox input, int height = 36, bool cloud = false, string unit = null, Font unitFont = null)
+    private Panel DraftFieldSurface(TextBox input, int height = 36, bool cloud = false, string unit = null,
+        Font unitFont = null, Func<bool> cloudSource = null)
     {
         int Px(int units) => DraftPopupPixels(units);
-        var palette = DraftPalette.Current;
+        var palette = cloudSource == null ? DraftPalette.Current : DraftPalette.Current.Footer;
         bool contrast = SystemInformation.HighContrast;
         Color field = contrast ? SystemColors.Window : palette.PopupPaper;
         Color ink = contrast ? SystemColors.WindowText : palette.Ink;
@@ -25,7 +26,7 @@ public sealed partial class TypingWindow
         input.ForeColor = ink;
         input.Margin = Padding.Empty;
         input.Dock = DockStyle.Top;
-        BindDraftEditMenu(input, cloud);
+        BindDraftEditMenu(input, cloud, cloudSource);
         surface.Layout += (_, _) =>
         {
             int top = Math.Max(0, (surface.Height - input.PreferredHeight) / 2);
@@ -71,7 +72,7 @@ public sealed partial class TypingWindow
         {
             if (surface.Width < 2 || surface.Height < 2) return;
             Color edge = contrast ? SystemColors.WindowText : !input.Focused ? palette.Border :
-                cloud ? palette.CloudFocus : palette.Accent;
+                (cloudSource?.Invoke() ?? cloud) ? palette.CloudFocus : palette.Accent;
             using var brush = new SolidBrush(field);
             using var border = new Pen(edge, input.Focused ? Math.Max(1, Px(1)) : 1);
             float inset = border.Width / 2;
@@ -92,9 +93,9 @@ public sealed partial class TypingWindow
         return surface;
     }
 
-    private void BindDraftEditMenu(TextBoxBase input, bool cloud = false)
+    private void BindDraftEditMenu(TextBoxBase input, bool cloud = false, Func<bool> cloudSource = null)
     {
-        var menu = CreateDraftPopupMenu(cloud);
+        var menu = CreateDraftPopupMenu(cloud, cloudSource: cloudSource, modelColors: () => cloudSource != null);
         ToolStripMenuItem Command(string text, string keys, Action action)
         {
             var item = new ToolStripMenuItem(text) { ShortcutKeyDisplayString = keys };
@@ -103,6 +104,7 @@ public sealed partial class TypingWindow
             return item;
         }
         bool Protected() => input is TextBox box && (box.UseSystemPasswordChar || box.PasswordChar != '\0');
+        menu.SuspendLayout();
         var undo = Command("撤销", "Ctrl+Z", input.Undo);
         menu.Items.Add(new ToolStripSeparator());
         var cut = Command("剪切", "Ctrl+X", () => { if (!Protected() && !input.ReadOnly) input.Cut(); });
@@ -111,6 +113,7 @@ public sealed partial class TypingWindow
         var delete = Command("删除", "Del", () => input.SelectedText = "");
         menu.Items.Add(new ToolStripSeparator());
         var all = Command("全选", "Ctrl+A", input.SelectAll);
+        menu.ResumeLayout(false);
         menu.Opening += (_, _) =>
         {
             bool selected = input.SelectionLength != 0;
