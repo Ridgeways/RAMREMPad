@@ -90,13 +90,13 @@ public sealed partial class TypingWindow
             Dock = DockStyle.Top;
             AutoSize = true;
             AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            Margin = new Padding(0, 0, 0, px(10));
+            Margin = new Padding(0, 0, 0, px(5));
             ColumnCount = 3;
             RowCount = 2;
-            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, px(76)));
-            ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, px(62)));
-            RowStyles.Add(new RowStyle(SizeType.Absolute, px(30)));
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
+            ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 0));
+            RowStyles.Add(new RowStyle(SizeType.Absolute, px(28)));
             RowStyles.Add(new RowStyle(SizeType.AutoSize));
             var status = new Label
             {
@@ -109,7 +109,7 @@ public sealed partial class TypingWindow
             var remove = new DraftSettingsButton { Dock = DockStyle.Fill, Margin = Padding.Empty };
             var detail = new Label
             {
-                Dock = DockStyle.Top, AutoSize = true, ForeColor = TrialDocumentEditor.SecondaryInk,
+                Dock = DockStyle.Top, AutoSize = true, Visible = false, ForeColor = TrialDocumentEditor.SecondaryInk,
                 Margin = new Padding(0, px(4), 0, 0), UseMnemonic = false
             };
             Controls.Add(status, 0, 0);
@@ -117,6 +117,7 @@ public sealed partial class TypingWindow
             Controls.Add(remove, 2, 0);
             Controls.Add(detail, 0, 1);
             SetColumnSpan(detail, 3);
+            detail.TextChanged += (_, _) => detail.Visible = detail.Text.Length != 0;
 
             int originalCount = lab.ShapeTableCount;
             UpdateTable(null, originalCount);
@@ -124,7 +125,7 @@ public sealed partial class TypingWindow
             {
                 using var picker = new OpenFileDialog
                 {
-                    Title = "选择个人形码表", Filter = "文本码表 (*.txt)|*.txt|所有文件 (*.*)|*.*",
+                    Title = "选择个人形码表", Filter = "UTF-8 形码表 (*.txt)|*.txt|所有文件 (*.*)|*.*",
                     CheckFileExists = true, RestoreDirectory = true
                 };
                 if (picker.ShowDialog(FindForm()) != DialogResult.OK) return;
@@ -152,10 +153,10 @@ public sealed partial class TypingWindow
                 remove.Text = change == null ? "移除" : "撤销";
                 remove.AccessibleName = change == null ? "移除个人形码表" : "撤销码表更改";
                 remove.Enabled = HasTable || change != null;
-                if (change != null)
-                    detail.Text = HasTable ? "保存并重启后使用新码表。" : "保存并重启后移除个人形码表。";
-                else
-                    detail.Text = lab.ShapeTableRestartRequired ? "已保存，重启 RAMREMPad 后生效。" : "UTF-8 文本，每行一个字和两位形码，如「字=ab」。";
+                remove.Visible = remove.Enabled;
+                ColumnStyles[1].Width = remove.Enabled ? 25 : 46;
+                ColumnStyles[2].Width = remove.Enabled ? 21 : 0;
+                detail.Text = change != null ? "保存并重启后生效" : lab.ShapeTableRestartRequired ? "重启后生效" : "";
                 AvailabilityChanged?.Invoke();
             }
         }
@@ -168,11 +169,11 @@ public sealed partial class TypingWindow
         var settings = new TableLayoutPanel
         {
             Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 2, RowCount = 3, Margin = new Padding(0, 0, 0, px(8))
+            ColumnCount = 2, RowCount = 3, Margin = Padding.Empty
         };
-        settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56));
-        settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 44));
-        var tone = AddOption("声调键（一至四声）", "声调键，按一至四声填写", 0, 4);
+        settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
+        settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
+        var tone = AddOption("声调键", "声调键，按一至四声填写", 0, 4);
         var shape = AddOption("后辅筛", "后辅筛入口键", 1, 1);
         var inline = AddOption("间接辅", "间接辅入口键", 2, 1);
 
@@ -219,14 +220,16 @@ public sealed partial class TypingWindow
             var toggle = new DraftModelSwitch
             {
                 Text = label, AccessibleName = label, Anchor = AnchorStyles.Left, AutoSize = true,
-                Cursor = Cursors.Hand, MinimumSize = new Size(px(116), px(26)), Margin = new Padding(0, 0, 0, px(6))
+                Cursor = Cursors.Hand, MinimumSize = new Size(px(106), px(26)), Margin = new Padding(0, 0, 0, px(5))
             };
             var triggers = new TextBox
             {
-                AccessibleName = keyLabel, MaxLength = length, TextAlign = HorizontalAlignment.Center
+                Name = row switch { 0 => "toneKeys", 1 => "rearShapeKey", _ => "inlineShapeKey" },
+                AccessibleName = keyLabel, MaxLength = length, TextAlign = HorizontalAlignment.Center,
+                ImeMode = ImeMode.Disable
             };
-            var field = DraftFieldSurface(triggers, height: 26);
-            field.Margin = new Padding(0, 0, 0, px(6));
+            var field = DraftFieldSurface(triggers, height: 27);
+            field.Margin = new Padding(0, 0, 0, px(5));
             settings.Controls.Add(toggle, 0, row);
             settings.Controls.Add(field, 1, row);
             return (toggle, triggers);
@@ -311,6 +314,7 @@ public sealed partial class TypingWindow
             require(lab.TakeCommit() == "这。" && lab.Input().Length == 0, "只启用后辅筛时自定义入口未生效");
             ApplyDraftInputOptions(null);
 
+            VerifyDraftSupplementBackspace(require);
             VerifyShapeHints(require);
             VerifyShapeOnOtherSchemes(require);
         }
@@ -349,6 +353,55 @@ public sealed partial class TypingWindow
         remove.PerformClick();
         require(table.PendingChange == null && !tone.Checked && shapes.All(toggle => toggle.Enabled && toggle.Checked) &&
             !lab.ShapeTableRestartRequired, "撤销码表移除时丢失了独立设置或改动了码表");
+    }
+
+    private void SelectDraftTestPrefix(string keys, string prefix, Action<bool, string> require)
+    {
+        CancelComposition();
+        DraftEditor.DocumentText = "";
+        foreach (char key in keys) require(DispatchEditorCharacter(key), "无法输入分段选词键序");
+        for (int page = 0; page < 12 && !nativeCandidates.Contains(prefix); page++)
+            if (!SendNavigation(PageDownKey)) break;
+        int index = Array.IndexOf(nativeCandidates, prefix);
+        require(index >= 0, "分段选词找不到首字 · " + keys);
+        Choose((prefix, index), TrialDraftSession.Selection.Number);
+        require(selectedPreeditPrefix == prefix, "分段选词没有保留首字");
+    }
+
+    private void VerifyDraftSupplementBackspace(Action<bool, string> require)
+    {
+        void CheckBackspace(string keys, string expected)
+        {
+            string prefix = selectedPreeditPrefix;
+            foreach (char key in keys) require(DispatchEditorCharacter(key), "补码未被接收 · " + keys);
+            require(SendNavigation(BackSpace) && lab.Input() == expected &&
+                selectedPreeditPrefix == prefix && draft.Text.Length == 0,
+                "补码后退格没有保留已选前缀和剩余拼音 · " + keys);
+        }
+
+        SelectDraftTestPrefix("xkma", "形", require);
+        require(SendNavigation(BackSpace) && lab.Input() == "xkma" && selectedPreeditPrefix.Length == 0,
+            "未补码时退格应撤回刚才的选择");
+        foreach (string suffix in new[] { "9", "/", ";" })
+        {
+            SelectDraftTestPrefix("xkma", "形", require);
+            CheckBackspace(suffix, "xkma");
+        }
+        SelectDraftTestPrefix("xkma", "形", require);
+        CheckBackspace("/q9", "xkma/q");
+        CheckBackspace("", "xkma/");
+        CheckBackspace("", "xkma");
+        SelectDraftTestPrefix("gsxkma", "公", require);
+        require(SendNavigation(TabKey) && !lab.CaretAtEnd(), "无法进入待选串中间补码");
+        CheckBackspace("8", "gsxkma");
+        CancelComposition();
+        require(lab.SelectInputScheme(RimeLab.FullPinyinSchema), "无法切换全拼检查退格");
+        ApplyDraftInputOptions(null);
+        SelectDraftTestPrefix("gongyi", "公", require);
+        CheckBackspace("0", "gongyi");
+        CancelComposition();
+        require(lab.SelectInputScheme(RimeLab.XiaoheSchema), "退格验收后无法恢复小鹤");
+        ApplyDraftInputOptions(null);
     }
 
     private void VerifyShapeHints(Action<bool, string> require)
@@ -392,13 +445,7 @@ public sealed partial class TypingWindow
             ("xkma", "形", "码"), ("gs7ma", "公", "码"), ("gsxkma", "公", "形码")
         })
         {
-            DraftEditor.DocumentText = "";
-            foreach (char key in keys) require(DispatchEditorCharacter(key), "无法输入分段选词键序");
-            for (int page = 0; page < 12 && !nativeCandidates.Contains(prefix); page++)
-                if (!SendNavigation(PageDownKey)) break;
-            int index = Array.IndexOf(nativeCandidates, prefix);
-            require(index >= 0, "分段选词找不到首字 · " + keys);
-            Choose((prefix, index), TrialDraftSession.Selection.Number);
+            SelectDraftTestPrefix(keys, prefix, require);
             require(DispatchEditorCharacter('/') && DispatchEditorCharacter('q') &&
                 selectedPreeditPrefix == prefix && lab.Input() == keys + "/q", "分段选词后间接辅丢失前缀 · " + keys);
             var pending = CandidateEntries();

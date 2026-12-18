@@ -32,6 +32,7 @@ internal sealed class TrialDraftSession : IDisposable
     {
         public bool Automatic;
         public bool SentenceMode;
+        public bool SelectionProofread;
         public bool LocalReview;
         public bool RequestedWhileComposing;
         public int RequestedSelectionLength;
@@ -433,6 +434,14 @@ internal sealed class TrialDraftSession : IDisposable
                 { RawLetters = true, ConvertedPrefixLength = raw });
             return;
         }
+        // The leading Latin letter stays literal. Only the following Han
+        // characters have syllables, including when the last key was punctuation.
+        if (scheme == RimeLab.XiaoheSchema && end > 1 && char.IsAsciiLetterUpper(text[0]) &&
+            keys[0] == text[0] && keys.Length > 1 && text[1..end].EnumerateRunes().All(r => HanText.IsHan(r.Value)))
+        {
+            RecordCommit(start + 1, text[1..end], keys[1..], choice, null, scheme);
+            return;
+        }
         int shape = RimeLab.AuxiliaryShapeStart(keys, scheme);
         int preeditShape = shape >= 0 ? RimeLab.AuxiliaryShapeStart(preedit, scheme) : -1;
         if (preeditShape >= 0) preedit = preedit[..preeditShape];
@@ -677,7 +686,8 @@ internal sealed class TrialDraftSession : IDisposable
                 "应用建议时删除点或 Unicode 字符高亮位置错误");
     }
 
-    public (int Start, int Length) CloudTargetAt(int caret, int selectionLength, bool completedOnly = false)
+    public (int Start, int Length) CloudTargetAt(int caret, int selectionLength, bool completedOnly = false,
+        bool xiaohe = false)
     {
         if (!completedOnly && selectionLength > 0) return (caret, selectionLength);
         var paragraph = AtCaret(caret);
@@ -693,10 +703,20 @@ internal sealed class TrialDraftSession : IDisposable
             if (limit <= candidate.Start) continue;
             int boundary = LastCloudBoundary(candidate.Start, limit);
             // Space or Enter can commit an incomplete sequence without a delimiter.
-            if (!completedOnly && limit == caret && boundary < limit && char.IsAsciiLetterLower(Text[limit - 1]) &&
-                codes.Any(code => code.RawLetters && code.Scheme == RimeLab.XiaoheSchema && code.End == limit &&
+            if (!completedOnly && limit == caret && boundary < limit && char.IsAsciiLetterLower(Text[limit - 1]))
+            {
+                if (codes.Any(code => code.RawLetters && code.Scheme == RimeLab.XiaoheSchema && code.End == limit &&
                     (code.ConvertedPrefixLength > 0 || DraftSpellingRepair.LooksLikeKeys(code.Keys, true))))
-                return ClauseSpan(boundary, limit, limit);
+                    return ClauseSpan(boundary, limit, limit);
+                // A reopened standalone key string should not redirect F8 to
+                // the previous sentence just because it lost its commit record.
+                if (xiaohe && limit - boundary <= 65)
+                {
+                    string raw = Text[boundary..limit].TrimStart();
+                    if (char.IsAsciiLetterUpper(raw[0])) raw = raw[1..];
+                    if (DraftSpellingRepair.IsCompactInput(raw)) return ClauseSpan(boundary, limit, limit);
+                }
+            }
             if (boundary > candidate.Start) return ClosedCloudClause(candidate.Start, boundary, limit);
             if (completedOnly && candidate.End < caret)
                 return ClauseSpan(candidate.Start, candidate.End, candidate.End);

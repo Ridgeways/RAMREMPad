@@ -194,6 +194,49 @@ public sealed class CandidatePopup : IDisposable
     }
 
     private readonly Form owner;
+    // Same cells and layout as the editor. The system host only supplies a
+    // screen-space caret and a top-level surface that can never take focus.
+    internal sealed class Floating : Form
+    {
+        internal Rectangle Caret { get; set; }
+        internal Floating()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            AutoScaleMode = AutoScaleMode.None;
+            ImeMode = ImeMode.Disable;
+            AccessibleName = "RAMREMPad 输入候选";
+        }
+        protected override bool ShowWithoutActivation => true;
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var style = base.CreateParams;
+                style.ExStyle |= 0x08000000 | 0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+                return style;
+            }
+        }
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x0021) { m.Result = (IntPtr)3; return; } // MA_NOACTIVATE
+            base.WndProc(ref m);
+        }
+
+        internal void Place(Rectangle bounds, int radius)
+        {
+            if (Bounds == bounds && Region != null) return;
+            bool resize = Size != bounds.Size || Region == null;
+            Bounds = bounds;
+            if (!resize) return;
+            using var path = RoundedPath(ClientRectangle, radius);
+            var old = Region;
+            Region = new Region(path);
+            old?.Dispose();
+        }
+    }
     private TextBoxBase editor;
     private readonly Surface surface;
     private readonly Control popupHost;
@@ -239,7 +282,7 @@ public sealed class CandidatePopup : IDisposable
         popupHost.VisibleChanged += (_, _) => VisibleBoundsChanged?.Invoke();
         popupHost.Hide();
         owner.Controls.Add(popupHost);
-        owner.ClientSizeChanged += PlacementChanged;
+        if (owner is not Floating) owner.ClientSizeChanged += PlacementChanged;
         if (quietStyle)
         {
             trayRows = new TrayViewport { AccessibleName = "候选词列表" };
@@ -247,9 +290,9 @@ public sealed class CandidatePopup : IDisposable
             trayRows.Controls.Add(trayHeader);
             trayViewport = new DraftScrollFrame(trayRows);
             surface.Controls.Add(trayViewport);
-            owner.LocationChanged += PlacementChanged;
+            if (owner is not Floating) owner.LocationChanged += PlacementChanged;
         }
-        SetEditor(editor);
+        if (owner is not Floating) SetEditor(editor);
     }
 
     internal void SetEditor(TextBoxBase document)
@@ -392,7 +435,7 @@ public sealed class CandidatePopup : IDisposable
             return;
         }
         Draw(menu);
-        if (quietStyle) PlacementChanged(null, EventArgs.Empty);
+        if (quietStyle && owner is not Floating) PlacementChanged(null, EventArgs.Empty);
     }
 
     public void Hide()
@@ -403,6 +446,7 @@ public sealed class CandidatePopup : IDisposable
         current = null;
         ResetTrayLayout();
         popupHost.Hide();
+        if (owner is Floating) owner.Hide();
     }
 
     private void ResetTrayLayout()
@@ -441,6 +485,13 @@ public sealed class CandidatePopup : IDisposable
 
     private bool TryGetTrayPlacement(out Rectangle visible, out Rectangle caret)
     {
+        if (owner is Floating floating)
+        {
+            caret = floating.Caret;
+            visible = Screen.GetWorkingArea(caret);
+            visible.Inflate(-Pixels(6), -Pixels(6));
+            return !caret.IsEmpty && visible.Width >= Pixels(132) && visible.Height >= Pixels(35);
+        }
         if (editor is TrialDocumentEditor document)
         {
             Size viewport = document.ClientSize;
@@ -555,7 +606,12 @@ public sealed class CandidatePopup : IDisposable
 
     private void DrawTray(Menu menu, Menu previous)
     {
-        if (!TryGetTrayPlacement(out var visible, out var caret)) { surface.Hide(); return; }
+        if (!TryGetTrayPlacement(out var visible, out var caret))
+        {
+            surface.Hide();
+            if (owner is Floating) owner.Hide();
+            return;
+        }
         lastTrayCaret = caret;
         lastTrayViewport = visible;
         int edge = Pixels(6);
@@ -650,7 +706,12 @@ public sealed class CandidatePopup : IDisposable
         int y = Math.Clamp(trayAbove ? aboveEnd - height : belowStart, visible.Top, visible.Bottom - height);
         bool shapeChanged = surface.Width != width || surface.Height != height || surface.Radius != Pixels(10);
         surface.Radius = Pixels(10);
-        surface.Bounds = new Rectangle(x, y, width, height);
+        if (owner is Floating floating)
+        {
+            floating.Place(new Rectangle(x, y, width, height), surface.Radius);
+            surface.Bounds = new Rectangle(0, 0, width, height);
+        }
+        else surface.Bounds = new Rectangle(x, y, width, height);
         if (shapeChanged) surface.UpdateOutline();
         trayRows.SuspendLayout();
         try
@@ -709,6 +770,7 @@ public sealed class CandidatePopup : IDisposable
         }
         surface.Show();
         surface.BringToFront();
+        if (owner is Floating && !owner.Visible) owner.Show();
         if (bodyHeight > viewportHeight)
         {
             if (!sameContent || previousViewport != trayViewport.Size)
@@ -859,7 +921,7 @@ public sealed class CandidatePopup : IDisposable
         disposed = true;
         owner.ClientSizeChanged -= PlacementChanged;
         if (quietStyle) owner.LocationChanged -= PlacementChanged;
-        BindEditorPlacement(attach: false);
+        if (editor != null) BindEditorPlacement(attach: false);
         Region outline = surface.Region;
         popupHost.Dispose();
         outline?.Dispose();

@@ -542,7 +542,7 @@ public sealed partial class TypingWindow
             }
             int start = DraftEditor.SourceSelectionStart;
             int length = DraftEditor.SourceSelectionLength;
-            if (length == 0 || start > draft.Text.Length - length || lab.Input().Length != 0 ||
+            if (length == 0 || start > draft.Text.Length - length || lab.Input().Length != 0 || activeDraftTab.Proofread != null ||
                 draft.Reviews.Exists(item => item.Start == start && item.RequestedSelectionLength == length &&
                     !item.Stale && (ReviewIsWaiting(item) || !item.PreviewHidden && CanApplyDraftProposal(item))) ||
                 !PrepareDraftInlineBar(start, length))

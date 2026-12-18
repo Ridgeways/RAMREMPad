@@ -50,11 +50,17 @@ internal static class DraftSpellingRepair
 
     private static bool ValidKeys(string raw) => raw is { Length: >= 2 and <= 64 } && raw.All(char.IsAsciiLetterLower);
 
+    // Short, fully paired consonant runs can be entirely valid double pinyin
+    // even when there is no converted character or saved keystroke to anchor it.
+    internal static bool IsCompactInput(string raw) => raw.Length is >= 4 and <= 64 &&
+        raw.Length % 2 == 0 && !raw.Any(c => "aeiou".Contains(c)) && ExactSuffix(raw) == raw;
+
     // A literal commit on its own can also be plain English. An explicit
     // selection or a single mixed Rime commit provides stronger evidence.
     internal static bool LooksLikeKeys(string raw, bool recorded)
     {
         if (!ValidKeys(raw)) return false;
+        if (IsCompactInput(raw)) return true;
         int run = 0, longest = 0;
         foreach (char key in raw)
         {

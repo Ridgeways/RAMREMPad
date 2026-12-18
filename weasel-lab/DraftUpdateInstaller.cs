@@ -177,9 +177,21 @@ internal static partial class DraftUpdate
         bool done = false;
         try
         {
-            string leasePath = Path.Combine(root, "ramrempad", ".local", "profile", "instance.lock");
-            NoLinks(leasePath);
-            using var lease = new FileStream(leasePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            // Closing the editor disconnects the input process. Wait for it to
+            // finish writing the shared user dictionary before updating files.
+            FileStream Acquire(string name)
+            {
+                string path = Path.Combine(root, "ramrempad", ".local", "profile", name);
+                NoLinks(path);
+                for (int i = 0; ; i++)
+                {
+                    try { return new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+                    catch (IOException error) when (i < 50 && (error.HResult & 0xffff) is 32 or 33)
+                    { Thread.Sleep(100); }
+                }
+            }
+            using var editorLease = Acquire("editor.lock");
+            using var lease = Acquire("instance.lock");
             if (mode == DraftUpdateMode.Portable)
             {
                 using var file = VerifiedPackage(package, args[3]);

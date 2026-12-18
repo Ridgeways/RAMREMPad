@@ -1554,7 +1554,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                 HasListMarkers = false;
             }
             SpaceParagraphs(document, affected.start, affected.end);
-            if (IsRendered) FormatMarkdown(document, affected.start, affected.end);
+            if (IsRendered) FormatMarkdown(document, affected.start, affected.end, length == 0 ? start : -1);
             if (!IsRendered) FormatMonospaceAscii(document, affected.start, affected.end);
             FormatEmoji(document, affected.start, affected.end, localEdit);
             foreach (var range in pendingReviews)
@@ -1714,7 +1714,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         return (first, nextBreak < 0 ? current.Length : nextBreak);
     }
 
-    private void FormatMarkdown(string document, int start, int end)
+    private void FormatMarkdown(string document, int start, int end, int caret)
     {
         for (int offset = start; offset < end;)
         {
@@ -1726,13 +1726,13 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             }
             int stop = document.IndexOf('\n', offset, end - offset);
             if (stop < 0) stop = end;
-            if (stop > offset) FormatMarkdownLine(document, stop, offset,
+            if (stop > offset) FormatMarkdownLine(document, stop, offset, caret,
                 stop < document.Length && document[stop] == '\n');
             offset = stop + 1;
         }
     }
 
-    private void FormatMarkdownLine(string document, int end, int offset, bool endsWithNewline)
+    private void FormatMarkdownLine(string document, int end, int offset, int caret, bool endsWithNewline)
     {
         if (TableAt(offset) != null) return;
         string line = MaskMath(document[offset..end], offset);
@@ -1786,11 +1786,21 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             };
             SendMessage(Handle, SetParagraphFormat, IntPtr.Zero, ref paragraph);
         }
-        if (prefix > 0) HideMarkdown(offset, prefix);
+        // Keep the insertion point out of a hidden run. Typing '>' before
+        // an existing space must not hide the space on the other side of it.
+        bool hardBreak = endsWithNewline && HasMarkdownLineBreakMarker(line, line.Length);
+        int hide = prefix;
+        if (quote > 0)
+        {
+            if (caret > offset && caret < offset + quote) hide = caret - offset;
+            else if ((hardBreak && line.Length == quote + 1) ||
+                (caret == offset + quote && quote < line.Length && line.IndexOfAny(MarkdownMarkers, quote, 1) == quote))
+                hide--; // The next Markdown delimiter can itself be hidden.
+        }
+        if (hide > 0) HideMarkdown(offset, hide);
 
         if (line.IndexOfAny(MarkdownMarkers) >= 0) FormatInlineMarkdown(line, offset, prefix);
-        if (endsWithNewline && HasMarkdownLineBreakMarker(line, line.Length))
-            HideMarkdown(offset + line.Length - 1, 1);
+        if (hardBreak) HideMarkdown(offset + line.Length - 1, 1);
     }
 
     private static bool HasMarkdownLineBreakMarker(string source, int newline)

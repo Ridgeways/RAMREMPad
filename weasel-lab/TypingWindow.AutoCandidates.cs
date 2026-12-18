@@ -64,7 +64,7 @@ public sealed partial class TypingWindow
             candidate = ProtectLocalWords(input, original, candidate, group);
             for (int i = 0; i < candidate.Length; i++) output[offset + i] = candidate[i];
         }
-        // ApplyAutoReply still checks the original text, readings and protected
+        // ApplyDraftProofreadReply still checks the original text, readings and protected
         // selections before applying any replacement, just like a normal batch.
         return output.ToString();
     }

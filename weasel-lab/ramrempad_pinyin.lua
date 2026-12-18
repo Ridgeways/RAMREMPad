@@ -63,6 +63,7 @@ local function process_input(key, env)
         if rear == shape_trigger then return 2 end
         if limit and #input >= limit then return 0 end
         context:push_input(shape_trigger)
+        context:confirm_previous_selection()
         return 1
     end
     if character == ',' or character == '.' then
@@ -88,6 +89,8 @@ local function process_input(key, env)
             if limit and #input + extra > limit then return 0 end
             context.input = input:sub(1, letters_end) .. tones:sub(tone_index, tone_index) .. input:sub(last + 1)
             context.caret_pos = caret + extra
+            -- The native speller marks a selected prefix when input is edited.
+            context:confirm_previous_selection()
             return 1
         end
     end

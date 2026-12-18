@@ -16,33 +16,98 @@ public sealed partial class TypingWindow
     private string draftRecoveryDirectory;
     private string closedWindowPath;
     private bool draftRecoveryWriteFailed;
+    private Timer draftSaveTimer;
+    private bool draftSaveReady;
+    private DraftSaveSchedule draftSaveSchedule;
+
+    // One schedule drives both destinations. An edit moves the idle deadline
+    // but never the limit measured from the first uncheckpointed edit.
+    private struct DraftSaveSchedule
+    {
+        internal const int Idle = 2_000, MinimumInterval = 5_000, Limit = 15_000;
+        private long due, limit, nextWrite;
+        internal bool Pending => limit != 0;
+
+        // Return true when new input pulls a pending failure retry forward.
+        internal bool Edited(long now)
+        {
+            long previous = due;
+            if (!Pending) limit = now + Limit;
+            due = Math.Min(now + Idle, limit);
+            return due < previous;
+        }
+
+        internal void Retry(long now) => due = limit = now + Limit;
+
+        internal void ClearPending() => due = limit = 0;
+
+        // A short pause should not cause a burst of full-file writes. Share
+        // this deadline between the original and recovery files.
+        internal void Written(long now) => nextWrite = now + MinimumInterval;
+
+        internal int Remaining(long now, bool scrolling)
+        {
+            long earliest = Math.Max(due, nextWrite);
+            if (now < earliest) return (int)(earliest - now);
+            // Allow a short pause for wheel motion without exceeding the limit.
+            long latest = Math.Min(limit, due + 1_500);
+            return scrolling && now < latest ? (int)Math.Min(100, latest - now) : 0;
+        }
+    }
+
+    private void QueueDraftSave()
+    {
+        if (!draftSaveReady) return;
+        long now = Environment.TickCount64;
+        bool earlier = draftSaveSchedule.Edited(now);
+        // A pending tick will recheck the deadlines. Avoid resetting a timer
+        // for every keystroke, especially at the continuous typing limit.
+        if (draftSaveTimer.Enabled && !earlier) return;
+        draftSaveTimer.Interval = Math.Max(1, draftSaveSchedule.Remaining(now, false));
+        draftSaveTimer.Start();
+    }
+
+    private void SaveDraftsOnLeave()
+    {
+        if (!draftSaveReady || !draftSaveSchedule.Pending || draftFileDialogDepth != 0 ||
+            showingDraftSettings || updateCloseApproved) return;
+        FlushScheduledDrafts();
+    }
+
+    private void ClearScheduledDraftSave()
+    {
+        draftSaveTimer.Stop();
+        draftSaveSchedule.ClearPending();
+    }
+
+    private void FlushScheduledDrafts()
+    {
+        ClearScheduledDraftSave();
+        bool retry = !AutoSaveDraftFiles();
+        CheckpointDrafts();
+        if (retry || draftRecoveryWriteFailed)
+        {
+            draftSaveSchedule.Retry(Environment.TickCount64);
+            draftSaveTimer.Interval = DraftSaveSchedule.Limit;
+            draftSaveTimer.Start();
+        }
+    }
 
     private void InitializeDraftRecovery(string profileDirectory, bool confirmClose, bool restoreDrafts)
     {
         draftRecoveryDirectory = Path.Combine(profileDirectory, "recovery");
         closedWindowPath = Path.Combine(profileDirectory, "last-window.json");
-        const int saveInterval = 3000;
-        var timer = new Timer { Interval = saveInterval };
-        long deferredUntil = 0;
+        var timer = draftSaveTimer = new Timer();
         timer.Tick += (_, _) =>
         {
-            // A long draft can take several display frames to serialize and flush.
-            // Catch the first pause, but keep saving even on a continuous scroll.
-            if (DraftEditor.WritingWheelActive)
-            {
-                long now = Environment.TickCount64;
-                if (deferredUntil == 0) deferredUntil = now + 1500;
-                if (now < deferredUntil)
-                {
-                    timer.Interval = 100;
-                    return;
-                }
-            }
-            deferredUntil = 0;
-            timer.Interval = saveInterval;
-            AutoSaveDraftFiles();
-            CheckpointDrafts();
+            timer.Stop();
+            if (!draftSaveReady || !draftSaveSchedule.Pending) return;
+            int wait = draftSaveSchedule.Remaining(Environment.TickCount64, DraftEditor.WritingWheelActive);
+            if (wait == 0) { FlushScheduledDrafts(); return; }
+            timer.Interval = wait;
+            timer.Start();
         };
+        Deactivate += (_, _) => SaveDraftsOnLeave();
         Shown += (_, _) =>
         {
             if (restoreDrafts)
@@ -50,7 +115,8 @@ public sealed partial class TypingWindow
                 RestoreDraftRecovery();
                 ReopenClosedWindowFiles();
             }
-            timer.Start();
+            draftSaveReady = true;
+            if (draftTabs.Any(tab => tab.Changed || tab.RecoveryFile != null)) QueueDraftSave();
         };
         FormClosing += (_, e) =>
         {
@@ -58,6 +124,7 @@ public sealed partial class TypingWindow
         };
         FormClosed += (_, e) =>
         {
+            draftSaveReady = false;
             timer.Stop();
             SaveClosedWindowFiles();
             if (confirmClose && e.CloseReason == CloseReason.UserClosing)
@@ -164,6 +231,7 @@ public sealed partial class TypingWindow
                 tab.RecoveryFile ??= Path.Combine(draftRecoveryDirectory, $"{Guid.NewGuid():N}.json");
                 CheckDraftRecoveryPath(tab.RecoveryFile);
                 WriteDraftAtomically(tab.RecoveryFile, JsonSerializer.SerializeToUtf8Bytes(entry), DraftFileDigest(tab.RecoveryFile));
+                draftSaveSchedule.Written(Environment.TickCount64);
                 tab.RecoverySnapshot = entry;
             }
             catch (Exception error) when (IsFileError(error)) { failed = true; }

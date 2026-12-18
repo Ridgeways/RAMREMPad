@@ -18,6 +18,10 @@ public sealed partial class TypingWindow
     private TrialCloudDecoder draftCandidateDecoder;
     private CancellationTokenSource draftCandidateRequest;
     private int draftCandidateRevision;
+    private string draftCandidateKeys = "";
+    private int draftSubmittedSyllables;
+    private string draftCompositionId;
+    private (TrialDraftSession Session, string Scheme, string Prefix, string Context, int WholeSyllables) draftCompositionScope;
     private bool draftCandidateConnected;
     private string draftCandidateError;
     private bool? draftCandidateEvaluated;
@@ -27,7 +31,7 @@ public sealed partial class TypingWindow
     private bool draftLocalServiceFailed;
     internal bool HasDraftLocalModelService => draftLocalService?.OwnedProcess is { HasExited: false };
 
-    private bool DraftLocalModelActive => enableModel.Checked &&
+    private bool DraftLocalModelActive => (IsSystemInput || enableModel.Checked) &&
         (optionalDraftModel ? draftCandidateDecoder != null : draft == null || DraftUsesXiaohe);
 
     private void ApplyDraftCandidateDecoder(TrialCloudDecoder decoder)
@@ -47,11 +51,43 @@ public sealed partial class TypingWindow
         request?.Cancel();
     }
 
+    private void TrackDraftCandidateKeys(string keys)
+    {
+        // Observe every edit, even if debounce or a busy worker hides it from
+        // the next request. Backspacing and retyping must start a fresh prefix.
+        if (keys.Length <= draftCandidateKeys.Length || !keys.StartsWith(draftCandidateKeys, StringComparison.Ordinal) ||
+            modelSuspended || !DraftLocalModelActive)
+        {
+            draftCompositionId = null;
+            draftCompositionScope = default;
+            draftSubmittedSyllables = 0;
+        }
+        draftCandidateKeys = keys;
+    }
+
+    // Count only complete pairs. A tone and an optional shape belong to the
+    // preceding syllable. Partial keys keep the ordinary debounce.
+    private static int CompleteXiaoheSyllables(ReadOnlySpan<char> keys)
+    {
+        int count = 0;
+        while (!keys.IsEmpty)
+        {
+            if (keys.Length < 2 || !RimeLab.IsDoublePinyinSyllable(keys[..2], RimeLab.XiaoheSchema)) return 0;
+            keys = keys[2..];
+            if (!keys.IsEmpty && keys[0] is '7' or '8' or '9' or '0') keys = keys[1..];
+            int shape = RimeLab.XiaoheInlineAuxiliaryLength(keys);
+            if (shape is 1 or 2) return 0;
+            keys = keys[shape..];
+            count++;
+        }
+        return count;
+    }
+
     private async void SendDraftCandidateIfDue()
     {
         if (!requestPending || draftCandidateRequest != null || draftLocalServiceStartup != null || Environment.TickCount64 < requestAt) return;
         // Another window may have started the service since this one connected without a launcher.
-        if (draftLocalService == null && !draftLocalServiceFailed && draftCandidateDecoder != null)
+        if (!IsSystemInput && draftLocalService == null && !draftLocalServiceFailed && draftCandidateDecoder != null)
         {
             SynchronizeDraftLocalService(reuseOnly: true);
             if (draftLocalServiceStartup != null) return;
@@ -76,8 +112,16 @@ public sealed partial class TypingWindow
         int offset = prefix.Length == 0 ? 0 : lab.ConfirmedKeyCount();
         if (offset >= keys.Length || (prefix.Length != 0 && (offset <= 0 ||
             !preeditText.StartsWith(prefix, StringComparison.Ordinal) || prefix.Length == preeditText.Length))) return;
+        var scope = (draft, lab.CurrentInputScheme, prefix, context, DraftWholeSyllables);
+        if (draftCompositionId == null || draftCompositionScope != scope)
+        {
+            draftCompositionId = Guid.NewGuid().ToString("N");
+            draftCompositionScope = scope;
+        }
         var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys[offset..],
-            preeditText[prefix.Length..], context + prefix, nativeCandidates);
+            preeditText[prefix.Length..], context + prefix, nativeCandidates, DraftWholeSyllables, draftCompositionId);
+        if (DraftUsesXiaohe)
+            draftSubmittedSyllables = Math.Max(draftSubmittedSyllables, CompleteXiaoheSyllables(keys));
         int revision = draftCandidateRevision;
         // The local bridge waits up to five seconds for its worker and then reports a timeout.
         using var work = new CancellationTokenSource(TimeSpan.FromSeconds(6));
@@ -129,6 +173,8 @@ public sealed partial class TypingWindow
             {
                 draftCandidateRequest = null;
                 RenderCandidates();
+                if (revision != draftCandidateRevision && queuedConfirmation.HasValue && requestPending)
+                    SendDraftCandidateIfDue();
             }
         }
 
@@ -478,22 +524,49 @@ public sealed partial class TypingWindow
         const string sample = "测试语境";
         string originalScheme = lab.CurrentInputScheme;
         var originalDecoder = draftCandidateDecoder;
+        var originalCandidatePreferences = draftCandidatePreferences;
         bool originallyEnabled = enableModel.Checked;
         using var fixture = new CandidateFixture(sample, require);
         using var transport = new HttpClient(fixture, disposeHandler: false);
         var decoder = new TrialCloudDecoder(new Uri("http://127.0.0.1:1/v1/chat/completions"), "fixture", "", transport);
         try
         {
+            require(CompleteXiaoheSyllables("uijp") == 2 && CompleteXiaoheSyllables("ui0/abjp8") == 2 &&
+                CompleteXiaoheSyllables("uij") == 0 && CompleteXiaoheSyllables("ui0/a") == 0,
+                "连续预测应按完整双拼音节计数，声调和形码不另计");
             require(lab.SelectInputScheme(RimeLab.FullPinyinSchema), "无法切换为全拼");
             ApplyDraftCandidateDecoder(decoder);
             enableModel.Checked = true;
             DraftEditor.DocumentText = sample;
             DraftEditor.SetSourceSelection(sample.Length, 0);
+            // Replays by automatic review and spelling repair have no live composition.
+            await decoder.RefineCandidateAsync(new TrialModelCandidateRequest(RimeLab.FullPinyinSchema,
+                "qibu", "qi bu", sample, new[] { "起步" }), CancellationToken.None);
+            fixture.ExpectedWholeSyllables = DraftWholeSyllables;
             // The scheme tests already committed 世界 nine times. Verify its
             // protection, then exercise an ordinary unlearned homophone.
-            foreach (char key in "shijie") require(DispatchEditorCharacter(key), "全拼未进入纠词");
+            foreach (char key in "shi") require(DispatchEditorCharacter(key), "全拼未进入纠词");
             await waitUntil(() => checkedMode != null);
+            string initial = fixture.CompositionId;
+            foreach (char key in "jie") require(DispatchEditorCharacter(key), "全拼未继续组字");
+            await waitUntil(() => checkedMode != null);
+            require(fixture.CompositionId == initial, "连续追加音节未沿用当前组字");
             require(CurrentCandidate() == "世界" && correction == null, "本地预测覆盖了多次上屏的已学词");
+            require(SendNavigation(BackSpace) && DispatchEditorCharacter('e') && lab.Input() == "shijie",
+                "退格重输未恢复原键序");
+            await waitUntil(() => checkedMode != null);
+            string retyped = fixture.CompositionId;
+            require(retyped != initial, "退格重输复用了旧组字");
+            draftCandidatePreferences = originalCandidatePreferences with { WholeSyllables = 24 };
+            fixture.ExpectedWholeSyllables = 24;
+            ApplyDraftCandidateDecoder(decoder);
+            await waitUntil(() => checkedMode != null);
+            require(fixture.CompositionId != retyped, "切换预测设置仍复用旧组字");
+            string configured = fixture.CompositionId;
+            CancelComposition();
+            foreach (char key in "shijie") require(DispatchEditorCharacter(key), "重新组字未进入纠词");
+            await waitUntil(() => checkedMode != null);
+            require(fixture.CompositionId != configured, "取消后重输相同键序复用了旧组字");
             CancelComposition();
             foreach (char key in "youxiang") require(DispatchEditorCharacter(key), "全拼未进入新词纠词");
             await waitUntil(() => checkedMode != null);
@@ -545,7 +618,11 @@ public sealed partial class TypingWindow
                 ApplyDraftInputOptions(draftInputOptions);
                 DraftEditor.DocumentText = sample;
                 DraftEditor.SetSourceSelection(sample.Length, 0);
+                fixture.ExpectedScheme = scheme;
+                fixture.PartialReply = null;
                 foreach (char letter in input) require(DispatchEditorCharacter(letter), "分段选词输入失败");
+                await waitUntil(() => checkedMode != null);
+                string unselected = fixture.CompositionId;
                 for (int page = 0; page < 12 && !nativeCandidates.Contains("公"); page++)
                     if (!SendNavigation(PageDownKey)) break;
                 int index = Array.IndexOf(nativeCandidates, "公");
@@ -556,6 +633,7 @@ public sealed partial class TypingWindow
                     CandidatePopup.FormatPreedit(preeditText) == "公 yì", "分段选词声调显示错误 · " + preeditText);
                 string first = nativeCandidates[0];
                 await waitUntil(() => checkedMode != null);
+                require(fixture.CompositionId != unselected, "手选前缀未隔离旧组字");
                 require(!CandidateEntries().Any(item => item.Text == "公益") &&
                     CurrentCandidate() == (reply == "公益" ? first : reply), "已选部分再次进入候选 · " + reply);
                 string expected = sample + "公" + CurrentCandidate() + (key == ',' ? "，" : "");
@@ -569,6 +647,7 @@ public sealed partial class TypingWindow
             CancelComposition();
             lab.SelectInputScheme(originalScheme);
             ApplyDraftInputOptions(draftInputOptions);
+            draftCandidatePreferences = originalCandidatePreferences;
             ApplyDraftCandidateDecoder(originalDecoder);
             enableModel.Checked = originallyEnabled;
         }
@@ -583,6 +662,9 @@ public sealed partial class TypingWindow
 
         internal bool HeldRequestStarted => started.Task.IsCompleted;
         internal string PartialReply { get; set; }
+        internal string ExpectedScheme { get; set; } = RimeLab.FullPinyinSchema;
+        internal int? ExpectedWholeSyllables { get; set; }
+        internal string CompositionId { get; private set; }
         internal int RequestCount => Volatile.Read(ref requestCount);
         internal void HoldNextRequest() => Interlocked.Exchange(ref holdNext, 1);
         internal void ReleaseHeldRequest() => release.TrySetResult(true);
@@ -597,11 +679,19 @@ public sealed partial class TypingWindow
             string keys = payload.GetProperty("keys").GetString();
             require(envelope.GetProperty("model").GetString() == "fixture" &&
                 payload.GetProperty("task").GetString() == "candidate", "实时纠词未使用模型连接");
+            if (ExpectedWholeSyllables is int limit)
+            {
+                CompositionId = payload.GetProperty("compositionId").GetString();
+                require(Guid.TryParseExact(CompositionId, "N", out var id) && id.ToString("N") == CompositionId &&
+                    payload.GetProperty("wholeSyllables").GetInt32() == limit, "实时预测组字标识或整句音节上限错误");
+            }
+            else require(!payload.TryGetProperty("compositionId", out _) && !payload.TryGetProperty("wholeSyllables", out _),
+                "非实时预测请求携带了实时组字参数");
             if (PartialReply != null)
                 require(keys == "yi0" && payload.GetProperty("preedit").GetString() == "yi0" &&
                     payload.GetProperty("context").GetString() == context + "公", "已选的「公」未与待选音节分开");
             else
-                require(payload.GetProperty("scheme").GetString() == RimeLab.FullPinyinSchema &&
+                require(payload.GetProperty("scheme").GetString() == ExpectedScheme &&
                     payload.GetProperty("context").GetString() == context, "实时纠词未使用方案语境");
             if (Interlocked.Exchange(ref holdNext, 0) != 0)
             {

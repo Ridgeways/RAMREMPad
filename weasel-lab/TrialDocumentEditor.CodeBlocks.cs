@@ -47,7 +47,9 @@ public sealed partial class TrialDocumentEditor
         return InInlineCodeOrLink(position, start, end);
     }
 
-    internal bool UseWordNavigation(int position) => IsLiteralPosition(position) ||
+    internal bool UseWordNavigation(int position) => InTable(position) || IsCodeMathOrLink(position);
+
+    internal bool IsCodeMathOrLink(int position) => IsCodeBlockPosition(position) || InMath(position) ||
         InInlineCodeOrLink(position, LineStart(lastDocument, position), LineEnd(lastDocument, position));
 
     private bool InInlineCodeOrLink(int position, int start, int end)

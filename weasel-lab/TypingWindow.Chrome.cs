@@ -27,7 +27,7 @@ public sealed partial class TypingWindow
     private long draftCloudNoticeSequence;
     private long readDraftCloudNotice;
 
-    private sealed record DraftCloudNotice(long Sequence, string Summary, string Detail);
+    private sealed record DraftCloudNotice(long Sequence, string Summary, string Detail, bool NoChange = false);
 
     private void InitializeDraftHeader()
     {
@@ -215,7 +215,10 @@ public sealed partial class TypingWindow
         status.Anchor = AnchorStyles.Left | AnchorStyles.Right;
         status.Height = draftFooterBar.Font.Height + 1;
         int details = draftStatus.Text.Length == 0 ? 0 : Math.Min(Measure(draftStatus.Text) + Px(12), Px(116));
-        int navigation = draftScrollToEnd.Visible ? Px(30) + draftScrollToEnd.Margin.Left : 0;
+        int jumpWidth = Px(30);
+        // Reserve the same visual axis even when the button disappears at the end.
+        draftChrome.AlignDocumentScrollbar(draftFooterBar.Padding.Right + jumpWidth / 2f);
+        int navigation = draftScrollToEnd.Visible ? jumpWidth + draftScrollToEnd.Margin.Left : 0;
         int remaining = draftFooterBar.ClientSize.Width - draftFooterBar.Padding.Horizontal -
             (int)draftFooterBar.ColumnStyles[0].Width - navigation - details - 2 * switchMargin.Horizontal -
             enableModel.GetPreferredSize(Size.Empty).Width - draftCloudSwitch.GetPreferredSize(Size.Empty).Width;
@@ -300,6 +303,18 @@ public sealed partial class TypingWindow
         if (tab == null || tab == activeDraftTab) SetDraftStatus(message);
     }
 
+    private void ShowDraftReviewMiss(DraftTab tab, bool selection, bool repair)
+    {
+        // The general status line disappears in compact windows. Use the
+        // existing review menu and keep at most one miss per tab, without text.
+        tab.CloudNotices.RemoveAll(item => item.NoChange);
+        string summary = repair ? "未能修复" : selection ? "选区未改" : "本句未改";
+        string detail = repair ? "没有找到能与输入键序核对的修复建议。" :
+            selection ? "没有找到可用的选区改法，已保留原文。" : "没有找到可用的改法，已保留原句。";
+        tab.CloudNotices.Add(new DraftCloudNotice(++draftCloudNoticeSequence, summary, detail, NoChange: true));
+        if (tab == activeDraftTab) UpdateDraftCloudFooter();
+    }
+
     private void SetDraftCloudStatus(string message, string summary = "消息", DraftTab tab = null)
     {
         if (!string.IsNullOrWhiteSpace(message))
@@ -325,7 +340,9 @@ public sealed partial class TypingWindow
         draftCloudSwitch.Checked = draftDecoder != null;
         int suggestions = draft.Reviews.Count(CanApplyDraftProposal);
         var latest = LatestDraftCloudNotice(unread: true);
-        string summary = suggestions > 0 ? $"{suggestions} 条建议" : latest?.Summary ?? "";
+        string summary = activeDraftTab?.Proofread is { } plan ? $"校对 {plan.Position}/{plan.Batches.Count}" : suggestions > 0
+            ? (latest?.NoChange == true ? "未改 · " : "") + $"{suggestions} 条建议"
+            : latest?.Summary ?? "";
         draftStatus.Selected = summary.Length > 0;
         if (draftStatus.Text != summary) draftStatus.Text = summary;
         draftStatus.AccessibleName = summary;

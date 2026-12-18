@@ -17,6 +17,10 @@ public sealed partial class TypingWindow : Form
     private const int ToneModeNumberedChoices = 6;
 
     private readonly RimeLab lab;
+    // The TSF host uses this same composition path without a document, tab or editor.
+    private readonly Action<string> externalCommit = null;
+    private bool IsSystemInput => externalCommit != null;
+    private bool UsesPadCandidates => draft != null || IsSystemInput;
     private readonly bool toneMode;
     private TextBoxBase editor;
     private readonly CandidatePopup popup;
@@ -83,8 +87,7 @@ public sealed partial class TypingWindow : Form
         popup = new CandidatePopup(this, editor, ToneModeNumberedChoices, true);
         popup.VisibleBoundsChanged += () =>
         {
-            if (draft != null && draft.Reviews.Any(item => item.RequestedWhileComposing &&
-                (item.Request != null || item.Proposal != null))) QueueDraftChrome();
+            if (HasDraftReviewHints()) QueueDraftChrome();
         };
         status = new Label
         {
@@ -100,6 +103,7 @@ public sealed partial class TypingWindow : Form
         {
             compositionHidden = draftCompositionSuspended;
             if (!showingDraftSettings) RenderCandidates();
+            if (HasDraftReviewHints()) QueueDraftChrome();
         };
         BindEditorInput(editor);
         enableModel.CheckedChanged += (_, _) => ChangeAutomaticMode();
@@ -237,7 +241,7 @@ public sealed partial class TypingWindow : Form
     {
         if (key == EscapeKey) queuedConfirmation = null;
         else FlushConfirmation();
-        if (draft != null && (key is UpKey or DownKey or PageUpKey or PageDownKey) && lab.Input().Length > 0)
+        if (UsesPadCandidates && (key is UpKey or DownKey or PageUpKey or PageDownKey) && lab.Input().Length > 0)
             draftShowAllCandidates = true;
         bool toFirstNative = key == DownKey && modifiers == 0 && correction != null;
         bool editing = key == BackSpace || key == DeleteKey;
@@ -352,8 +356,8 @@ public sealed partial class TypingWindow : Form
     {
         var input = CaptureDraftInput();
         int originalIndex = Array.IndexOf(nativeCandidates, text);
-        string nativeFirst = draft != null && correction == text ? nativeCandidates.FirstOrDefault() : null;
-        int start = editor.SelectionStart;
+        string nativeFirst = UsesPadCandidates && correction == text ? nativeCandidates.FirstOrDefault() : null;
+        int start = IsSystemInput ? 0 : editor.SelectionStart;
         InvalidateRanking();
         string accepted = text;
         string prefix = selectedPreeditPrefix;
@@ -369,7 +373,7 @@ public sealed partial class TypingWindow : Form
             bool handled = lab.Press(mark);
             string nativeMark = lab.TakeCommit();
             // A model-only commit leaves Rime's previous key history intact, such as a preceding digit.
-            if (draft != null && nativeMark.Length == 0 && lab.Input() == mark.ToString())
+            if (UsesPadCandidates && nativeMark.Length == 0 && lab.Input() == mark.ToString())
             {
                 lab.Clear();
                 nativeMark = lab.GetOption("ascii_punct") ? mark.ToString() : mark switch
@@ -379,10 +383,13 @@ public sealed partial class TypingWindow : Form
             }
             text += handled || nativeMark.Length > 0 ? nativeMark : mark.ToString();
         }
-        InsertCommit(text, ConsumedDraftCodes(input.Keys, text), choice, input.Preedit);
+        var usedKeys = ConsumedDraftCodes(input.Keys, text);
+        InsertCommit(text, usedKeys, choice, input.Preedit);
         if (!committedByRime && nativeFirst != null && nativeFirst != accepted)
         {
-            string[] syllables = draft.CodesFor(start + prefix.Length, accepted.Length).Select(code => code.Keys).ToArray();
+            using var mapping = IsSystemInput ? new TrialDraftSession() : null;
+            mapping?.RecordCommit(0, text, lab.DelimitInlineShapes(usedKeys), choice, input.Preedit, lab.CurrentInputScheme);
+            string[] syllables = (mapping ?? draft).CodesFor(start + prefix.Length, accepted.Length).Select(code => code.Keys).ToArray();
             lab.LearnModelWords(nativeFirst, accepted, syllables);
         }
         RefreshComposition();
@@ -401,12 +408,18 @@ public sealed partial class TypingWindow : Form
             InsertCommit(committed, ConsumedDraftCodes(input.Keys, committed), choice, input.Preedit);
             RefreshComposition();
         }
-        editor.Focus();
+        if (!IsSystemInput) editor.Focus();
     }
 
     private void InsertCommit(string text, string keys = null, DraftSelection choice = DraftSelection.None, string preedit = null)
     {
         if (string.IsNullOrEmpty(text)) return;
+        if (IsSystemInput)
+        {
+            if (choice is DraftSelection.Number or DraftSelection.Pointer) lab.RespectExplicitWord(keys, text);
+            externalCommit(text);
+            return;
+        }
         int start = editor.SelectionStart;
         int replaced = editor.SelectionLength;
         writingEditor = true;
@@ -424,6 +437,7 @@ public sealed partial class TypingWindow : Form
 
     private string ContextBeforeCaret()
     {
+        if (IsSystemInput) return "";
         int end = editor.SelectionStart;
         if (end == 0) return "";
         string text = editor.Text;
@@ -465,15 +479,23 @@ public sealed partial class TypingWindow : Form
     }
 
     private bool CanUseModel() => DraftLocalModelActive && !modelSuspended &&
-        editor.SelectionLength == 0 &&
+        (IsSystemInput || editor.SelectionLength == 0) &&
         !lab.GetOption("ascii_mode") && !lab.GetOption("transcription") && lab.CaretAtEnd() &&
         (!lab.AuxiliaryShapeEnabled || RimeLab.AuxiliaryShapeStart(lab.Input(), lab.CurrentInputScheme) < 0);
 
     private void EnqueueRefinement()
     {
         requestAt = Environment.TickCount64 + DebounceMs;
-        if (EligibleKeys() == null) return;
+        if (EligibleKeys() is not { } pendingKeys) return;
         requestPending = true;
+        // Sustained typing can keep resetting the debounce until space. Give
+        // the local worker an intermediate prefix even without a typing pause.
+        if (optionalDraftModel && DraftUsesXiaohe && pendingKeys.Length >= 12 &&
+            CompleteXiaoheSyllables(pendingKeys) >= draftSubmittedSyllables + 6)
+        {
+            requestAt = Environment.TickCount64;
+            SendDraftCandidateIfDue();
+        }
     }
 
 
@@ -500,13 +522,17 @@ public sealed partial class TypingWindow : Form
         string keys = lab.Input();
         string preedit = lab.Preedit(out selectedPreeditPrefix);
         preeditText = string.IsNullOrEmpty(preedit) ? keys : preedit;
-        if (draft != null)
+        if (optionalDraftModel) TrackDraftCandidateKeys(keys);
+        if (UsesPadCandidates)
         {
             if (keys.Length == 0) draftShowAllCandidates = false;
             if (draftReviewMarkers.Count > 0 && popup.IsShowing != (keys.Length > 0)) QueueDraftChrome();
             int syllables = preeditText.Split(DraftSyllableSeparators, StringSplitOptions.RemoveEmptyEntries).Length;
             draftLongComposition = keys.Length != 0 && (syllables >= DraftLongCompositionSyllables ||
                 draftLongComposition && syllables >= DraftLongCompositionSyllables - 2);
+            if (!IsSystemInput && nativeCandidates.Length == 0 && correction == null && selectedPreeditPrefix.Length == 0 &&
+                !modelSuspended && DraftUsesXiaohe && keys.Length >= 5 && char.IsAsciiLetterUpper(keys[0]))
+                correction = MixedXiaoheCandidate(keys);
             // A recent F8/F9 correction should be available before any model
             // returns, even if older native counts still favour another word.
             if (!modelSuspended && correction == null && lab.HasReviewPreferredWords &&
@@ -579,7 +605,7 @@ public sealed partial class TypingWindow : Form
         int highlight = CandidateHighlight(entries);
         string snapshotKeys = lab.Input();
         string[] shapeHints = null;
-        if (draft != null)
+        if (UsesPadCandidates)
         {
             if (RimeLab.AuxiliaryShapeStart(snapshotKeys, lab.CurrentInputScheme) >= 0 && lab.AuxiliaryShapeEnabled)
                 shapeHints = entries.Select(entry => lab.AuxiliaryShapeCode(entry.Text)).ToArray();
@@ -602,6 +628,7 @@ public sealed partial class TypingWindow : Form
 
     private void RenderStatus()
     {
+        if (IsSystemInput) return;
         string current;
         if (queuedConfirmation.HasValue) current = "确认当前首选";
         else if (!DraftLocalModelActive) current = enableModel.Checked ? "请在模型设置中配置本地预测" : "原生候选";

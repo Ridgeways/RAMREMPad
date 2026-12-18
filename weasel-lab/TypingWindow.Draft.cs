@@ -25,7 +25,7 @@ public sealed partial class TypingWindow
     private static extern bool SetKeyboardState(byte[] keys);
 
     private sealed record DraftReply(TrialDraftSession.Review Review, string Original, string Replacement,
-        IReadOnlyDictionary<int, string> Readings = null, bool RequiresConfirmation = false);
+        IReadOnlyDictionary<int, string> Readings = null, bool RequiresConfirmation = false, bool WaitForCommit = false);
 
     private TrialDraftSession draft;
     private TrialParagraphChrome draftChrome;
@@ -39,7 +39,7 @@ public sealed partial class TypingWindow
     private static readonly char[] DraftSyllableSeparators = { ' ', '\'', '·' };
     private bool draftLongComposition;
     private bool draftShowAllCandidates;
-    private bool DraftCompactCandidates => draft != null && draftLongComposition && !draftShowAllCandidates;
+    private bool DraftCompactCandidates => UsesPadCandidates && draftLongComposition && !draftShowAllCandidates;
     private bool draftChromePending;
     private List<TrialDraftSession.Paragraph> draftChromeParagraphs;
     private TrialParagraphVisual[] draftChromeMetadata = Array.Empty<TrialParagraphVisual>();
@@ -113,14 +113,19 @@ public sealed partial class TypingWindow
         document.MouseDown += (_, _) => draftShiftTap = false;
         document.AppendParagraphRequested += AppendDraftParagraph;
         document.OpenMarkdownLink = OpenDraftLink;
-        document.SelectionChanged += (_, _) => QueueDraftChrome();
+        document.SelectionChanged += (_, _) =>
+        {
+            if (document == activeDraftTab?.Document && !writingEditor) activeDraftTab.ExpandedSelection = false;
+            QueueDraftChrome();
+        };
         document.VScroll += (_, _) => QueueDraftChrome();
         document.PaintListMarkers += PaintDraftListMarkers;
         document.WritingMotionChanged += () =>
         {
             if (document != editor) return;
             if (document.WritingWheelActive) HideDraftListControls();
-            if (draftReviewMarkers.Count > 0 || document.HasListMarkers) QueueDraftChrome();
+            if (draftReviewMarkers.Count > 0 || document.HasListMarkers ||
+                !document.WritingWheelActive && HasDraftReviewHints()) QueueDraftChrome();
         };
         document.WritingViewportScrolled += () =>
         {
@@ -180,6 +185,7 @@ public sealed partial class TypingWindow
         if (TryDraftTabShortcut(keys) || TryDraftZoomShortcut(keys)) return true;
         switch (keys)
         {
+            case Keys.Escape when lab.Input().Length == 0 && StopDraftProofread(activeDraftTab): return true;
             case Keys.Escape when lab.Input().Length == 0 && HideProposalHints(): return true;
             case Keys.Escape when lab.Input().Length == 0 && DraftEditor.EndBlockEdit(): return true;
             case Keys.Tab or (Keys.Shift | Keys.Tab):
@@ -218,8 +224,8 @@ public sealed partial class TypingWindow
                 return true;
             }
             bool soft = keys == (Keys.Shift | Keys.Enter);
-            if (TryDraftOrderedBreak(soft)) return true;
-            if (soft) InsertDraftSoftBreak();
+            if (TryDraftQuoteBreak(soft) || TryDraftOrderedBreak(soft)) return true;
+            if (soft) InsertCommit("\n");
             else InsertDraftParagraphBreak();
             return true;
         }
@@ -232,6 +238,7 @@ public sealed partial class TypingWindow
         if (keys == draftCloudApplyShortcut)
         {
             if (NextDraftProposal() is { } item) ApplyConfirmedDraftProposal(item);
+            else if (lab.Input().Length != 0 && draft.Reviews.Exists(CanApplyDraftProposal)) SetDraftStatus("上屏后可应用建议");
             else SetDraftStatus("没有可应用的建议");
             return true;
         }
@@ -258,21 +265,21 @@ public sealed partial class TypingWindow
 
     private bool TryForgetDraftCandidate(Keys keys)
     {
-        if (draft == null || !IsDraftForgetCandidateShortcut(keys) || lab.Input().Length == 0) return false;
+        if (!UsesPadCandidates || !IsDraftForgetCandidateShortcut(keys) || lab.Input().Length == 0) return false;
         queuedConfirmation = null;
         var entries = CandidateEntries();
         int highlighted = CandidateHighlight(entries);
         if (highlighted < 0 || highlighted >= entries.Count ||
             !lab.TryDeleteUserCandidate(entries[highlighted].NativeIndex, entries[highlighted].Text))
         {
-            SetDraftStatus("当前候选没有可删除的用户词记录");
+            if (!IsSystemInput) SetDraftStatus("当前候选没有可删除的用户词记录");
             return true;
         }
 
         modelSuspended = true;
         InvalidateRanking();
         RefreshComposition();
-        SetDraftStatus("已清除当前候选的用户记录");
+        if (!IsSystemInput) SetDraftStatus("已清除当前候选的用户记录");
         return true;
     }
 
@@ -281,7 +288,11 @@ public sealed partial class TypingWindow
         LeaveEditorPosition();
         int start = DraftEditor.SourceSelectionStart;
         int length = DraftEditor.SourceSelectionLength;
-        if (length == DraftEditor.TextLength) return;
+        if (length == DraftEditor.TextLength)
+        {
+            activeDraftTab.ExpandedSelection = true;
+            return;
+        }
 
         var paragraph = draft.AtCaret(start) ??
             draft.Paragraphs.FirstOrDefault(item => item.Start > start) ?? draft.Paragraphs.LastOrDefault();
@@ -289,6 +300,8 @@ public sealed partial class TypingWindow
             DraftEditor.SetSourceSelection(0, DraftEditor.TextLength);
         else
             DraftEditor.SetSourceSelection(paragraph.Start, paragraph.Length);
+        // Even a two-character paragraph selected with Ctrl+A is a review scope.
+        activeDraftTab.ExpandedSelection = true;
     }
 
     private static bool IsDraftShiftKey(Keys key) => key is Keys.ShiftKey or Keys.LShiftKey or Keys.RShiftKey;
@@ -391,22 +404,35 @@ public sealed partial class TypingWindow
         InsertCommit("\n\n");
     }
 
-    private void InsertDraftSoftBreak()
+    private bool TryDraftQuoteBreak(bool soft)
     {
-        int start = DraftEditor.SourceSelectionStart;
-        int end = start + DraftEditor.SourceSelectionLength;
+        var document = DraftEditor;
         string source = draft.Text;
-        int lineStart = start == 0 ? 0 : source.LastIndexOf('\n', start - 1) + 1;
-        int lineEnd = source.IndexOf('\n', end);
-        // Keep an explicit Markdown line break when a bare newline would create a blank separator.
-        if (lineStart > 0 && source.AsSpan(lineStart, start - lineStart).IsWhiteSpace())
-            InsertCommit("\\\n");
-        else if (lineEnd >= 0 && source.AsSpan(end, lineEnd - end).IsWhiteSpace())
+        int caret = document.SourceSelectionStart;
+        int start = caret == 0 ? 0 : source.LastIndexOf('\n', caret - 1) + 1;
+        int prefix = TrialDocumentEditor.QuotePrefixLength(source.AsSpan(start));
+        if (prefix == 0 || document.IsLiteralPosition(start) || document.IsLiteralPosition(caret)) return false;
+        int end = source.IndexOf('\n', caret);
+        if (end < 0) end = source.Length;
+        int body = start + prefix;
+        if (caret + document.SourceSelectionLength > end) return false;
+        if (caret < body)
         {
-            InsertCommit("\n\\");
-            DraftEditor.SetSourceSelection(start + 1, 0);
+            if (!document.IsRendered || document.SourceSelectionLength != 0) return false;
+            document.SetSourceSelection(body, 0);
         }
-        else InsertCommit("\n");
+
+        if (!soft && source.AsSpan(body, end - body).IsWhiteSpace())
+        {
+            // Enter on the last, empty quote line starts an ordinary paragraph.
+            string gap = start > 0 && (start < 2 || source[start - 2] != '\n') ? "\n" : "";
+            ReplaceDraftFormatting(start, end - start, gap, start + gap.Length, 0);
+            return true;
+        }
+
+        string marker = source.Substring(start, prefix);
+        InsertCommit("\n" + marker + (marker.EndsWith('>') ? " " : ""));
+        return true;
     }
 
     private bool TryDraftParagraphDeletion(bool backward)
@@ -433,7 +459,9 @@ public sealed partial class TypingWindow
 
     private bool IsDraftFormattingKey(char key)
     {
-        if (key is '#' or '*' or '_' or '~' or '`' or '>') return true;
+        // Shift + minus is the input scheme's dash in prose, but a literal underscore in syntax.
+        if (key == '_') return !DraftEditor.IsRendered || DraftEditor.IsCodeMathOrLink(DraftEditor.SourceSelectionStart);
+        if (key is '#' or '*' or '~' or '`' or '>') return true;
         if (key != '-' && key != '+') return false;
         int index = DraftEditor.SourceSelectionStart;
         while (index > 0 && draft.Text[index - 1] is ' ' or '\t') index--;
@@ -449,7 +477,7 @@ public sealed partial class TypingWindow
 
     private (string Keys, string Preedit) CaptureDraftInput(bool includePreedit = true)
     {
-        if (draft == null) return default;
+        if (!UsesPadCandidates) return default;
         string keys = lab.Input();
         return (keys, includePreedit && keys.Length > 0 ? lab.Preedit() : null);
     }
@@ -706,13 +734,18 @@ public sealed partial class TypingWindow
         // will prevent an automatic edit to the new text.
         bool focusedSelection = target == null && DraftEditor.SourceSelectionLength > 0;
         var (start, length) = target ?? draft.CloudTargetAt(DraftEditor.SourceSelectionStart,
-            DraftEditor.SourceSelectionLength, completedOnly: composing && !focusedSelection);
+            DraftEditor.SourceSelectionLength, completedOnly: composing && !focusedSelection, xiaohe: DraftUsesXiaohe);
         if (composing && !focusedSelection && (length == 0 || start + length > DraftEditor.SourceSelectionStart))
         {
             SetDraftReviewNotice("光标前还没有已经写完的分句", activeDraftTab);
             return;
         }
         DraftTab requestingTab = activeDraftTab;
+        if (focusedSelection && DraftProofreadPlan.IsProofread(draft, start, length, requestingTab.ExpandedSelection))
+        {
+            await ProofreadDraftSelectionAsync(requestingTab, start, length);
+            return;
+        }
         string requestText = draft.Text.Substring(start, length);
         // The delimiter helps choose the sentence and inform the model. Keep it
         // outside the tracked replacement so the writer can change it meanwhile.
@@ -720,7 +753,7 @@ public sealed partial class TypingWindow
         // Repeating the shortcut over the same selection should not restart
         // the request. An explicit retry or a caret-only review remains available.
         if (focusedSelection && draft.Reviews.Find(item => item.Start == start && item.Length == bodyLength &&
-            !item.Automatic && !item.Stale && ReviewIsWaiting(item)) is { } waiting)
+            item.RequestedSelectionLength > 0 && !item.Automatic && !item.Stale && ReviewIsWaiting(item)) is { } waiting)
         {
             waiting.RequestedSelectionLength = length;
             draftInlineBar.Hide();
@@ -738,9 +771,12 @@ public sealed partial class TypingWindow
         }
 
         PrioritizeManualReview(start, bodyLength);
-        var current = draft.Reviews.LastOrDefault(item => !item.Automatic && item.Start == start && item.Length == bodyLength);
+        requestingTab.CloudNotices.RemoveAll(item => item.NoChange);
+        var current = draft.Reviews.LastOrDefault(item => !item.Automatic && !item.SelectionProofread &&
+            item.Start == start && item.Length == bodyLength);
         foreach (var overlapping in draft.Reviews.Where(item => item.Start < start + bodyLength && item.End > start))
         {
+            if (overlapping.SelectionProofread) overlapping.Stale = true;
             overlapping.Request?.Cancel();
             overlapping.Request = null;
             draftReplies.RemoveAll(reply => reply.Review == overlapping);
@@ -760,12 +796,15 @@ public sealed partial class TypingWindow
         using var ticket = new CancellationTokenSource();
         current.Request = ticket;
         int[] offsets = readings.Select(item => item.Offset).ToArray();
-        var request = new TrialCloudRequest(requestText, readings.Select(item => item.Pinyin).ToArray(),
-            TrialDraftSession.Around(draft.Text, start, length, draftCloudPreferences.ContextBefore, true),
+        string before = TrialDraftSession.Around(draft.Text, start, length, draftCloudPreferences.ContextBefore, true);
+        var request = new TrialCloudRequest(requestText, readings.Select(item => item.Pinyin).ToArray(), before,
             TrialDraftSession.Around(draft.Text, start, length, draftCloudPreferences.ContextAfter, false))
         {
+            Kind = focusedSelection ? TrialReviewKind.ManualSelection : TrialReviewKind.ManualClause,
+            BeforeStart = start - before.Length,
             CodeOffsets = offsets,
             Repair = repair,
+            ReadTermHints = repair == null ? () => DraftReviewTerms.Find(lab, body, readings) : null,
             SelectionHints = DraftSelectionHints(codes, start, offsets),
             CanReconsider = () => !Volatile.Read(ref current.Stale)
         };
@@ -789,7 +828,10 @@ public sealed partial class TypingWindow
                 result = null;
             string replacement = result == null ? null : result[..TrialDraftSession.CloudReviewBodyLength(result)];
             if (string.IsNullOrEmpty(replacement) || replacement == body)
-                SetDraftReviewNotice("没有可用的改法", requestingTab);
+            {
+                if (current.BeforeEdit == null) requestingTab.Session.Reviews.Remove(current);
+                ShowDraftReviewMiss(requestingTab, focusedSelection, repair != null);
+            }
             else
             {
                 requestingTab.Replies.Add(new DraftReply(current, body, replacement,
@@ -878,10 +920,10 @@ public sealed partial class TypingWindow
         return hints.ToArray();
     }
 
-    // Only a deliberate request for an earlier clause can change text under
-    // an open candidate tray. Recheck the live range when the result arrives.
+    // An explicit confirmation may edit an earlier clause regardless of when
+    // composition began. Never replace the active composition or its selection.
     private bool CanEditBeforeComposition(TrialDraftSession.Review item) =>
-        item is { RequestedWhileComposing: true, Automatic: false, Stale: false } &&
+        item is { Automatic: false, Stale: false } &&
         !queuedConfirmation.HasValue && item.End <= DraftEditor.SourceSelectionStart;
 
     private void ApplyDraftReplies()
@@ -889,14 +931,15 @@ public sealed partial class TypingWindow
         if (!ReviewRunning || draftReplies.Count == 0 || queuedConfirmation.HasValue) return;
         while (draftReplies.Count > 0)
         {
-            int index = lab.Input().Length == 0 ? 0 : draftReplies.FindIndex(r => CanEditBeforeComposition(r.Review));
+            bool composing = lab.Input().Length != 0;
+            int index = !composing ? 0 : draftReplies.FindIndex(r => !r.WaitForCommit && CanEditBeforeComposition(r.Review));
             if (index < 0) return;
             DraftReply reply = draftReplies[index];
             draftReplies.RemoveAt(index);
             TrialDraftSession.Review item = reply.Review;
-            if (item.Automatic)
+            if (item.Automatic || item.SelectionProofread)
             {
-                ApplyAutoReply(reply);
+                ApplyDraftProofreadReply(reply);
                 continue;
             }
             if (item.Stale || !draft.Reviews.Contains(item) || item.Start < 0 || item.Length != reply.Original.Length ||
@@ -906,12 +949,19 @@ public sealed partial class TypingWindow
             string applied = reply.Original;
             if (!reply.RequiresConfirmation && TryDraftReplacement(reply, out var nextCodes, out var highlights, out var verified))
             {
+                // Proposals can be shown immediately. A direct edit requested
+                // before this composition still waits for it to finish.
+                if (composing && !item.RequestedWhileComposing)
+                {
+                    draftReplies.Insert(index, reply with { WaitForCommit = true });
+                    continue;
+                }
                 item.BeforeEdit = reply.Original;
                 item.UndoRebased = false;
                 item.BeforeEditCodes = draft.CodesFor(item.Start, item.Length)
                     .Select(code => code with { Start = code.Start - item.Start }).ToArray();
                 ApplyDraftText(item, verified, nextCodes);
-                LearnDraftReplacement(item, reply.Original, verified, item.BeforeEditCodes);
+                LearnDraftReplacement(item, reply.Original, verified, item.BeforeEditCodes, complete: verified == reply.Replacement);
                 item.Highlights = highlights;
                 applied = verified;
             }
@@ -921,6 +971,7 @@ public sealed partial class TypingWindow
                 item.Proposal = reply.Replacement;
                 item.ProposalSource = applied;
                 item.ProposalSequence = ++draftProposalSequence;
+                if (reply.RequiresConfirmation) RetireRepeatedSpellingChange(item);
                 QueueDraftChrome();
             }
             UpdateDraftCloudFooter();
@@ -1131,7 +1182,7 @@ public sealed partial class TypingWindow
             ApplyDraftText(item, item.Start + part.Offset, part.Length, part.Replacement, Array.Empty<TrialDraftSession.Code>());
         else
             ApplyDraftText(item, replacement, remaining);
-        LearnDraftReplacement(item, original, replacement, codes);
+        LearnDraftReplacement(item, original, replacement, codes, complete: item.Proposal == null);
         item.PartlyApplied = item.Proposal != null;
         item.Highlights = highlights;
         UpdateDraftCloudFooter();
@@ -1191,7 +1242,8 @@ public sealed partial class TypingWindow
         Rectangle available = Screen.FromControl(this).WorkingArea;
         using var dialog = CreateDraftToolDialog("改句与校对",
             new Size(Math.Min(Px(420), available.Width - Px(22)), Math.Min(Px(252), available.Height - Px(38))),
-            contrast ? SystemColors.WindowText : palette.Ink, contrast ? SystemColors.Window : palette.Paper);
+            contrast ? SystemColors.WindowText : palette.Ink, contrast ? SystemColors.Window : palette.Paper,
+            minimum: new Size(Px(280), Px(185)));
         var content = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Padding = new Padding(Px(12)) };
         content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -1220,7 +1272,7 @@ public sealed partial class TypingWindow
     private TrialDraftSession.Review DraftReviewToRetryAt(int position)
     {
         if (draftDecoder == null || lab.Input().Length != 0) return null;
-        return draft.Reviews.LastOrDefault(item => !item.Stale && position >= item.Start && position < item.End &&
+        return draft.Reviews.LastOrDefault(item => !item.Stale && !item.SelectionProofread && position >= item.Start && position < item.End &&
             (item.BeforeEdit != null || item.Proposal != null || item.Request != null));
     }
 
@@ -1387,7 +1439,7 @@ public sealed partial class TypingWindow
             VerifyDraftLineBreaks(true);
             VerifyDraftLineBreaks(false);
             TryDraftShortcut(Keys.Control | Keys.E);
-            report("源码和渲染：空闲 Enter 新段落，组词时 Enter 只上屏原键序，Shift+Enter 可确认候选并在段内换行");
+            report("源码和渲染均可段内换行，Shift+Enter 不补反斜杠，引用光标、续行和退出通过");
             VerifyDraftTrailingBreaks();
             report("文末插段复用已有换行，连续空行按一个段距渲染，源码保留原换行");
             VerifyDraftCopyLineBreaks();
@@ -1444,6 +1496,8 @@ public sealed partial class TypingWindow
             report("渲染空段连续回车不增加空行，段首退格一次合并，可撤销，源码保留换行编辑");
             await VerifyMiddleParagraphDeletion();
             report("中段删除、撤销和改句高亮重排后，复制与菜单命中对应首行");
+            VerifyDraftDashInput();
+            report("Shift + - 在中文正文输入破折号，源码、代码和公式保留下划线");
             VerifyDraftEnglishInput();
             report("单按 Shift 切换中英文，组合键保持输入模式，英文保留大小写和半角标点");
             VerifyDraftCapsLockInput();
@@ -1637,14 +1691,15 @@ public sealed partial class TypingWindow
             TrialDraftSession.VerifyAppliedProposalDiff(Require);
 
             SeedHomophoneFixture();
-            const string surroundingBefore = "前甲乙。";
+            const string surroundingBefore = "前甲乙和";
             const string surroundingAfter = "后丙丁戊。";
             DraftEditor.ReplaceSourceRange(0, 0, surroundingBefore);
             DraftEditor.ReplaceSourceRange(draft.Text.Length, 0, surroundingAfter);
-            DraftEditor.SetSourceSelection(surroundingBefore.Length, "甲乙丙。".Length);
+            DraftEditor.SetSourceSelection(surroundingBefore.Length, "甲乙丙".Length);
             draftCloudPreferences = draftCloudPreferences with { ContextBefore = 2, ContextAfter = 3 };
             TryDraftShortcut(Keys.F8);
-            Require(requests[5].Request.Before == "乙。" && requests[5].Request.After == "后丙丁", "F8 未遵循前后文长度预算");
+            Require(requests[5].Request.Kind == TrialReviewKind.ManualSelection &&
+                requests[5].Request.Before == "乙和" && requests[5].Request.After == "。后丙", "短选区 F8 未遵循前后文长度预算");
             TryDraftShortcut(Keys.F8);
             QueueDraftInlineBar();
             await WaitUntil(() => draftReviewMarkers.Any(marker => marker.Visible && marker.Item?.Request != null));
@@ -1655,7 +1710,7 @@ public sealed partial class TypingWindow
                 DraftEditor.IsPendingReviewAt(waitingMarker.Item.Start) && !DraftEditor.IsPendingReviewAt(waitingMarker.Item.End),
                 "选区改句气泡不可见、格式栏未收起或重复提交了同一选区");
             report("选区改句收起格式栏并显示进度气泡，重复快捷键不重发");
-            requests[5].Result.SetResult("假丁戊乙丙。");
+            requests[5].Result.SetResult("假丁戊乙丙");
             await WaitUntil(() => draft.Reviews.Any(item => item.Proposal == "假丁戊乙丙"));
             Require(draft.Text == surroundingBefore + "甲乙丙。" + surroundingAfter, "长度变化的建议被擅自应用");
             var proposal = draft.Reviews.Single(item => item.Proposal == "假丁戊乙丙");
@@ -1690,6 +1745,8 @@ public sealed partial class TypingWindow
             report("F8 可跨段重改光标前最近已断开的分句，也支持明确选区和首句兜底");
             await VerifyReviewWhileComposing();
             report("组字中 F8 只改前句，保留候选和续写位置 · 建议气泡避开候选框，F9 应用和撤回不打断输入");
+            await VerifyReviewBeforeComposing();
+            report("无选区 F8 在原句旁显示进度 · 先打字或先收到建议均保留气泡，确认时保留候选");
             SeedHomophoneFixture('，', ',');
             TryDraftShortcut(Keys.F8);
             var delayed = requests[^1];
@@ -1757,7 +1814,7 @@ public sealed partial class TypingWindow
             await VerifyManualSecondPass();
             report("手动改句首轮正文一致时排除原答案，校验同音替换、分轮用量和撤回");
             await VerifyDraftSpellingRepair(condition => WaitUntil(condition));
-            report("小鹤双拼漏键、多键、错键和换位 · 空格上屏、中文交界、逆向试读、英文代码保护、F9 确认及撤回");
+            report("小鹤双拼漏键、多键、错键和换位 · 混输空候选补齐、纯字母 F8、中文交界、逆向试读、英文代码保护、F9 确认及撤回");
             await VerifyDraftTabs();
             report("标签页独立保留未保存内容、光标和撤销历史，云端回复回到原文档");
             if (createDraftWindow != null)
@@ -1769,7 +1826,7 @@ public sealed partial class TypingWindow
                 report("重开窗口恢复文件顺序、活动页与光标，排除已关标签和失效文件，读取磁盘新内容");
             }
             VerifyAutomaticDraftSave();
-            report("自动保存写回有路径的改动 · 跳过已保存和未命名 · 外部修改保留为草稿");
+            report("原文件和恢复草稿共用自动保存计时 · 停笔、最短间隔、连续输入、切页和外部冲突通过");
             await VerifyDraftFileDrop(Require);
             report("正文和工具栏接受 Markdown 与纯文本文件拖放 · 批量打开并复用已开标签页");
             if (toneMode)
@@ -1778,6 +1835,8 @@ public sealed partial class TypingWindow
                 report("自动校对分批、手选保护、手动优先、过期结果、撤回、独立模型和失败不转发通过");
                 await VerifyAutoSentenceReview(Require, condition => WaitUntil(condition));
                 report("逐句改句与全文校对可双开，验证暂停、去重、代码隔离、手动优先和撤回保护");
+                await VerifySelectionProofread(Require, condition => WaitUntil(condition));
+                report("选区校对 · 整句、逐级全选、排除已改范围、确认与停止、过期回复和撤回保护");
                 await VerifyDraftManualChoiceReview();
                 report("手选、数字选词和形码只作为云端线索 · 同音改法直接应用");
                 await VerifyReopenedDraftReview();
@@ -1787,17 +1846,17 @@ public sealed partial class TypingWindow
                 VerifyDraftForgetCandidate();
                 report("Ctrl+Delete 删除高亮自造词，Ctrl+Shift+Delete 恢复内置单字排序，两者都保留拼音和正文");
                 VerifyDraftSentenceLearning();
-                report("13 字临时组句完整上屏，短键前缀没有新增整句用户候选");
+                report("5 至 7 字和 13 字临时组句完整上屏，不写入整句用户记录或提前补全");
                 VerifyDraftModelWordLearning();
                 report("上屏模型独有候选后只学习匹配的纠正词，半句输入不出现整句补全");
                 await VerifyReviewLearning(Require, condition => WaitUntil(condition));
-                report("选区 F8、F9 确认后学词、单字改动整词学习、整句分词、撤回及纠词保护");
+                report("无结果提示、选区 F8 整词学习、F9 确认、整句分词、撤回同步词库及纠词保护");
             }
             if (draftPreferencesPath != null && lab.HasInputScheme(RimeLab.FullPinyinSchema))
             {
                 VerifyDraftApplicationSettings(Require);
                 report($"主题、候选布局、输入方案保存和重读通过 · {RimeLab.InputSchemes.Count} 种方案的词组与云端原键序对齐");
-                report("间接辅按整词或分段选词后的剩余音节提示单字形码 · 退出辅筛即隐藏 · 全拼和搜狗双拼辅筛保留拼音与声调");
+                report("分段选词后退格先删新补的声调或形码 · 间接辅按剩余音节提示单字形码 · 全拼和搜狗双拼辅筛保留拼音与声调");
                 await VerifyDraftLocalBackend(Require, condition => WaitUntil(condition));
                 report("已选文字只作上下文 · 全拼和双拼只纠正剩余音节，整词回传不挤占单字候选");
                 await VerifyDraftLocalLauncher(Require, condition => WaitUntil(condition));
@@ -1833,7 +1892,7 @@ public sealed partial class TypingWindow
             int count = draftCloudResponseCount, calls = 0;
             using var client = new System.Net.Http.HttpClient(new DraftCloudTestTransport((message, payload) =>
                 ++calls == 1 ? """{"choices":[{"message":{"content":"{\"replacement\":\"甲乙丙。\"}"}}]}""" :
-                    """{"choices":[{"message":{"content":"{\"replacement\":\"假乙丙。\"}"}}]}"""));
+                    """{"choices":[{"message":{"content":"{\"replacement\":\"假乙丙。\"}"}}]}""", delayed: true));
             var decoder = new TrialCloudDecoder(new Uri("https://example.invalid/chat/completions"), "fixture", "", client);
             try
             {
@@ -1846,7 +1905,7 @@ public sealed partial class TypingWindow
                     "单次改句二轮重选未正确统计响应");
                 Require(TryDraftShortcut(DefaultCloudUndoShortcut) && draft.Text == "甲乙丙。", "重选结果未能一步撤回");
                 var sentence = new TrialCloudRequest("甲乙丙。", new[] { "jia", "yi", "bing" }, "", "")
-                    { Automatic = true, SentenceMode = true };
+                    { Kind = TrialReviewKind.AutoSentence };
                 var local = new TrialCloudDecoder(new Uri("http://127.0.0.1/chat/completions"), "local", "", client);
                 await DecodeAndRecordDraftCloudAsync(local, "local", sentence, CancellationToken.None);
                 await DecodeAndRecordDraftCloudAsync(decoder, "fixture", sentence, CancellationToken.None);
@@ -2001,6 +2060,7 @@ public sealed partial class TypingWindow
                     SendDraftSmokeMessage(button.Handle, 0x0201, (IntPtr)1, PointAt(button.Width / 2));
                     SendDraftSmokeMessage(button.Handle, 0x0200, (IntPtr)1, PointAt(1 - moved.View.Left));
                     Require(window.draftTabDrag != null, "拖动标签未开始");
+                    Require(window.draftTabDrag.Cursor == button.Cursor, "拖动时应沿用标签的光标");
                     SendDraftSmokeMessage(window.draftTabDrag.Handle, 0x0202, IntPtr.Zero, PointAt(1));
                     Require(window.draftTabDrag == null && window.draftTabs[0] == moved &&
                         window.draftTabsFlow.Controls[0] == moved.View && moved.View.TabIndex == 0 &&
@@ -2033,6 +2093,25 @@ public sealed partial class TypingWindow
 
         void VerifyAutomaticDraftSave()
         {
+            DraftSaveSchedule schedule = default;
+            schedule.Edited(100);
+            schedule.Edited(1500);
+            Require(schedule.Remaining(3499, false) == 1 && schedule.Remaining(3500, false) == 0,
+                "停笔时间没有从最后一次编辑算起");
+            schedule.ClearPending();
+            schedule.Written(3500);
+            schedule.Edited(3700);
+            Require(schedule.Remaining(5700, false) == 2800 && schedule.Remaining(8500, false) == 0,
+                "连续短暂停笔绕过了两次定时写入的最短间隔");
+            schedule.ClearPending();
+            schedule.Written(8500);
+            for (long t = 8800; t < 23800; t += 500) schedule.Edited(t);
+            Require(schedule.Remaining(23799, false) == 1 && schedule.Remaining(23800, true) == 0,
+                "连续输入或滚动让保存超过了最长等待时间");
+            schedule.Retry(23800);
+            Require(schedule.Edited(24000) && schedule.Remaining(24000, false) == 2000,
+                "上次写入失败后，新修改仍需等待整个重试周期");
+
             string path = Path.Combine(Path.GetTempPath(), $"RAMREMPad-自动保存验收-{Guid.NewGuid():N}.md");
             const string original = "原文件";
             File.WriteAllText(path, original);
@@ -2042,13 +2121,15 @@ public sealed partial class TypingWindow
                 OpenDraftPath(path);
                 DraftTab tab = activeDraftTab;
                 DraftEditor.DocumentText = "有路径的未保存改动";
-                AutoSaveDraftFiles();
-                CheckpointDrafts();
-                Require(tab.Changed && File.ReadAllText(path) == original, "关闭自动保存后仍改写了原文件");
+                Require(draftSaveSchedule.Pending && draftSaveTimer.Enabled, "修改后没有安排保存");
+                ActivateDraftTab(previous);
+                Require(tab.Changed && File.ReadAllText(path) == original && File.Exists(tab.RecoveryFile) &&
+                    !draftSaveSchedule.Pending && !draftSaveTimer.Enabled, "关闭自动保存后切页没有仅更新恢复稿");
                 string recoveryFile = tab.RecoveryFile;
 
+                ActivateDraftTab(tab);
                 DraftAutoSaveEnabled = true;
-                AutoSaveDraftFiles();
+                SaveDraftsOnLeave();
                 Require(!tab.Changed && File.ReadAllText(path) == "有路径的未保存改动" && !File.Exists(recoveryFile),
                     "自动保存没有更新原文件、已保存状态或恢复记录");
                 Require(ConfirmCloseDraftDocument(), "写回成功后仍要求保存");
@@ -2056,14 +2137,13 @@ public sealed partial class TypingWindow
                 var time = new DateTime(2000, 1, 1, 0, 0, 0, DateTimeKind.Utc);
                 File.SetLastWriteTimeUtc(path, time);
                 DateTime cleanTime = File.GetLastWriteTimeUtc(path);
-                AutoSaveDraftFiles();
+                FlushScheduledDrafts();
                 Require(File.GetLastWriteTimeUtc(path) == cleanTime && previous.Path == null && previous.Changed,
                     "自动保存重复写入了已保存文件，或将未命名稿标为已保存");
 
                 DraftEditor.DocumentText = "仍在编辑的草稿";
                 File.WriteAllText(path, "其他程序改动");
-                AutoSaveDraftFiles();
-                CheckpointDrafts();
+                SaveDraftsOnLeave();
                 Require(tab.Changed && tab.AutoSaveIssue != null && File.ReadAllText(path) == "其他程序改动" &&
                     (draftRecoveryDirectory == null || File.Exists(tab.RecoveryFile)),
                     "自动保存覆盖外部改动，或没有保留待处理的草稿");
@@ -2260,6 +2340,48 @@ public sealed partial class TypingWindow
             {
                 draftCloudPreferences = previousPreferences;
                 File.Delete(path);
+            }
+        }
+
+        async Task VerifyReviewBeforeComposing()
+        {
+            foreach (bool replyFirst in new[] { false, true })
+            {
+                SeedHomophoneFixture();
+                if (!replyFirst) InsertCommit("下句");
+                string suggestion = replyFirst ? "甲丁乙戊丙己。" : "甲丁乙丙。";
+                int count = requests.Count;
+                Require(DraftEditor.SourceSelectionLength == 0 && PressDraftShortcut(Keys.F8) &&
+                    requests.Count == count + 1 && requests[^1].Request.Text == "甲乙丙。", "无选区改句未定位到前句");
+                var item = draft.Reviews.Single(r => r.Request != null && !r.Automatic);
+                bool VisibleHint(string text) => !draftChromePending && draftReviewMarkers.Any(marker =>
+                    marker.Visible && marker.Item == item && marker.Text == text &&
+                    (!popup.IsShowing || !marker.RectangleToScreen(marker.ClientRectangle)
+                        .IntersectsWith(RectangleToScreen(popup.VisibleBounds))));
+                bool SuggestionsVisible() => VisibleHint("＋丁") &&
+                    (!replyFirst || VisibleHint("＋戊") && VisibleHint("＋己"));
+                await WaitUntil(() => VisibleHint(DraftReviewMarker.WaitingText));
+                var pending = draftReviewMarkers.Single(m => m.Visible && m.Item == item);
+                Point anchor = DraftEditor.GetPositionFromSourceIndex(item.Start + 1);
+                Rectangle bounds = DraftEditor.RectangleToClient(pending.RectangleToScreen(pending.ClientRectangle));
+                Require(pending.Width > DraftPopupPixels(40) && bounds.Left <= anchor.X && bounds.Right >= anchor.X &&
+                    DraftEditor.SourceSelectionStart == draft.Text.Length, "无选区等待提示被挤到页边或挪动了光标");
+                if (replyFirst)
+                {
+                    requests[^1].Result.SetResult(suggestion);
+                    await WaitUntil(SuggestionsVisible);
+                }
+                foreach (char key in "wo") Require(DispatchEditorCharacter(key), "改句后无法开始组字");
+                await WaitUntil(() => popup.IsShowing && (replyFirst ? SuggestionsVisible() : VisibleHint(DraftReviewMarker.WaitingText)));
+                if (!replyFirst) requests[^1].Result.SetResult(suggestion);
+                await WaitUntil(SuggestionsVisible);
+                foreach (char key in "mf") Require(DispatchEditorCharacter(key), "有建议时无法继续组字");
+                await WaitUntil(() => popup.IsShowing && SuggestionsVisible());
+                var choices = CandidateEntries();
+                Require(PressDraftShortcut(DefaultCloudApplyShortcut) && draft.Text == suggestion + (replyFirst ? "" : "下句") &&
+                    lab.Input() == "womf" && choices.SequenceEqual(CandidateEntries()) &&
+                    DraftEditor.SourceSelectionStart == draft.Text.Length, "组字时确认前句干扰了当前候选或光标");
+                CancelComposition();
             }
         }
 
@@ -2540,6 +2662,8 @@ public sealed partial class TypingWindow
                     int lastScroll = scroll.Maximum - scroll.LargeChange + 1;
                     Require(scroll.Visible && lastScroll == DraftEditor.WritingScrollMaximum && lastScroll > 0,
                         "长文滚动条没有覆盖末尾留白");
+                    Require(scroll.PointToScreen(new Point(scroll.ClientSize.Width, 0)).X ==
+                        PointToScreen(new Point(ClientSize.Width, 0)).X, "正文滚动条未覆盖窗口右侧留白");
                     bool enabled = Enabled;
                     try
                     {
@@ -2706,8 +2830,9 @@ public sealed partial class TypingWindow
 
             static void SendScrollbarMouse(DraftScrollBar scrollbar, int message, int buttons, int y)
             {
-                // Use the outer edge of the track, outside the painted thumb.
-                SendDraftSmokeMessage(scrollbar.Handle, message, (IntPtr)buttons, (IntPtr)((y << 16) | 1));
+                // Exercise the last client pixel, beyond the painted thumb.
+                int x = scrollbar.ClientSize.Width - 1;
+                SendDraftSmokeMessage(scrollbar.Handle, message, (IntPtr)buttons, (IntPtr)((y << 16) | x));
             }
 
             async Task VerifyResizeAtWritingEnd()
@@ -2746,6 +2871,10 @@ public sealed partial class TypingWindow
                     await WaitUntil(() => !draftChromePending);
                     Require(draftScrollToEnd.Visible && draftScrollToEnd.Width > 0,
                         "最大化后末行仍在屏外，剩余不足一屏时到文末按钮消失");
+                    var scroll = draftChrome.EditorHost.Controls.OfType<DraftScrollBar>().Single();
+                    float trackX = scroll.PointToScreen(new Point(scroll.ClientSize.Width, 0)).X - scroll.TrackCenterFromRight;
+                    float jumpX = draftScrollToEnd.PointToScreen(Point.Empty).X + draftScrollToEnd.Width / 2f;
+                    Require(Math.Abs(trackX - jumpX) <= 1, "正文滚动条没有对齐到文末按钮");
                     bool enabled = Enabled;
                     try
                     {
@@ -2804,9 +2933,14 @@ public sealed partial class TypingWindow
             foreach (char key in keys) Require(DispatchEditorCharacter(key), "删词验收未能输入已学习词");
             Require(CurrentCandidate() == "待选框" && lab.LearnedPhraseSpans().Length == 1,
                 "未找到待删除的高亮用户词");
+            bool HasLearnedHint() => DraftReviewTerms.Find(lab, "代选框", [(0, "dai"), (1, "xuan"), (2, "kuang")])
+                ?.Contains(new TrialTermHint(0, "待选框")) == true;
+            bool liveTerms = lab.HasInputScheme(RimeLab.FullPinyinSchema);
+            Require(!liveTerms || HasLearnedHint() && lab.Input() == keys, "已学词未实时进入改句或干扰了组字");
             Require(PressDraftShortcut(Keys.Control | Keys.Delete) && lab.Input() == keys && draft.Text == note &&
                 lab.LearnedPhraseSpans().Length == 0 && draftNotice == "已清除当前候选的用户记录",
                 "Ctrl+Delete 未删除高亮用户词，或清空了拼音和正文");
+            Require(!liveTerms || !HasLearnedHint() && lab.Input() == keys, "删除的用户词仍在后续改句请求中");
 
             CancelComposition();
             const string builtinKeys = "nq";
@@ -2840,13 +2974,23 @@ public sealed partial class TypingWindow
 
         void VerifyDraftSentenceLearning()
         {
-            const string keys = "yiersjsiwulqqibajquiyiersj";
             CancelComposition();
-            foreach (char key in keys) Require(lab.Press(key), "长句学习验收输入失败");
-            string phrase = lab.Candidates().FirstOrDefault();
-            Require(phrase?.Length == 13 && !lab.PreviewCandidates(keys[..8], 160).Contains(phrase), "长句学习验收样例不干净");
-            Require(lab.Press(',') && lab.TakeCommit() == phrase + "，", "限制长句入库影响了原生上屏");
-            Require(!lab.PreviewCandidates(keys[..8], 160).Contains(phrase), "临时组出的长句仍然存进用户词库");
+            foreach (string keys in new[] { "yiersjsiwu", "iulevellgewd", "iulevellgebcko", "yiersjsiwulqqibajquiyiersj" })
+            {
+                foreach (char key in keys) Require(lab.Press(key), "长句学习验收输入失败");
+                string phrase = lab.Candidates().FirstOrDefault();
+                Require(phrase?.Length == keys.Length / 2 && !lab.PreviewCandidates(keys[..8], 160).Contains(phrase),
+                    "长句学习验收样例不干净");
+                bool space = keys.Length == 12;
+                Require(lab.Press(space ? ' ' : ',') && lab.TakeCommit() == phrase + (space ? "" : "，"),
+                    "限制长句入库影响了原生上屏");
+                Require(!lab.PreviewCandidates(keys[..8], 160).Contains(phrase), "短前缀出现了临时组句的补全");
+                foreach (char key in keys) Require(lab.Press(key), "长句学习复查输入失败");
+                // Check the native user record independently of the completion filter.
+                Require(!lab.TryDeleteUserCandidate(Array.IndexOf(lab.Candidates(), phrase), phrase),
+                    "临时组出的长句仍然存进用户词库");
+                CancelComposition();
+            }
         }
 
         void VerifyDraftModelWordLearning()
@@ -3092,15 +3236,62 @@ public sealed partial class TypingWindow
             DraftEditor.SetSourceSelection(draft.Text.Length, 0);
             TryDraftShortcut(Keys.Shift | Keys.Enter);
             TryDraftShortcut(Keys.Shift | Keys.Enter);
-            InsertCommit("仍同段");
-            Require(draft.Text == "首行\n\\\n仍同段" && draft.Paragraphs.Count == 1,
-                "连续 Shift+Enter 被误当成段落分隔符");
+            InsertCommit("后文");
+            Require(draft.Text == "首行\n\n后文" && draft.Paragraphs.Count == 2,
+                "连续 Shift+Enter 应只写入两个换行，正文和重开文件后的分段必须一致");
 
-            DraftEditor.DocumentText = "前段\n\n后段";
-            DraftEditor.SetSourceSelection(2, 0);
-            TryDraftShortcut(Keys.Shift | Keys.Enter);
-            Require(draft.Text == "前段\n\\\n\n后段" && draft.Paragraphs.Count == 2 &&
-                DraftEditor.SourceSelectionStart == 3, "在段尾添加段内换行时移动了既有分段");
+            foreach (string tail in new[] { "\n后文", "\n\n后文", "  \n\n后文", "\t\n", "" })
+            {
+                DraftEditor.DocumentText = "甲" + tail;
+                DraftEditor.SetSourceSelection(1, 0);
+                TryDraftShortcut(Keys.Shift | Keys.Enter);
+                Require(draft.Text == "甲\n" + tail && DraftEditor.SourceSelectionStart == 2,
+                    "段内换行多写了字符或跳过了新行");
+                InsertCommit("乙");
+                Require(draft.Text == "甲\n乙" + tail, "换行后输入改变了相邻内容");
+            }
+
+            foreach (var key in new[] { Keys.Enter, Keys.Shift | Keys.Enter })
+            {
+                DraftEditor.DocumentText = "甲\n\n乙";
+                DraftEditor.SetSourceSelection(1, 0);
+                TryDraftShortcut(key);
+                string before = key == Keys.Enter ? "甲\n\n" : "甲\n";
+                SendDraftSmokeMessage(editor.Handle, 0x0102, (IntPtr)'>', IntPtr.Zero);
+                Require(DraftEditor.SourceSelectionStart == before.Length + 1, "引用光标退到了标记前");
+                ToggleDraftView();
+                ToggleDraftView();
+                Require(DraftEditor.SourceSelectionStart == before.Length + 1, "切换视图后引用光标偏移");
+                InsertCommit("丙");
+                Require(draft.Text == before + ">丙\n\n乙", "首字写到了引用符前");
+                TryDraftShortcut(key);
+                InsertCommit("丁");
+                Require(draft.Text == before + ">丙\n> 丁\n\n乙", "引用没有自动续行");
+                TryDraftShortcut(Keys.Enter);
+                TryDraftShortcut(Keys.Enter);
+                InsertCommit("戊");
+                Require(draft.Text == before + ">丙\n> 丁\n\n戊\n\n乙", "空引用退出时改变了相邻段落");
+            }
+            foreach (string tail in new[] { "  \n\n乙", " 词", "\t末", "**词**", " **词**" })
+            {
+                DraftEditor.DocumentText = "甲\n" + tail;
+                DraftEditor.SetSourceSelection(2, 0);
+                SendDraftSmokeMessage(editor.Handle, 0x0102, (IntPtr)'>', IntPtr.Zero);
+                Require(DraftEditor.SourceSelectionStart == 3, "右侧已有空白或标记时光标退到了引用符前");
+                SendDraftSmokeMessage(editor.Handle, 0x0102, (IntPtr)' ', IntPtr.Zero);
+                ToggleDraftView();
+                ToggleDraftView();
+                foreach (char key in "wo ") DispatchEditorCharacter(key);
+                Require(draft.Text == "甲\n> 我" + tail, "引用内上屏破坏了标记或相邻内容");
+            }
+            DraftEditor.DocumentText = "甲\n>\\\n\n乙";
+            DraftEditor.SetSourceSelection(3, 0);
+            InsertCommit("丙");
+            Require(draft.Text == "甲\n>丙\\\n\n乙", "已有换行标记抢占了引用的输入位置");
+            DraftEditor.DocumentText = "甲 > 乙";
+            DraftEditor.SetSourceSelection(draft.Text.Length, 0);
+            TryDraftShortcut(Keys.Enter);
+            Require(draft.Text == "甲 > 乙\n\n", "行内大于号被续成了引用");
         }
 
         void VerifyDraftCopyLineBreaks()
@@ -3653,11 +3844,47 @@ public sealed partial class TypingWindow
             void Press(Keys key) => SendDraftSmokeMessage(DraftEditor.Handle, 0x0100, (IntPtr)key, IntPtr.Zero);
         }
 
+        void VerifyDraftDashInput()
+        {
+            const int CharMessage = 0x0102;
+            void TypeUnderscore() => SendDraftSmokeMessage(editor.Handle, CharMessage, (IntPtr)'_', IntPtr.Zero);
+
+            DraftEditor.DocumentText = "甲乙";
+            DraftEditor.SetSourceSelection(1, 0);
+            TypeUnderscore();
+            Require(draft.Text == "甲──乙" && DraftEditor.SourceSelectionStart == 3 && lab.Input().Length == 0,
+                "中文破折号未按小鹤方案写入正文 · " + draft.Text);
+            DraftEditor.Undo();
+            Require(draft.Text == "甲乙", "一次撤销未完整移除破折号");
+
+            DraftEditor.DocumentText = "";
+            foreach (char key in "wo") Require(DispatchEditorCharacter(key), "破折号前未进入组词");
+            string first = CandidateEntries()[0].Text;
+            TypeUnderscore();
+            Require(draft.Text == first + "──" && lab.Input().Length == 0, "破折号未与在编候选一起上屏");
+
+            foreach (string sample in new[] { "`ab`", "```\nab\n```", "$ab$", "[ab](url)" })
+            {
+                DraftEditor.DocumentText = sample;
+                int at = sample.IndexOf("ab", StringComparison.Ordinal) + 1;
+                DraftEditor.SetSourceSelection(at, 0);
+                TypeUnderscore();
+                Require(draft.Text == sample.Insert(at, "_"), "代码、公式或链接中的下划线未原样写入 · " + draft.Text);
+            }
+            // The rendered view hides the destination and moves the caret past the link.
+            ToggleDraftView();
+            DraftEditor.DocumentText = "[链接](ab)";
+            DraftEditor.SetSourceSelection(6, 0);
+            TypeUnderscore();
+            Require(draft.Text == "[链接](a_b)", "源码下划线被替换");
+            ToggleDraftView();
+        }
+
         void VerifyDraftEnglishInput()
         {
             const int KeyDownMessage = 0x0100, KeyUpMessage = 0x0101, CharMessage = 0x0102;
             const int ShiftDownState = 0x002A0001, ShiftUpState = unchecked((int)0xC02A0001);
-            const string english = "Hello, WORLD! 42";
+            const string english = "Hello, WORLD! 4_2";
             DraftEditor.DocumentText = "";
             SendDraftSmokeMessage(editor.Handle, KeyDownMessage, (IntPtr)Keys.ShiftKey, (IntPtr)ShiftDownState);
             TryDraftShortcut(Keys.Control | Keys.Shift | Keys.C);
@@ -3686,7 +3913,7 @@ public sealed partial class TypingWindow
         {
             const int KeyDownMessage = 0x0100, KeyUpMessage = 0x0101, CharMessage = 0x0102;
             const int CapsDownState = 0x003A0001, CapsUpState = unchecked((int)0xC03A0001);
-            const string literal = "ABCd, 42!";
+            const string literal = "ABCd, 4_2!";
             var previousKeys = new byte[256];
             Require(GetKeyboardState(previousKeys), "无法读取验收窗口的键盘状态");
             var keys = (byte[])previousKeys.Clone();

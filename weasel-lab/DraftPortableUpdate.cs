@@ -1,14 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text.Json;
 
 internal static class DraftPortableUpdate
 {
     private const string Launcher = "RAMREMPad.exe";
+    private const string InputLauncher = "RAMREM.exe";
     private const string Library = "RAMREMPad.dll";
     private const string Config = "RAMREMPad.runtimeconfig.json";
     private const string Input = "weasel-lab/input-data/";
@@ -47,6 +50,64 @@ internal static class DraftPortableUpdate
         return files;
     }
 
+    // Keep the ZIP compatible with the exact file list in v0.3 and v0.4.
+    // Read a staged DLL as data only, without loading it into the updater.
+    private static byte[] ReadInputLauncher(string library)
+    {
+        using var pe = new PEReader(File.OpenRead(library));
+        var metadata = pe.GetMetadataReader();
+        var directory = pe.PEHeaders.CorHeader.ResourcesDirectory;
+        foreach (var handle in metadata.ManifestResources)
+        {
+            var entry = metadata.GetManifestResource(handle);
+            if (!entry.Implementation.IsNil || metadata.GetString(entry.Name) != "RAMREMPad." + InputLauncher)
+                continue;
+            int offset = checked((int)entry.Offset);
+            if (offset > directory.Size - sizeof(int)) break;
+            var reader = pe.GetSectionData(directory.RelativeVirtualAddress).GetReader(offset, directory.Size - offset);
+            int length = reader.ReadInt32();
+            if (length <= 0 || length > 4 * 1024 * 1024 || length > reader.RemainingBytes) break;
+            return reader.ReadBytes(length);
+        }
+        throw new InvalidDataException("便携版缺少 RAMREM 启动程序。");
+    }
+
+    private static void CheckInputLauncher(string path)
+    {
+        CheckPath(path);
+        // Windows version APIs can return empty metadata beyond MAX_PATH.
+        string full = Path.GetFullPath(path);
+        if (full.Length >= 260 && !full.StartsWith(@"\\?\", StringComparison.Ordinal))
+            full = full.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + full[2..] : @"\\?\" + full;
+        var info = FileVersionInfo.GetVersionInfo(full);
+        if (info.OriginalFilename != InputLauncher || info.ProductName != "RAMREM" || info.InternalName != InputLauncher)
+            throw new IOException("目录中已有其他同名文件 RAMREM.exe，请换用空目录解压。");
+    }
+
+    internal static void EnsureInputLauncher(string root)
+    {
+        string target = Path.Combine(root, InputLauncher);
+        string library = Path.Combine(root, Library);
+        CheckPath(library);
+        CheckPath(target);
+        byte[] image = ReadInputLauncher(library);
+        bool exists = File.Exists(target);
+        if (exists)
+        {
+            if (new FileInfo(target).Length == image.Length && image.AsSpan().SequenceEqual(File.ReadAllBytes(target))) return;
+            CheckInputLauncher(target);
+        }
+        string temporary = Path.Combine(root, ".RAMREM-" + Guid.NewGuid().ToString("N") + ".tmp");
+        var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        try
+        {
+            using (output) output.Write(image);
+            CheckInputLauncher(temporary);
+            File.Move(temporary, target, overwrite: exists);
+        }
+        finally { File.Delete(temporary); }
+    }
+
     internal static void Install(string root, string archive, string work, Version version)
     {
         root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
@@ -78,6 +139,11 @@ internal static class DraftPortableUpdate
         try
         {
             Move(Path.Combine(root, Launcher), Path.Combine(backup, Launcher));
+            if (File.Exists(Path.Combine(root, InputLauncher)))
+            {
+                CheckInputLauncher(Path.Combine(root, InputLauncher));
+                Move(Path.Combine(root, InputLauncher), Path.Combine(backup, InputLauncher));
+            }
             foreach (string name in Payload)
             {
                 if (name == Launcher) continue;
@@ -85,6 +151,7 @@ internal static class DraftPortableUpdate
                 if (File.Exists(target)) Move(target, Path.Combine(backup, name));
                 Move(Path.Combine(incoming, name), target);
             }
+            Move(Path.Combine(incoming, InputLauncher), Path.Combine(root, InputLauncher));
             Move(Path.Combine(incoming, Launcher), Path.Combine(root, Launcher));
         }
         catch (Exception failure)
@@ -154,7 +221,8 @@ internal static class DraftPortableUpdate
         var assembly = AssemblyName.GetAssemblyName(Path.Combine(incoming, Library));
         if (assembly.Name != "RAMREMPad" || assembly.Version?.ToString(3) != version.ToString(3))
             throw new InvalidDataException("便携包中的程序版本与发布版本不一致。");
-        foreach (string name in new[] { Launcher, Rime })
+        EnsureInputLauncher(incoming);
+        foreach (string name in new[] { Launcher, InputLauncher, Rime })
         {
             using var executable = new PEReader(File.OpenRead(Path.Combine(incoming, name)));
             if (executable.PEHeaders.CoffHeader.Machine != Machine.Amd64)
@@ -173,6 +241,7 @@ internal static class DraftPortableUpdate
             Guid.NewGuid().ToString("N"))).FullName;
         string profile = Path.Combine(root, "ramrempad", ".local", "profile");
         string launcher = Path.Combine(root, Launcher);
+        string inputLauncher = Path.Combine(root, InputLauncher);
         string library = Path.Combine(root, Library);
         string engine = Path.Combine(root, Rime);
         string extra = Path.Combine(root, "extra.txt");
@@ -181,13 +250,13 @@ internal static class DraftPortableUpdate
         Version version = assembly.GetName().Version;
         Directory.CreateDirectory(profile);
         Directory.CreateDirectory(Path.GetDirectoryName(engine));
-        foreach (string path in new[] { launcher, library, engine, extra, keep }) File.WriteAllText(path, "before");
+        foreach (string path in new[] { launcher, inputLauncher, library, engine, extra, keep }) File.WriteAllText(path, "before");
         string archive = Path.Combine(root, "portable.zip");
         using (var zip = ZipFile.Open(archive, ZipArchiveMode.Create))
         {
             foreach (string name in Payload)
             {
-                if (name == Library || name == Launcher || name == Rime) zip.CreateEntryFromFile(assembly.Location, name);
+                if (name is Library or Launcher or Rime) zip.CreateEntryFromFile(assembly.Location, name);
                 else
                 {
                     using var output = zip.CreateEntry(name).Open();
@@ -199,6 +268,13 @@ internal static class DraftPortableUpdate
         try { Install(root, archive, Work(), new Version(version.Major + 1, 0, 0)); }
         catch (InvalidDataException) { rejected = true; }
         require(rejected && File.ReadAllText(launcher) == "before", "便携更新未拦截错误版本");
+        rejected = false;
+        try { Install(root, archive, Work(), version); }
+        catch (IOException) { rejected = true; }
+        require(rejected && File.ReadAllText(inputLauncher) == "before" && File.ReadAllText(launcher) == "before",
+            "便携更新覆盖了同名文件");
+        byte[] host = ReadInputLauncher(assembly.Location);
+        File.WriteAllBytes(inputLauncher, host);
         bool rolledBack = false;
         using (File.Open(engine, FileMode.Open, FileAccess.Read, FileShare.None))
         {
@@ -206,9 +282,10 @@ internal static class DraftPortableUpdate
             catch (IOException) { rolledBack = true; }
         }
         require(rolledBack && File.ReadAllText(launcher) == "before" && File.ReadAllText(library) == "before" &&
-            !File.Exists(Path.Combine(root, Config)),
+            host.AsSpan().SequenceEqual(File.ReadAllBytes(inputLauncher)) && !File.Exists(Path.Combine(root, Config)),
             "便携更新遇到文件占用时未还原原程序");
         Install(root, archive, Work(), version);
+        require(host.AsSpan().SequenceEqual(File.ReadAllBytes(inputLauncher)), "便携更新未同步输入程序");
         require(File.Exists(launcher) && AssemblyName.GetAssemblyName(library).Version == version &&
             File.ReadAllText(keep) == "before" && File.ReadAllText(extra) == "before", "便携更新改动了个人数据或未完成安装");
         using (var zip = ZipFile.Open(archive, ZipArchiveMode.Update))

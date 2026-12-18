@@ -5,6 +5,8 @@ using System.Runtime.InteropServices;
 
 public sealed partial class TrialDocumentEditor
 {
+    internal int ReviewAreaWidth => NativeTextClientWidth - previewMargin;
+
     internal Rectangle DraftReviewMarkerBounds(int start, int end, int firstVisible, int lastVisible,
         Size labelSize, int iconSize, int gap, IReadOnlyList<Rectangle> occupied)
     {
@@ -12,7 +14,7 @@ public sealed partial class TrialDocumentEditor
         if (start < 0 || end <= start || end > text.Length || start > lastVisible || end <= firstVisible)
             return Rectangle.Empty;
 
-        int railLeft = NativeTextClientWidth - previewMargin;
+        int railLeft = ReviewAreaWidth;
         int textRight = railLeft - EditorMargin(ZoomFactor);
         int lineHeight = (int)Math.Ceiling(Font.GetHeight(DeviceDpi) * ZoomFactor);
         int viewportHeight = ClientSize.Height;

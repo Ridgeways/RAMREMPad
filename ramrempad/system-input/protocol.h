@@ -1,0 +1,58 @@
+#pragma once
+#include <windows.h>
+#include <msctf.h>
+#include <cstdint>
+#include <new>
+#include <strsafe.h>
+
+namespace rrp {
+inline constexpr GUID service = {0x9c81e928,0x831d,0x4196,{0x87,0xc5,0x32,0xcd,0xa9,0x01,0xa9,0x27}};
+inline constexpr GUID profile = {0xd40d2b29,0xba9b,0x482c,{0x80,0xdc,0x6d,0x43,0x4f,0xaf,0x04,0xa5}};
+inline constexpr LANGID language = 0x0804;
+inline constexpr wchar_t name[] = L"RAMREM";
+inline constexpr wchar_t settings[] = L"Software\\RAMREMPad\\SystemInput";
+inline constexpr DWORD magic = 0x31505252;
+
+enum class Command : DWORD { Key = 1, Poll, Cancel, Toggle, Finish, Check, Settings };
+struct Packet {
+    DWORD signature = magic, sequence = 0;
+    Command command = Command::Key;
+    DWORD key = 0, modifiers = 0, tick = 0;
+    LONG x = 0, y = 0, width = 1, height = 18;
+    uint64_t window = 0, context = 0;
+};
+struct Response {
+    DWORD signature, sequence, flags, length;
+    wchar_t text[4096];
+    bool eaten() const { return (flags & 1) != 0; }
+    bool composing() const { return (flags & 2) != 0; }
+    bool english() const { return (flags & 4) != 0; }
+};
+static_assert(sizeof(Packet) == 56 && offsetof(Response, text) == 16 && sizeof(wchar_t) == 2);
+
+template<class T> class Ptr {
+    T *value = nullptr;
+public:
+    Ptr() = default;
+    Ptr(const Ptr&) = delete;
+    Ptr& operator=(const Ptr&) = delete;
+    ~Ptr() { reset(); }
+    void reset(T *v = nullptr) {
+        if (v) v->AddRef();
+        auto old = value;
+        value = v;
+        if (old) old->Release();
+    }
+    T* get() const { return value; }
+    T* operator->() const { return value; }
+    explicit operator bool() const { return value != nullptr; }
+    T** put() { reset(); return &value; }
+    bool query(IUnknown* obj) {
+        return obj && SUCCEEDED(obj->QueryInterface(__uuidof(T), reinterpret_cast<void**>(put()))) && value;
+    }
+    bool create(REFCLSID clsid) {
+        return SUCCEEDED(CoCreateInstance(clsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(T),
+                        reinterpret_cast<void**>(put()))) && value;
+    }
+};
+}

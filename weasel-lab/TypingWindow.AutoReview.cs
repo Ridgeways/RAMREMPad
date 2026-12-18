@@ -145,7 +145,8 @@ public sealed partial class TypingWindow
         if (sentence) InterruptAutoReviews(start, length, batchesOnly: true);
         var request = new TrialCloudRequest(text, readings.Select(entry => entry.Pinyin).ToArray(), before, after)
         {
-            Automatic = true, SentenceMode = sentence, ProtectedOffsets = locked, StableBeforeLength = stable,
+            Kind = sentence ? TrialReviewKind.AutoSentence : TrialReviewKind.AutoProofread,
+            ProtectedOffsets = locked, BeforeStart = start - before.Length, StableBeforeLength = stable,
             CodeOffsets = readings.Select(entry => entry.Offset).ToArray()
         };
         _ = SendAutoReviewAsync(activeDraftTab, start, text[..length], request);
@@ -227,13 +228,14 @@ public sealed partial class TypingWindow
         }
     }
 
-    private void ApplyAutoReply(DraftReply reply)
+    private void ApplyDraftProofreadReply(DraftReply reply)
     {
         var batch = reply.Review;
         draft.Reviews.Remove(batch);
         UpdateDraftCloudFooter();
         var options = batch.SentenceMode ? DraftSentenceOptions : DraftAutoOptions;
-        if (batch.Stale || !options.Enabled || batch.Start < 0 || batch.End > draft.Text.Length ||
+        if (batch.Stale || (batch.Automatic ? !options.Enabled : draftDecoder == null) ||
+            batch.Start < 0 || batch.End > draft.Text.Length ||
             draft.Text.Substring(batch.Start, batch.Length) != reply.Original ||
             draft.CodeBlocks.Any(block => block.Start < batch.End && block.End > batch.Start))
             return;
@@ -254,16 +256,17 @@ public sealed partial class TypingWindow
 
             int start = batch.Start + first, length = i - first;
             var codes = draft.CodesFor(start, length);
-            if (options.ProtectSelections && codes.Any(code => code.Locked || code.AutoProtected)) continue;
+            if ((batch.SelectionProofread || options.ProtectSelections) && codes.Any(code => code.Locked || code.AutoProtected)) continue;
             var item = new TrialDraftSession.Review
             {
-                Start = start, Length = length, Automatic = true,
+                Start = start, Length = length, Automatic = batch.Automatic,
                 SentenceMode = batch.SentenceMode, LocalReview = batch.LocalReview
             };
             var readings = reply.Readings.Where(pair => pair.Key >= first && pair.Key < i)
                 .ToDictionary(pair => pair.Key - first, pair => pair.Value);
             var word = new DraftReply(item, reply.Original[first..i], reply.Replacement[first..i], readings);
-            if (!TryDraftReplacement(word, out var nextCodes, out var highlights)) continue;
+            if (!TryDraftReplacement(word, out var nextCodes, out var highlights, out var verified) ||
+                verified != word.Replacement) continue;
             item.BeforeEdit = word.Original;
             item.BeforeEditCodes = codes.Select(code => code with { Start = code.Start - start }).ToArray();
             draft.Reviews.Add(item);

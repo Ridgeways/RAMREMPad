@@ -1,4 +1,7 @@
-local automatic_sentence_limit = 8
+-- Keep ordinary, single dictionary entries separate from arbitrary strings
+-- synthesized by the sentence translator or by joining selected segments.
+local automatic_sentence_limit = 4
+local dictionary_word_limit = 8
 
 local function without_learning(candidate)
     local copy = Candidate(candidate.type, candidate.start, candidate._end, candidate.text, candidate.comment)
@@ -19,16 +22,18 @@ local function limit_learning(context)
         local genuine = candidate and candidate:get_genuine()
         local phrase = genuine and genuine:to_phrase()
         local length = phrase and utf8.len(genuine.text)
-        if length and length > automatic_sentence_limit then
+        local lexical = genuine and (genuine.type == 'phrase' or genuine.type == 'user_phrase')
+        local blocked = length and length > (lexical and dictionary_word_limit or automatic_sentence_limit)
+        if blocked then
             segment.menu = without_learning(candidate)
             segment.selected_index = 0
-        elseif length and group_length + length > automatic_sentence_limit then
+        elseif length and group_length > 0 and group_length + length > automatic_sentence_limit then
             -- Close the previous learning group while keeping both short phrases.
             previous_segment.status = 'kConfirmed'
             group_length = 0
         end
 
-        if not length or length > automatic_sentence_limit or segment.status == 'kConfirmed' then
+        if not length or blocked or segment.status == 'kConfirmed' then
             group_length = 0
         else
             group_length = group_length + length
@@ -88,6 +93,33 @@ local function learned_word_mask(ctx, original)
     return position == #original + 1 and table.concat(parts) or ''
 end
 
+-- Queried only from the scratch full-pinyin session. A personal ranking
+-- of zero can be a component of a sentence, not a word the user committed.
+local function review_terms(ctx)
+    local segment = ctx.composition:back()
+    if not segment then return '' end
+    local terms = {}
+    for index = 0, 23 do
+        local candidate = segment:get_candidate_at(index)
+        if not candidate then break end
+        local word = candidate:get_genuine()
+        if word and word.type == 'user_phrase' and word.start == 0 then
+            local phrase = word:to_phrase()
+            local count = utf8.len(word.text)
+            if phrase and phrase.entry.commit_count > 0 and phrase.entry.remaining_code_length == 0
+                and count and count >= 2 and count <= 4 then
+                -- The apostrophe after a matched prefix belongs to the segment.
+                local keys = ctx.input:sub(1, word._end):gsub("'$", '')
+                local _, breaks = keys:gsub("'", '')
+                if breaks + 1 == count and (word._end == #ctx.input or ctx.input:sub(word._end, word._end) == "'") then
+                    terms[#terms + 1] = word.text
+                end
+            end
+        end
+    end
+    return table.concat(terms, '\n')
+end
+
 local function init(env)
     local context = env.engine.context
     env.learning_connection = context.commit_notifier:connect(limit_learning)
@@ -97,6 +129,8 @@ local function init(env)
             local pos = ctx.composition:toSegmentation():get_confirmed_position()
             ctx:set_property('ramrempad_confirmed_keys', tostring(pos))
             ctx:set_property('ramrempad_caret_pos', tostring(ctx.caret_pos))
+        elseif name == 'ramrempad_probe_review_terms' then
+            ctx:set_property('ramrempad_review_terms', review_terms(ctx))
         elseif name == 'ramrempad_probe_learned_words' then
             ctx:set_property('ramrempad_learned_word_mask', learned_word_mask(ctx, ctx:get_property(name)))
         elseif name == 'ramrempad_probe_candidate' then
@@ -124,6 +158,8 @@ end
 
 local function filter(input)
     for candidate in input:iter() do
+        -- Suppress old long personal completions without deleting any data.
+        -- Fully typed entries and system dictionary completions remain available.
         if candidate.type ~= 'completion' or (utf8.len(candidate.text) or 0) <= automatic_sentence_limit
             or not is_user_candidate(candidate:get_genuine()) then
             yield(candidate)

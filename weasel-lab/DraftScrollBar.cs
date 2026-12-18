@@ -41,6 +41,7 @@ internal class DraftScrollBar : ScrollBar
     private readonly Timer pageRepeat = new();
     private int dragOffset = -1;
     internal bool DraggingThumb => dragOffset >= 0 && Capture;
+    internal float TrackCenterFromRight { get; set; }
     private int pageDirection;
     private bool hovered;
 
@@ -127,8 +128,15 @@ internal class DraftScrollBar : ScrollBar
             float length = Horizontal ? bounds.Width : bounds.Height;
             if (length == 0) return;
             float stroke = Math.Min(width, length);
-            float radius = stroke / 2;
             float centerX = bounds.Left + bounds.Width / 2f;
+            if (!Horizontal && TrackCenterFromRight > 0)
+            {
+                // The whole width stays clickable. In a tight pane limit the stroke
+                // to the available pixels instead of shifting it away from the button.
+                centerX = Math.Max(bounds.Left, bounds.Right - TrackCenterFromRight);
+                stroke = Math.Min(stroke, 2 * (centerX - bounds.Left) + 1);
+            }
+            float radius = stroke / 2;
             float centerY = bounds.Top + bounds.Height / 2f;
             if (length < stroke + 1)
             {

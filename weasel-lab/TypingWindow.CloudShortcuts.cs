@@ -62,25 +62,36 @@ public sealed partial class TypingWindow
         return null;
     }
 
-    private (DraftShortcutButton Review, DraftShortcutButton Undo, DraftShortcutButton Apply) AddDraftCloudShortcutSettings(
-        Control page, Func<int, int> px, Action<string> feedback)
+    private (Control Surface, DraftShortcutButton Review, DraftShortcutButton Undo, DraftShortcutButton Apply)
+        CreateDraftCloudShortcutSettings(Func<int, int> px, Action<string> feedback)
     {
         var layout = new TableLayoutPanel
         {
             ColumnCount = 2, RowCount = 4, Dock = DockStyle.Top, AutoSize = true,
-            Padding = new Padding(px(14), px(12), px(14), px(10))
+            AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0, px(6), 0, 0),
+            Padding = new Padding(0, px(4), 0, 0)
         };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
-        page.Controls.Add(layout);
-        var review = AddShortcut("改句", draftCloudReviewShortcut, 0);
-        var apply = AddShortcut("应用建议", draftCloudApplyShortcut, 1);
-        var undo = AddShortcut("撤回改句", draftCloudUndoShortcut, 2);
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
+        layout.Paint += (_, e) =>
+        {
+            using var pen = new Pen(DraftPalette.Current.Border);
+            e.Graphics.DrawLine(pen, 0, 0, layout.Width, 0);
+        };
+        layout.Controls.Add(new Label
+        {
+            Text = "改句快捷键", ForeColor = TrialDocumentEditor.SecondaryInk, AutoSize = true,
+            Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 0, px(4))
+        }, 0, 0);
         var reset = new DraftSettingsButton
         {
-            Text = "恢复默认", VisualStyle = DraftSettingsButtonStyle.Subtle,
-            Size = new Size(px(94), px(32)), Margin = new Padding(0, px(8), 0, 0), Anchor = AnchorStyles.Left
+            Text = "恢复默认", AccessibleName = "恢复默认改句快捷键", VisualStyle = DraftSettingsButtonStyle.Subtle,
+            Size = new Size(px(82), px(26)), Margin = new Padding(0, 0, 0, px(4)), Anchor = AnchorStyles.Right
         };
+        layout.Controls.Add(reset, 1, 0);
+        var review = AddShortcut("改句", draftCloudReviewShortcut, 1);
+        var apply = AddShortcut("应用建议", draftCloudApplyShortcut, 2);
+        var undo = AddShortcut("撤回改句", draftCloudUndoShortcut, 3);
         reset.Click += (_, _) =>
         {
             review.SetShortcut(DefaultCloudReviewShortcut);
@@ -88,19 +99,19 @@ public sealed partial class TypingWindow
             undo.SetShortcut(DefaultCloudUndoShortcut);
             feedback("");
         };
-        layout.Controls.Add(reset, 0, 3);
-        return (review, undo, apply);
+        return (layout, review, undo, apply);
 
         DraftShortcutButton AddShortcut(string label, Keys keys, int row)
         {
+            var margin = row == layout.RowCount - 1 ? Padding.Empty : new Padding(0, 0, 0, px(5));
             layout.Controls.Add(new Label
             {
-                Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Margin = Padding.Empty
+                Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Margin = margin
             }, 0, row);
             var button = new DraftShortcutButton(keys, feedback)
             {
                 AccessibleName = label + "快捷键", VisualStyle = DraftSettingsButtonStyle.Outline,
-                Dock = DockStyle.Top, Height = px(34), Margin = new Padding(0, 0, 0, px(6)), UseMnemonic = false
+                Dock = DockStyle.Top, Height = px(27), Margin = margin, UseMnemonic = false
             };
             layout.Controls.Add(button, 1, row);
             return button;

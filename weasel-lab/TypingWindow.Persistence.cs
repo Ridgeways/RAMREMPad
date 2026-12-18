@@ -10,6 +10,7 @@ using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -36,11 +37,15 @@ public sealed partial class TypingWindow
     private sealed record DraftCloudPreferences(string Endpoint, string Model, bool? Enabled = null,
         string ProtectedKey = null, bool UseEnvironmentKey = true, string ReasoningEffort = null,
         int ContextBefore = 600, int ContextAfter = 600, string ReasoningProvider = null, LocalServiceLaunch Launcher = null,
-        AutoReviewOptions AutoReview = null, bool IndependentSwitches = false, AutoReviewOptions SentenceReview = null);
+        AutoReviewOptions AutoReview = null, bool IndependentSwitches = false, AutoReviewOptions SentenceReview = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? WholeSyllables = null);
     private sealed record DraftModelFields(string Endpoint, string Model, string Key, bool RememberKey, bool ClearKey, string ReviewKeySource,
         string ReasoningProvider, string ReasoningEffort, string Before, string After);
 
     private const int DraftCloudContextMaximum = 12000;
+    private const int MinimumWholeSyllables = 8, MaximumWholeSyllables = 48, DefaultWholeSyllables = 16;
+    private int DraftWholeSyllables => draftCandidatePreferences.WholeSyllables is int count &&
+        count is >= MinimumWholeSyllables and <= MaximumWholeSyllables ? count : DefaultWholeSyllables;
     private const int LocalRoute = 1, SharedRoute = 2, IndependentRoute = 3;
 
     private const string DraftFileFilter = "Markdown 文档|*.md;*.markdown|纯文本文件|*.txt";
@@ -82,7 +87,14 @@ public sealed partial class TypingWindow
             FormClosing += (_, e) =>
             {
                 if (!e.Cancel && !updateCloseApproved && e.CloseReason == CloseReason.UserClosing)
-                    e.Cancel = !ConfirmCloseDraftTabs();
+                {
+                    // Walking the tabs for close confirmation must not write a
+                    // document the user has just chosen to discard.
+                    draftFileDialogDepth++;
+                    try { e.Cancel = !ConfirmCloseDraftTabs(); }
+                    finally { draftFileDialogDepth--; }
+                    if (!e.Cancel) draftSaveReady = false;
+                }
             };
         RefreshDraftFileTitle();
         LoadDraftPreferences();
@@ -225,6 +237,9 @@ public sealed partial class TypingWindow
             }
 
             bool recoveryCleared = SaveDraftContents(tab, path, text, authorizedTarget);
+            if (recoveryCleared && draftSaveSchedule.Pending && !draftTabs.Exists(other =>
+                other != tab && (other.RecoveryFile != null || other.Session.Text != other.SavedText)))
+                ClearScheduledDraftSave();
             SetDraftStatus(recoveryCleared ? "已保存" : "已保存，无法清理草稿恢复记录");
             return true;
         }
@@ -249,6 +264,7 @@ public sealed partial class TypingWindow
     {
         byte[] written = EncodeDraftText(text, tab.Encoding, tab.NewLine);
         WriteDraftAtomically(path, written, authorizedTarget);
+        draftSaveSchedule.Written(Environment.TickCount64);
         tab.Path = path;
         tab.SavedText = text;
         tab.Digest = SHA256.HashData(written);
@@ -260,9 +276,11 @@ public sealed partial class TypingWindow
         return recoveryCleared;
     }
 
-    private void AutoSaveDraftFiles()
+    private bool AutoSaveDraftFiles()
     {
-        if (!DraftAutoSaveEnabled || draftFileDialogDepth != 0 || showingDraftSettings) return;
+        if (!DraftAutoSaveEnabled) return true;
+        if (draftFileDialogDepth != 0 || showingDraftSettings) return false;
+        bool saved = true;
         foreach (DraftTab tab in draftTabs)
         {
             string text = tab.Session.Text;
@@ -283,9 +301,11 @@ public sealed partial class TypingWindow
             }
             catch (Exception error) when (IsFileError(error))
             {
+                saved = false;
                 SetDraftAutoSaveIssue(tab, "自动保存失败，可按 Ctrl+S 重试");
             }
         }
+        return saved;
     }
 
     private void SetDraftAutoSaveIssue(DraftTab tab, string issue)
@@ -765,6 +785,7 @@ public sealed partial class TypingWindow
             item.Automatic == automatic && (!automatic || item.SentenceMode == sentenceMode);
         foreach (DraftTab tab in draftTabs)
         {
+            if (!automatic) StopDraftProofread(tab);
             if (automatic) (sentenceMode ? tab.Session.SentenceQueue : tab.Session.AutoQueue).Clear();
             foreach (var review in tab.Session.Reviews.Where(Matches).ToArray())
             {
@@ -808,7 +829,8 @@ public sealed partial class TypingWindow
         Color secondary = highContrast ? SystemColors.WindowText : palette.SecondaryInk;
         Color rule = highContrast ? SystemColors.WindowText : palette.Rule;
         using var dialog = CreateDraftToolDialog("模型设置",
-            new Size(Math.Min(Px(590), available.Width - Px(28)), Math.Min(Px(421), available.Height - Px(42))), ink, paper);
+            new Size(Math.Min(Px(590), available.Width - Px(28)), Math.Min(Px(421), available.Height - Px(42))), ink, paper,
+            minimum: new Size(Px(550), Px(286)));
         using var headingFont = new Font(Font, FontStyle.Bold);
         using var detailFont = new Font(Font.FontFamily, Font.Size * 0.9f, FontStyle.Regular, Font.Unit);
         var content = new TableLayoutPanel
@@ -870,8 +892,11 @@ public sealed partial class TypingWindow
 
         void FitModelDialog()
         {
+            if (dialog.UserResized) return;
             int natural = activeAuto == null ? Px(421) : Math.Max(Px(274),
                 activeAuto.Page.GetPreferredSize(new Size(dialog.DisplayRectangle.Width, 0)).Height + Px(118));
+            if (candidate)
+                natural = Math.Max(natural, connectionPage.GetPreferredSize(new Size(dialog.DisplayRectangle.Width, 0)).Height + Px(118));
             int height = Math.Min(natural, available.Height - Px(42)) + dialog.Padding.Vertical;
             if (dialog.ClientSize.Height == height) return;
             dialog.ClientSize = new Size(dialog.ClientSize.Width, height);
@@ -918,6 +943,11 @@ public sealed partial class TypingWindow
         bool updatingLauncher = false;
         var (launchOptions, manageLauncher, editLauncher) = LaunchControls("本地预测");
         FullRow(connectionPage, launchOptions, 6);
+        string savedWholeSyllables = DraftWholeSyllables.ToString(CultureInfo.InvariantCulture);
+        var wholeSyllables = NewTextBox("整句生成上限", savedWholeSyllables, $"{MinimumWholeSyllables}–{MaximumWholeSyllables}");
+        Row(connectionPage, 7, wholeSyllables.AccessibleName, CompactField(InputSurface(wholeSyllables, "字"), 40));
+        foreach (Control control in connectionPage.Controls)
+            if (connectionPage.GetRow(control) == 7) control.Margin = new Padding(0, Px(9), 0, 0);
         (FlowLayoutPanel Panel, DraftModelSwitch Toggle, DraftSettingsButton Edit) LaunchControls(string purpose)
         {
             var panel = new FlowLayoutPanel
@@ -1047,6 +1077,7 @@ public sealed partial class TypingWindow
             settingsRevision++;
             feedback.Text = "";
         }
+        wholeSyllables.TextChanged += AutoConnectionChanged;
         manageLauncher.CheckedChanged += (_, _) =>
         {
             if (updatingLauncher) return;
@@ -1490,16 +1521,35 @@ public sealed partial class TypingWindow
                     (manualChanged && autoOptions.Model?.ShareConnection != false);
                 bool sentenceChanged = sentenceOptions != DraftSentenceOptions || newSentenceKey != draftSentenceKey || requestAuto && requestSentence ||
                     (manualChanged && sentenceOptions.Model?.ShareConnection != false);
-                if (candidateFields != savedCandidateFields || launcherChanged || (requestedCandidate && enableAfterSave))
-                    ValidateChanges(true, candidateFields);
+                bool candidateChanged = candidateFields != savedCandidateFields || launcherChanged || requestedCandidate && enableAfterSave;
+                if (candidateChanged) ValidateChanges(true, candidateFields);
                 if (manualChanged || autoChanged || sentenceChanged)
                     ValidateChanges(false, reviewFields);
+                if (!candidateChanged && wholeSyllables.Text != savedWholeSyllables)
+                {
+                    // Changing the per-request limit must not restart a running local service.
+                    int limit;
+                    try { limit = ReadWholeSyllables(); }
+                    catch (InvalidOperationException)
+                    {
+                        SelectPurpose(true);
+                        wholeSyllables.Focus();
+                        throw;
+                    }
+                    var next = draftCandidatePreferences with { WholeSyllables = limit };
+                    SaveDraftModelPreferences(draftCandidatePrefsPath, next);
+                    draftCandidatePreferences = next;
+                    savedWholeSyllables = wholeSyllables.Text;
+                    foreach (var window in OtherDraftWindows)
+                        window.draftCandidatePreferences = window.draftCandidatePreferences with { WholeSyllables = limit };
+                }
                 foreach (var change in changes)
                 {
                     SaveDraftModelPreferences(PathFor(change.Candidate), change.Preferences);
                     if (change.Candidate)
                     {
                         savedCandidateFields = candidateFields;
+                        savedWholeSyllables = wholeSyllables.Text;
                         draftCandidatePreferences = change.Preferences;
                         draftCandidateKey = change.Key;
                         draftCandidateKeyUnavailable = false;
@@ -1651,6 +1701,8 @@ public sealed partial class TypingWindow
         {
             var fields = candidate ? candidateFields : reviewFields;
             current = PreferencesFor(candidate);
+            foreach (Control control in connectionPage.Controls)
+                if (connectionPage.GetRow(control) == 7) control.Visible = candidate;
             candidatePurpose.Selected = candidate;
             reviewPurpose.Selected = !candidate;
             reuseReviewConnection.Visible = candidate && DraftUsesLocalReviewEndpoint &&
@@ -1735,7 +1787,8 @@ public sealed partial class TypingWindow
         LocalServiceLaunch EditDraftLauncher(Form owner, LocalServiceLaunch previous, string address, bool enabled)
         {
             using var editor = CreateDraftToolDialog("本地服务启动设置",
-                new Size(Math.Min(Px(555), available.Width - Px(24)), Math.Min(Px(260), available.Height - Px(38))), ink, paper);
+                new Size(Math.Min(Px(555), available.Width - Px(24)), Math.Min(Px(260), available.Height - Px(38))), ink, paper,
+                minimum: new Size(Px(410), Px(240)));
             var layout = new TableLayoutPanel
             {
                 ColumnCount = 1, RowCount = 3, Dock = DockStyle.Fill, Margin = Padding.Empty
@@ -1777,7 +1830,9 @@ public sealed partial class TypingWindow
             var message = Caption("", detailFont, ink);
             message.Dock = DockStyle.Top;
             message.Margin = new Padding(Px(24), 0, Px(24), Px(6));
-            message.MaximumSize = new Size(Math.Max(1, editor.ClientSize.Width - message.Margin.Horizontal), 0);
+            void FitMessage() => message.MaximumSize = new Size(Math.Max(1, editor.DisplayRectangle.Width - message.Margin.Horizontal), 0);
+            FitMessage();
+            editor.ClientSizeChanged += (_, _) => FitMessage();
             message.Visible = false;
             layout.Controls.Add(message, 0, 1);
             var actions = new FlowLayoutPanel
@@ -1862,7 +1917,8 @@ public sealed partial class TypingWindow
                 ReasoningEffort: fields.ReasoningEffort,
                 ContextBefore: ReadContextLength(fields.Before, before.AccessibleName),
                 ContextAfter: ReadContextLength(fields.After, after.AccessibleName),
-                ReasoningProvider: fields.ReasoningProvider)), sessionKey);
+                ReasoningProvider: fields.ReasoningProvider,
+                WholeSyllables: forCandidate ? ReadWholeSyllables() : null)), sessionKey);
         }
 
         bool CanUseReviewKey(string address, string source) => source != null && DraftUsesLocalReviewEndpoint &&
@@ -1905,6 +1961,13 @@ public sealed partial class TypingWindow
         }
 
         TextBox ContextLength(string label, int value) => NewTextBox(label, value.ToString(CultureInfo.InvariantCulture), "0");
+
+        int ReadWholeSyllables()
+        {
+            if (int.TryParse(wholeSyllables.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int count) &&
+                count is >= MinimumWholeSyllables and <= MaximumWholeSyllables) return count;
+            throw new InvalidOperationException($"整句生成上限为 {MinimumWholeSyllables} 到 {MaximumWholeSyllables} 字，请输入整数。");
+        }
 
         int ReadContextLength(string input, string label)
         {
@@ -2057,6 +2120,8 @@ public sealed partial class TypingWindow
             LoadDraftCloudSettings();
             require(draftDecoder != null && draftCloudKey == key &&
                 !File.ReadAllText(fixturePath).Contains(key, StringComparison.Ordinal), "密钥保护或加载失败");
+            require(!File.ReadAllText(fixturePath).Contains(nameof(DraftCloudPreferences.WholeSyllables), StringComparison.Ordinal),
+                "手动改句设置写入了本地预测的音节上限");
 
             using var ticket = new System.Threading.CancellationTokenSource();
             pending.Request = ticket;
@@ -2152,6 +2217,15 @@ public sealed partial class TypingWindow
             require(draftCandidatePreferences is { Endpoint: localEndpoint, Model: fixtureModel } &&
                 draftCandidateDecoder != null && draftCandidateKey == fixtureKey && draftCloudPreferences == savedReview &&
                 !File.ReadAllText(path).Contains(fixtureKey, StringComparison.Ordinal), "本地连接未独立保存，或密钥保护失效");
+            require(DraftWholeSyllables == 16, "旧版本地预测设置未沿用 16 音节");
+            foreach (int limit in new[] { 8, 24, 48, 7, 49 })
+            {
+                SaveDraftModelPreferences(path, candidateConnection with { WholeSyllables = limit });
+                LoadDraftCandidateSettings();
+                require(DraftWholeSyllables == (limit is >= 8 and <= 48 ? limit : 16) &&
+                    draftCandidateDecoder != null && draftCandidateKey == fixtureKey && draftCloudPreferences == savedReview,
+                    "本地整句生成上限回读或越界回退失败");
+            }
 
             SaveDraftModelPreferences(path, candidateConnection with { Endpoint = remoteEndpoint, ProtectedKey = null });
             LoadDraftCandidateSettings();
@@ -2186,7 +2260,7 @@ public sealed partial class TypingWindow
         Require(early.Stable > 0 && early.Text[..early.Stable] == later.Text[..later.Stable], "自动校对前缀无法复用");
         var request = new TrialCloudRequest("甲乙丙。", new[] { "jia", "yi", "bing" }, later.Text, "后文")
         {
-            Automatic = true, StableBeforeLength = later.Stable, ProtectedOffsets = new[] { 2 }, CodeOffsets = new[] { 0, 1, 2 }
+            Kind = TrialReviewKind.AutoProofread, StableBeforeLength = later.Stable, ProtectedOffsets = new[] { 2 }, CodeOffsets = new[] { 0, 1, 2 }
         };
         using var client = new HttpClient(new DraftCloudTestTransport((message, payload) =>
         {
@@ -2254,6 +2328,7 @@ public sealed partial class TypingWindow
         var sample = new TrialCloudRequest("甲乙丙。", new[] { "jia", "yi", "bing" }, "前文，", "后文。");
         VerifyDraftCloudTransport(sample, require);
         VerifyManualReselection(require);
+        VerifyReviewRequests(require);
         using var claudeTransport = new HttpClient(new DraftCloudTestTransport((request, body) =>
         {
             require(request.RequestUri.AbsoluteUri == claudeUrl && request.Headers.Authorization == null &&
@@ -2309,7 +2384,12 @@ public sealed partial class TypingWindow
         Check(1, alternative);
         Check(1, "实例？");
         Check(1, "示，例。"); // Only trailing delimiters may be ignored.
-        Check(1, null);
+        Check(2, null, alternative);
+        Check(2, "   ", alternative);
+        Check(2, null, null);
+        Check(2, "□□。", alternative);
+        Check(2, "。", alternative);
+        Check(1, null, canReconsider: () => false);
         Check(1, null, automatic: true);
         Check(1, original, cancel: true);
         Check(1, original, canReconsider: () => false);
@@ -2319,7 +2399,7 @@ public sealed partial class TypingWindow
         {
             var sample = new TrialCloudRequest(original, new[] { "shi", "li4" }, "前文，", "后文。")
             {
-                Automatic = automatic, CanReconsider = canReconsider,
+                Kind = automatic ? TrialReviewKind.AutoProofread : TrialReviewKind.ManualClause, CanReconsider = canReconsider,
                 SelectionHints = automatic ? null : new[] { new TrialCloudSelectionHint(0, 1, "number") }
             };
             int calls = 0;
@@ -2333,11 +2413,18 @@ public sealed partial class TypingWindow
                 if (calls == 1) firstInstructions = instructions;
                 else require(instructions.Contains("必须") && instructions.Contains("另一"),
                     "二轮指令没有要求在有合法替代时必须给出另一种选词");
-                require(count == (claude ? 3 : 4) && (calls == 1 || firstInstructions != instructions) &&
+                require(count == (claude ? 3 : 4) && firstInstructions == instructions &&
                     messages[count - 3].GetRawText().Contains("前文") && messages[count - 2].GetRawText().Contains("后文"),
-                    "重选没有更新指令、重复发送了系统消息或丢失了上下文");
+                    "重选改变了系统指令、重复发送了系统消息或丢失了上下文");
                 using var target = JsonDocument.Parse(messages[count - 1].GetProperty("content").GetString());
                 var data = target.RootElement;
+                require(calls == 1 ? !data.TryGetProperty("retry", out _) :
+                    data.GetProperty("retry").GetString() == (first switch
+                    {
+                        null or "。" or "   " => "empty",
+                        "□□。" => "unfilled",
+                        _ => "unchanged"
+                    }), "重选原因没有随当前目标单独发送");
                 require(data.GetProperty("text").GetString() == (automatic || calls == 2 ? original : "□□。") &&
                     (automatic || calls == 2 || !body.GetRawText().Contains(original)) &&
                     data.GetProperty("pinyin")[0].GetString() == "shi" && data.GetProperty("pinyin")[1].GetString() == "li4" &&
@@ -2419,13 +2506,14 @@ public sealed partial class TypingWindow
     }
 
     private sealed class DraftCloudTestTransport(Func<HttpRequestMessage, JsonElement, string> respond,
-        HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler
+        HttpStatusCode status = HttpStatusCode.OK, bool delayed = false) : HttpMessageHandler
     {
         internal DraftCloudTestTransport(Action<HttpRequestMessage, JsonElement> verify, string response,
             HttpStatusCode status = HttpStatusCode.OK) : this((request, body) => { verify(request, body); return response; }, status) { }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (delayed) await Task.Delay(10, cancellationToken).ConfigureAwait(false);
             string body = await request.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             using var json = JsonDocument.Parse(body);
             string response = respond(request, json.RootElement);

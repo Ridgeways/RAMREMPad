@@ -14,21 +14,44 @@ using System.Windows.Forms;
 
 internal static class RAMREMPadProgram
 {
+    private static bool reloadInput;
+    // A save notification must never be treated as a request to open a window.
+    private const string InputChanged = "\0input-changed";
     [STAThread]
     private static int Main(string[] args)
     {
-        bool smoke = args.Length > 0 && args[0] == "--smoke";
+        bool smoke = args.Length > 0 && args[0] is "--smoke" or "--input-smoke" or "--engine-smoke";
+        bool resident = string.Equals(Environment.ProcessPath, EngineChannel.Host, StringComparison.OrdinalIgnoreCase);
         try
         {
             if (!OperatingSystem.IsWindows() || !Environment.Is64BitProcess)
                 throw new InvalidOperationException("RAMREMPad 需要 64 位 Windows。");
+            if (resident)
+            {
+                if (smoke) return RunIsolatedSmoke(args);
+                if (args.Length > 1 || args.Length == 1 && args[0] is not ("--engine" or "--input-host")) return 1;
+                if (!SystemInputHost.Configured && (args.Length == 0 || args[0] != "--engine")) return 0;
+                int resultCode = Run(false, null, inputHost: true);
+                if (resultCode == 0 && reloadInput) SystemInputHost.RestartForShapeTable();
+                return resultCode;
+            }
             if (args.Length == 4 && args[0] == "--apply-update")
                 return DraftUpdate.Apply(args);
             if (smoke) return RunIsolatedSmoke(args);
-            if (args.Length > 1 || (args.Length == 1 && args[0].StartsWith("--", StringComparison.Ordinal)))
+            // Accept a login entry created by older versions without opening a document.
+            if (args.Length == 1 && args[0] == "--input-host")
+            {
+                SystemInputHost.RestartForShapeTable();
+                return 0;
+            }
+            if (args.Length > 1)
                 throw new ArgumentException("请直接启动 RAMREMPad，或提供一个本地 Markdown 或纯文本文件。");
 
-            string initialPath = args.Length == 0 ? null : Path.GetFullPath(args[0]);
+            string initialPath = args.Length == 0 ? null : args[0] switch
+            {
+                string arg when !arg.StartsWith("--", StringComparison.Ordinal) => Path.GetFullPath(arg),
+                _ => throw new ArgumentException("未知启动选项。")
+            };
             DraftUpdate.CleanupAfterRestart();
             int result = Run(false, initialPath);
             if (result == 0) DraftUpdate.StartPending();
@@ -36,7 +59,7 @@ internal static class RAMREMPadProgram
         }
         catch (Exception error)
         {
-            if (smoke) Console.Error.WriteLine(error);
+            if (smoke || resident) Console.Error.WriteLine(error);
             else MessageBox.Show(error.Message, "RAMREMPad", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
@@ -88,11 +111,13 @@ internal static class RAMREMPadProgram
         {
             var actual = new StringBuilder(128);
             const int objectName = 2;
-            if (args.Length != 2 || !Guid.TryParseExact(args[1], "N", out _) ||
+            bool worker = args[0] == "--engine-smoke";
+            if (args.Length != (worker ? 3 : 2) || !Guid.TryParseExact(args[1], "N", out _) ||
+                worker && args[2] != "smoke-" + args[1] ||
                 !GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), objectName, actual,
                     actual.Capacity * sizeof(char), out _) || actual.ToString() != prefix + args[1])
                 throw new InvalidOperationException("自检桌面验证失败。");
-            return Run(true, null);
+            return Run(true, null, args[0] == "--input-smoke", worker, args[1]);
         }
         string id = Guid.NewGuid().ToString("N");
         const uint readObjects = 1, createWindow = 2, createMenu = 4, enumerate = 64, writeObjects = 128;
@@ -104,7 +129,7 @@ internal static class RAMREMPadProgram
             string exe = Environment.ProcessPath;
             string host = Path.GetFileName(exe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase)
                 ? $" \"{typeof(RAMREMPadProgram).Assembly.Location}\"" : "";
-            var command = new StringBuilder($"\"{exe}\"{host} --smoke {id}");
+            var command = new StringBuilder($"\"{exe}\"{host} {args[0]} {id}");
             var info = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>(), Desktop = prefix + id, Flags = 1 };
             if (!CreateProcess(exe, command, IntPtr.Zero, IntPtr.Zero, false, 0x08000000,
                 IntPtr.Zero, null, ref info, out var child)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -120,7 +145,7 @@ internal static class RAMREMPadProgram
         finally { CloseDesktop(desktop); }
     }
 
-    private static int Run(bool smoke, string initialPath)
+    private static int Run(bool smoke, string initialPath, bool inputSmoke = false, bool inputHost = false, string desktop = null)
     {
         string executableDirectory = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
         bool portable = Directory.Exists(Path.Combine(executableDirectory, "weasel-lab", "input-data"));
@@ -145,7 +170,7 @@ internal static class RAMREMPadProgram
             throw new InvalidOperationException("缺少 RAMREMPad 的输入资源。请完整解压发布包。若从源码构建，请运行 ramrempad/Prepare-Input.ps1。");
 
         string local = Path.Combine(app, ".local");
-        string profile = Path.Combine(local, smoke ? "smoke-" + Guid.NewGuid().ToString("N") : "profile");
+        string profile = Path.Combine(local, smoke ? "smoke-" + desktop : "profile");
         string user = Path.Combine(profile, "user");
         string inputBuild = Path.Combine(user, "build");
         string logs = Path.Combine(profile, "logs");
@@ -157,21 +182,56 @@ internal static class RAMREMPadProgram
         try
         {
             string openPipe = "RAMREMPad.Open." + Convert.ToHexString(SHA256.HashData(Encoding.Unicode.GetBytes(lockPath.ToUpperInvariant())));
-            using FileStream lease = LockProfile(lockPath, openPipe, initialPath);
+            string instance = inputHost ? lockPath : Path.Combine(profile, "editor.lock");
+            CheckRegularPath(instance);
+            using FileStream lease = LockProfile(instance, openPipe, initialPath, inputHost);
             if (lease == null) return 0;
-            PrepareUserProfile(originalProfile, user);
-            CopyFile(toneProcessor, Path.Combine(user, "lua", "xiaohe_tone.lua"));
-            CopyFile(inlineAuxiliary, Path.Combine(user, "lua", "xiaohe_inline_aux.lua"));
-            CopyFile(phoneticProcessor, Path.Combine(user, "lua", "ramrempad_pinyin.lua"));
-            CopyFile(learningPolicy, Path.Combine(user, "lua", "ramrempad_learning.lua"));
-            if (!smoke) Directory.CreateDirectory(logs);
+            if (portable && !inputHost) DraftPortableUpdate.EnsureInputLauncher(executableDirectory);
             Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
             Application.EnableVisualStyles();
-
-            RimeLab OpenEngine() => new RimeLab(rime, shared, user, inputBuild, smoke ? "" : logs, false, staged,
-                RAMREMPadInputAssets.Prepare(user, inputBuild, CheckRegularPath));
-            string smokeLog = Path.Combine(local, "smoke.log");
+            var ui = new WindowsFormsSynchronizationContext();
+            SynchronizationContext.SetSynchronizationContext(ui);
+            RimeLab OpenEngine()
+            {
+                PrepareUserProfile(originalProfile, user);
+                CopyFile(toneProcessor, Path.Combine(user, "lua", "xiaohe_tone.lua"));
+                CopyFile(inlineAuxiliary, Path.Combine(user, "lua", "xiaohe_inline_aux.lua"));
+                CopyFile(phoneticProcessor, Path.Combine(user, "lua", "ramrempad_pinyin.lua"));
+                CopyFile(learningPolicy, Path.Combine(user, "lua", "ramrempad_learning.lua"));
+                if (!smoke) Directory.CreateDirectory(logs);
+                return new RimeLab(rime, shared, user, inputBuild, smoke ? "" : logs, false, staged,
+                    RAMREMPadInputAssets.Prepare(user, inputBuild, CheckRegularPath));
+            }
+            (FileStream, RimeLab) OpenLocal()
+            {
+                // A disabled host may still be releasing its last editor connection.
+                var owner = LockProfile(lockPath, openPipe, null, true);
+                for (int attempt = 0; owner == null && attempt < 20; attempt++)
+                {
+                    Thread.Sleep(50);
+                    owner = LockProfile(lockPath, openPipe, null, true);
+                }
+                if (owner == null) throw new InvalidOperationException("个人词库已由另一份 RAMREM 打开。");
+                try { return (owner, OpenEngine()); }
+                catch { owner.Dispose(); throw; }
+            }
+            string launcher = inputHost ? EngineChannel.Host : EngineChannel.Editor;
+            using var appIcon = File.Exists(launcher) ? Icon.ExtractAssociatedIcon(launcher) : null;
+            if (inputHost)
+            {
+                using var owner = OpenEngine();
+                using var resident = new ResidentInput(owner, profile, smoke, !smoke && SystemInputHost.Configured,
+                    () =>
+                    {
+                        if (smoke) return;
+                        _ = Task.Run(() => TryForwardOpenRequest(openPipe, InputChanged));
+                    });
+                Application.Run(resident);
+                reloadInput = resident.Reload;
+                return 0;
+            }
+            string smokeLog = Path.Combine(local, inputSmoke ? "system-input-smoke.log" : "smoke.log");
             if (smoke)
             {
                 CheckRegularPath(smokeLog);
@@ -180,37 +240,86 @@ internal static class RAMREMPadProgram
                 try { TypingWindow.VerifyPrivateShapeTable(initial, report.WriteLine); }
                 catch (Exception error) { report.WriteLine(error); throw; }
             }
-            using var engine = OpenEngine();
-            string launcher = Path.Combine(AppContext.BaseDirectory, "RAMREMPad.exe");
-            using var appIcon = File.Exists(launcher) ? Icon.ExtractAssociatedIcon(launcher) : null;
-            using var windows = new EditorWindows(engine, profile, appIcon, smoke);
+            if (inputSmoke)
+            {
+                using var report = new StreamWriter(smokeLog, append: true) { AutoFlush = true };
+                using var transition = new EditorEngine(profile, OpenLocal, false, desktop);
+                try { transition.VerifyTransition(report.WriteLine); }
+                catch (Exception error) { report.WriteLine(error); throw; }
+            }
+            using var link = new EditorEngine(profile, OpenLocal, smoke || SystemInputHost.Configured, desktop);
+            var engine = link.Root;
+            using var windows = new EditorWindows(engine, profile, appIcon, smoke, link);
+            if (inputSmoke)
+            {
+                using var report = new StreamWriter(smokeLog, append: true) { AutoFlush = true };
+                using var testSystem = windows.CreateSystemHost();
+                var editor = windows.Create();
+                bool passed = false;
+                editor.Shown += async (_, _) =>
+                {
+                    try
+                    {
+                        await TypingWindow.SystemComposition.VerifyAsync(engine, profile, editor, link, report.WriteLine);
+                        await windows.VerifySystemLifecycle(editor, testSystem);
+                        report.WriteLine("关闭编辑器窗口、后台词频输入、重新打开再关闭通过");
+                        await link.VerifyResident(report.WriteLine);
+                        passed = true;
+                    }
+                    catch (Exception error) { report.WriteLine(error); }
+                    finally
+                    {
+                        if (!editor.IsDisposed) editor.Close();
+                        windows.ExitThread();
+                    }
+                };
+                Application.Run(windows);
+                return passed ? 0 : 1;
+            }
             if (smoke) return Smoke(windows, local, smokeLog);
             using var stopForwarding = new CancellationTokenSource();
-            windows.Create().Shown += (_, _) =>
-            {
-                // Post to the UI thread, which outlives any individual editor window.
-                var ui = SynchronizationContext.Current;
-                _ = ListenForOpenRequests(openPipe, path =>
-                    ui.Post(_ => windows.Open(path), null), stopForwarding.Token);
-                if (initialPath != null) windows.Open(initialPath);
-            };
+            using var system = windows.CreateSystemHost();
+            var first = windows.Create();
+            if (initialPath != null) first.Shown += (_, _) => windows.Open(initialPath);
+            _ = ListenForOpenRequests(openPipe, path =>
+                ui.Post(_ => windows.Open(path), null), stopForwarding.Token);
             try { Application.Run(windows); }
             finally { stopForwarding.Cancel(); }
             return 0;
         }
         finally
         {
-            if (smoke) RemoveSmokeProfile(local, profile);
+            if (smoke && !inputHost) RemoveSmokeProfile(local, profile);
         }
     }
 
-    private sealed class EditorWindows(RimeLab engine, string profile, Icon icon, bool smoke) : ApplicationContext
+    private sealed class EditorWindows(RimeLab engine, string profile, Icon icon, bool smoke, EditorEngine link) : ApplicationContext
     {
         private readonly List<TypingWindow> editors = new();
         private TypingWindow active;
+        internal SystemInputHost CreateSystemHost() => new(engine, profile, () => active,
+            null, smoke, smoke ? null : link);
+
+        internal async Task VerifySystemLifecycle(TypingWindow initial, SystemInputHost system)
+        {
+            if (!smoke) throw new InvalidOperationException("请在隔离桌面验收。");
+            if (!system.Running) throw new InvalidOperationException(system.StartupError ?? "输入法开关没有启动后台。");
+            initial.Close();
+            await Task.Yield();
+            if (!initial.IsDisposed || editors.Count != 0 || active != null) throw new InvalidOperationException("编辑器未关闭。");
+            await system.VerifyBackgroundInput();
+            Open(null);
+            await Task.Delay(80);
+            if (active == null || active.IsDisposed || editors.Count != 1 || active.HasDraftLocalModelService)
+                throw new InvalidOperationException("后台实例未能重新打开编辑器。");
+            active.Close();
+            await Task.Yield();
+            await system.VerifyBackgroundInput();
+        }
 
         internal TypingWindow Create(TypingWindow source = null)
         {
+            if (!smoke && editors.Count == 0) DraftMarkdownAssociation.MigrateLegacyName();
             var session = engine.CreateSession();
             TypingWindow window = null;
             try
@@ -227,11 +336,21 @@ internal static class RAMREMPadProgram
                 window.InitializeDraftPersistence(profile, confirmClose: !smoke, restoreDrafts: source == null);
                 window.UseOptionalDraftModel();
                 if (source != null) window.PlaceNewDraftWindow(source);
-                window.Activated += (_, _) => active = window;
-                window.FormClosed += (_, _) =>
+                window.Activated += (_, _) =>
+                {
+                    active = window;
+                    SystemInputHost.Current?.EditorChanged();
+                };
+                window.FormClosed += (_, close) =>
                 {
                     editors.Remove(window);
                     if (active == window) active = editors.Count == 0 ? null : editors[^1];
+                    if (SystemInputHost.Current is { Running: true } system)
+                    {
+                        system.EditorChanged();
+                        if (smoke && editors.Count == 0 && close.CloseReason == CloseReason.UserClosing) return;
+                    }
+                    if (!smoke && editors.Count == 0 && window.ClosingForUpdate) link.PrepareUpdate();
                     if (editors.Count == 0) ExitThread();
                 };
                 window.Disposed += (_, _) => session.Dispose();
@@ -252,18 +371,25 @@ internal static class RAMREMPadProgram
 
         internal void Open(string path)
         {
-            if (active == null) return;
-            if (path == null) Create(active);
+            if (path == InputChanged)
+            {
+                if (!smoke && link.Running && !SystemInputHost.Configured)
+                    SystemInputHost.Current?.Stop();
+                foreach (var window in editors.ToArray()) _ = window.RefreshSystemInputAsync();
+                return;
+            }
+            if (path == null) { Create(active); return; }
+            if (active == null) Create().Shown += (_, _) => active.OpenDraftPath(path);
             else active.OpenDraftPath(path);
         }
     }
 
-    private static FileStream LockProfile(string lockPath, string openPipe, string initialPath)
+    private static FileStream LockProfile(string lockPath, string openPipe, string initialPath, bool background)
     {
         try { return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
         {
-            if (TryForwardOpenRequest(openPipe, initialPath)) return null;
+            if (background || TryForwardOpenRequest(openPipe, initialPath)) return null;
             throw new InvalidOperationException("无法联系已打开的 RAMREMPad，请稍后重试。", error);
         }
     }
@@ -299,6 +425,7 @@ internal static class RAMREMPadProgram
                 if (length < 2 || (length & 1) != 0 || !pipe.IsMessageComplete) continue;
                 string path = Encoding.Unicode.GetString(message, 0, length);
                 if (path == "\0") publish(null);
+                else if (path == InputChanged) publish(path);
                 else if (path.IndexOf('\0') < 0 && Path.IsPathFullyQualified(path)) publish(path);
             }
             catch (OperationCanceledException) { }
@@ -362,6 +489,8 @@ internal static class RAMREMPadProgram
     private static int Smoke(EditorWindows windows, string local, string logPath)
     {
         using var report = new StreamWriter(logPath, append: true) { AutoFlush = true };
+        if (!SystemInputHost.HasSetup) throw new InvalidDataException("当前程序缺少内置系统输入组件。");
+        report.WriteLine("同一份 RAMREMPad.dll 内含 Windows 输入组件，默认不启动输入后台");
         using (var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
         {
             string name = "RAMREMPad.Open.Smoke." + Guid.NewGuid().ToString("N");

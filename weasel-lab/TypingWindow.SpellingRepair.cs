@@ -34,6 +34,9 @@ internal sealed record TrialSpellingRepair(
     // Only replace the contiguous part covered by the verified keystrokes.
     internal string Insert(string source, string answer)
     {
+        // Some models echo the fixed Latin prefix along with the repaired word.
+        if (Start == Offset && Start > 0 && char.IsAsciiLetterUpper(source[Start - 1]) &&
+            answer is { Length: > 0 } && answer[0] == source[Start - 1]) answer = answer[1..];
         if (string.IsNullOrEmpty(answer) || answer.Length > Keys.Length + 2) return null;
         int count = answer.EnumerateRunes().Count();
         if (Math.Abs(2 * count - Keys.Length) > 2 || !answer.EnumerateRunes().All(r => HanText.IsHan(r.Value))) return null;
@@ -88,6 +91,30 @@ internal sealed record TrialSpellingRepair(
 
 public sealed partial class TypingWindow
 {
+    private string MixedXiaoheCandidate(string keys)
+    {
+        if (keys.Length > 65 || keys.Length % 2 == 0 || DraftEditor.SourceSelectionLength != 0 ||
+            lab.GetOption("ascii_mode") || lab.GetOption("transcription") || !lab.CaretAtEnd()) return null;
+        string raw = keys[1..];
+        if (DraftSpellingRepair.ExactSuffix(raw) != raw) return null;
+        int caret = DraftEditor.SourceSelectionStart;
+        if (JoinedToSpelling(caret - 1, -1) || JoinedToSpelling(caret, 1) ||
+            DraftEditor.ProtectFromSpellingRepair(caret)) return null;
+        string candidate = lab.PreviewMixedXiaohe(keys);
+        return candidate != null && HanText.TryHanOffsets(candidate[1..], raw.Length / 2, out _) ? candidate : null;
+    }
+
+    // Inspect the whole source, even if a selection cuts through a URL,
+    // email address, filename or identifier.
+    private bool JoinedToSpelling(int i, int outward)
+    {
+        if (i < 0 || i >= draft.Text.Length) return false;
+        char c = draft.Text[i];
+        if (c == '.') return i + outward >= 0 && i + outward < draft.Text.Length &&
+            char.IsAsciiLetterOrDigit(draft.Text[i + outward]);
+        return char.IsAsciiLetterOrDigit(c) || "_-/\\@:#?&=%+`$".Contains(c);
+    }
+
     private TrialSpellingRepair FindDraftSpellingRepair(int start, string body, TrialDraftSession.Code[] codes,
         List<(int Offset, string Pinyin)> readings = null)
     {
@@ -102,23 +129,38 @@ public sealed partial class TypingWindow
             int length = index - first;
             if (length is < 2 or > 64) continue;
             int position = start + first;
-            if (Joined(position - 1) || Joined(start + index)) continue;
+            bool literal = position > 0 && char.IsAsciiLetterUpper(draft.Text[position - 1]);
+            if (JoinedToSpelling(position - (literal ? 2 : 1), -1) || JoinedToSpelling(start + index, 1)) continue;
             var code = codes.FirstOrDefault(c => c.RawLetters && c.Start == position && c.Length == length);
             string raw = body[first..index];
-            bool selected = length == body.Length && DraftEditor.SourceSelectionLength == length;
-            if (code != null)
+            bool selected = DraftEditor.SourceSelectionLength == body.Length &&
+                (length == body.Length || literal && first == 1 && index == body.Length);
+            if (code != null ? code.Scheme != RimeLab.XiaoheSchema || code.Keys != raw :
+                !DraftUsesXiaohe || fallback != null) continue;
+            if (literal)
             {
-                if (code.Scheme != RimeLab.XiaoheSchema || code.Keys != raw ||
-                    !selected && code.ConvertedPrefixLength == 0 && !DraftSpellingRepair.LooksLikeKeys(raw, true)) continue;
+                // A capitalized English word can also have a recorded lowercase
+                // suffix. Require an actual mixed Rime word, not just a capital.
+                if (code == null && !selected && !DraftSpellingRepair.LooksLikeKeys(raw, false) &&
+                    (raw.Length < 4 || DraftSpellingRepair.ExactSuffix(raw) != raw)) continue;
+                string head = lab.PreviewMixedXiaohe(draft.Text.Substring(position - 1, length + 1), prefixOnly: true);
+                if (head == null || !HanText.TryHanOffsets(head[1..], 1, out _)) continue;
             }
-            else if (!DraftUsesXiaohe || fallback != null || !selected && !DraftSpellingRepair.LooksLikeKeys(raw, false)) continue;
+            else if (!selected && (code == null || code.ConvertedPrefixLength == 0))
+            {
+                if (!DraftSpellingRepair.LooksLikeKeys(raw, code != null)) continue;
+                // English words and abbreviations can consist entirely of
+                // valid pairs. Respect the dictionary unless explicitly selected.
+                string firstWord = lab.PreviewCandidates(raw, 1, RimeLab.XiaoheSchema).FirstOrDefault();
+                if (string.Equals(firstWord, raw, StringComparison.OrdinalIgnoreCase)) continue;
+            }
             if (DraftEditor.ProtectFromSpellingRepair(position)) continue;
             // A wrong key may already have been consumed by Rime. Reopen up to
             // eight immediately preceding plain syllables from this same commit.
             // Without that history, use at most four unambiguous reverse readings.
             string preceding = "";
             int from = first;
-            if (code != null)
+            if (!literal && code != null)
             {
                 while (from > 0 && preceding.Length < 16)
                 {
@@ -130,7 +172,7 @@ public sealed partial class TypingWindow
                     from = prior.Start - start;
                 }
             }
-            else if (readings != null)
+            else if (!literal && readings != null)
             {
                 foreach (var (offset, reading) in readings.AsEnumerable().Reverse())
                 {
@@ -148,16 +190,24 @@ public sealed partial class TypingWindow
             fallback = repair;
         }
         return fallback;
+    }
 
-        // Check the full source even if the user's selection cuts through a URL,
-        // email address, filename or identifier.
-        bool Joined(int i)
+    // A clause and a later selection inside it may target exactly the same
+    // raw letters. Keep only the latest validated answer for that span.
+    private void RetireRepeatedSpellingChange(TrialDraftSession.Review current)
+    {
+        if (current.ProposalChanges is not [var change] || change.Length == 0) return;
+        int position = current.Start + change.Offset;
+        foreach (var old in draft.Reviews.Where(r => r != current && r.Start <= position &&
+            r.End >= position + change.Length && CanApplyDraftProposal(r)).ToArray())
         {
-            if (i < 0 || i >= draft.Text.Length) return false;
-            char c = draft.Text[i];
-            if (c == '.') return i > 0 && i + 1 < draft.Text.Length &&
-                char.IsAsciiLetterOrDigit(draft.Text[i - 1]) && char.IsAsciiLetterOrDigit(draft.Text[i + 1]);
-            return char.IsAsciiLetterOrDigit(c) || "_-/\\@:#?&=%+`$".Contains(c);
+            foreach (var edit in old.ProposalChanges)
+            {
+                if (old.Start + edit.Offset != position || edit.Length != change.Length) continue;
+                old.ResolveChange(edit, false, out _);
+                if (old.Proposal == null && old.BeforeEdit == null) draft.Reviews.Remove(old);
+                break;
+            }
         }
     }
 
@@ -183,7 +233,16 @@ public sealed partial class TypingWindow
             string text = data.GetProperty("text").GetString();
             int offset = repair.GetProperty("offset").GetInt32();
             string raw = text.Substring(offset, repair.GetProperty("length").GetInt32());
-            Require((raw is keys or extra or even) && !text.Contains(prefix) && data.GetProperty("pinyin").GetArrayLength() == offset &&
+            if (raw is "pjksjm" or "pjksj")
+            {
+                Require((text == "C" + raw || text == raw) && repair.GetProperty("keys").GetString() == raw &&
+                    offset == text.Length - raw.Length && repair.GetProperty("start").GetInt32() == offset &&
+                    data.GetProperty("pinyin").GetArrayLength() == 0 && data.GetProperty("pinyin_offsets").GetArrayLength() == 0 &&
+                    repair.GetProperty("candidates").EnumerateArray().Any(line => raw == "pjksjm" ?
+                        line.GetString() == "pan kong jian" : line.GetString().Contains("jian")),
+                    "纯字母改句必须保留大写前缀并只解码后面的双拼");
+            }
+            else Require((raw is keys or extra or even) && !text.Contains(prefix) && data.GetProperty("pinyin").GetArrayLength() == offset &&
                 messages[0].GetProperty("content").GetString().Contains("小鹤双拼") &&
                 repair.GetProperty("candidates").EnumerateArray().Any(line => line.GetString().Contains("fang")) &&
                 repair.GetProperty("paths").GetProperty("runs").GetArrayLength() > 0,
@@ -277,6 +336,73 @@ public sealed partial class TypingWindow
             Require((await tail.WithLocalSuffixAsync(lab, local, CancellationToken.None)).SuffixHint == "一个更合理的方式",
                 "本地模型未能独立试读末尾合法音节");
 
+            const string mixedKeys = "Cpjksjm";
+            DraftEditor.DocumentText = "";
+            foreach (char key in "Cpj") Require(DispatchEditorCharacter(key), "大写字母混输中断");
+            Require(CurrentCandidate() == "C盘" && correction == null, "替换了现有的原生混输候选");
+            foreach (char key in "ksjm") Require(DispatchEditorCharacter(key), "混输追加双拼中断");
+            Require(lab.Input() == mixedKeys && CurrentCandidate() == "C盘空间" &&
+                CandidateEntries().First().Text == "C盘空间" && popup.IsShowing, "混输空候选没有在本地补齐");
+            Require(DispatchEditorCharacter(' ') && draft.Text == "C盘空间" && lab.Input().Length == 0 && calls == 6 &&
+                draft.CodesFor(0, 4).Select(c => (c.Start, c.Keys)).SequenceEqual(new[] { (1, "pj"), (2, "ks"), (3, "jm") }),
+                "混输空格上屏、字母保留或汉字键序对齐错误");
+
+            DraftEditor.DocumentText = "";
+            foreach (char key in "Dpjksjm") Require(DispatchEditorCharacter(key), "第二个混输词输入中断");
+            Require(CurrentCandidate() == "D盘空间" && DispatchEditorCharacter(',') && draft.Text == "D盘空间，" &&
+                lab.Input().Length == 0 && calls == 6, "混输标点上屏丢失前缀或标点");
+
+            DraftEditor.DocumentText = "";
+            foreach (char key in "Cloud") Require(DispatchEditorCharacter(key), "混输英文输入中断");
+            Require(CurrentCandidate() == "Cloud" && correction == null && DispatchEditorCharacter(' ') &&
+                draft.Text == "Cloud" && FindDraftSpellingRepair(0, draft.Text, draft.CodesFor(0, 5)) == null,
+                "混输前缀误改了完整英文单词");
+
+            DraftEditor.DocumentText = "之前。";
+            DraftEditor.SetSourceSelection(3, 0);
+            foreach (char key in mixedKeys) Require(DispatchEditorCharacter(key), "大写前缀原码输入中断");
+            Require(TryDraftShortcut(Keys.Enter) && draft.Text == "之前。" + mixedKeys &&
+                draft.CodesFor(3, 7).Single() is { Start: 4, RawLetters: true, Keys: "pjksjm" }, "Enter 没有保留混输原码");
+            output = "盘空间";
+            TryDraftShortcut(Keys.F8);
+            await wait(() => draft.Reviews.All(item => item.Request == null));
+            Require(calls == 7 && NextDraftProposal()?.ProposalChanges.Single() ==
+                new TrialDraftSession.ProposalChange(1, 6, output) && draft.Text == "之前。" + mixedKeys &&
+                TryDraftShortcut(Keys.F9) && draft.Text == "之前。C盘空间" &&
+                TryDraftShortcut(DefaultCloudUndoShortcut) && draft.Text == "之前。" + mixedKeys,
+                "无汉字的混输未发出 F8 请求，或确认、撤回改变了前缀");
+
+            DraftEditor.DocumentText = "";
+            DraftEditor.DocumentText = "前句。" + mixedKeys;
+            DraftEditor.SetSourceSelection(draft.Text.Length, 0);
+            output = "C盘空间";
+            TryDraftShortcut(Keys.F8);
+            await wait(() => draft.Reviews.All(item => item.Request == null));
+            Require(calls == 8 && NextDraftProposal()?.Proposal == "C盘空间", "重开后的混输选错句或重复了字母");
+            DraftEditor.SetSourceSelection(4, 6);
+            output = "盘空间";
+            TryDraftShortcut(Keys.F8);
+            await wait(() => draft.Reviews.All(item => item.Request == null));
+            Require(calls == 9 && OrderedDraftProposals().Count() == 1 && NextDraftProposal()?.Proposal == output,
+                $"单选混输后缀未更新建议 · {calls} · {string.Join(" / ", OrderedDraftProposals().Select(p => p.Proposal))}");
+            Require(TryDraftShortcut(Keys.F9) && draft.Text == "前句。C盘空间", "单选混输后缀没有保留范围外的大写字母");
+
+            DraftEditor.DocumentText = "pjksjm";
+            DraftEditor.SetSourceSelection(6, 0);
+            TryDraftShortcut(Keys.F8);
+            await wait(() => draft.Reviews.All(item => item.Request == null));
+            Require(calls == 10 && NextDraftProposal()?.Proposal == output, "独立短双拼串无法重选");
+
+            DraftEditor.DocumentText = "";
+            foreach (char key in "Cpjksj") Require(DispatchEditorCharacter(key), "混输漏键输入中断");
+            Require(CurrentCandidate() != "C盘空间" && DispatchEditorCharacter(' ') && draft.Text == "Cpjksj",
+                "不完整的混输没有保留空格原码上屏");
+            TryDraftShortcut(Keys.F8);
+            await wait(() => draft.Reviews.All(item => item.Request == null));
+            Require(calls == 11 && NextDraftProposal()?.Proposal == "C盘空间" && TryDraftShortcut(Keys.F9) &&
+                draft.Text == "C盘空间" && TryDraftShortcut(DefaultCloudUndoShortcut) && draft.Text == "Cpjksj",
+                "空格上屏的漏键混输没有保留前缀或无法确认和撤回");
+
             DraftEditor.DocumentText = "中文data";
             DraftEditor.SetSourceSelection(6, 0);
             draft.RecordCommit(2, "data", "data", TrialDraftSession.Selection.None, "data");
@@ -284,6 +410,8 @@ public sealed partial class TypingWindow
                 "普通英文原样上屏占用了中文改句");
             foreach (string source in new[] { "hello world application algorithm", "使用microcontroller进行测试。", "https://example.org/" + keys,
                 keys + "@example.org", "file_" + keys, "`示例 " + keys + " 代码`", "$x + " + keys + " $",
+                "Windows Android Python Cloud Data Hello", "测试http或者sync。", "CPU", "file_Cpjksjm", "fooCpjksjm", "XMLpjksjm",
+                "Cpjksjm.exe", "https://host/Cpjksjm", "Cpjksjm@example.org", "$x + Cpjksjm $", "`Cpjksjm`",
                 "```txt\n" + keys + "\n```", "[示例](https://site.test/" + keys + ")" })
             {
                 DraftEditor.DocumentText = source;

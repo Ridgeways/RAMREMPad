@@ -19,7 +19,18 @@ public sealed partial class TypingWindow
     private string draftPreferencesPath;
     private Timer draftLayoutSaveTimer;
     private bool showingDraftSettings;
-    private bool DraftAutoSaveEnabled { get; set; } = true;
+    private bool draftAutoSaveEnabled = true;
+    private bool DraftAutoSaveEnabled
+    {
+        get => draftAutoSaveEnabled;
+        set
+        {
+            if (value == draftAutoSaveEnabled) return;
+            draftAutoSaveEnabled = value;
+            if (value && draftTabs.Exists(tab => tab.Path != null && tab.Session.Text != tab.SavedText))
+                QueueDraftSave();
+        }
+    }
     private bool DraftReopenFiles { get; set; } = true;
     private bool DraftCheckUpdates { get; set; } = true;
     private bool DraftUsesXiaohe => lab.CurrentInputScheme == RimeLab.XiaoheSchema;
@@ -64,7 +75,7 @@ public sealed partial class TypingWindow
         draftChrome.NavigationFraction = preferences.NavigationFraction;
     }
 
-    private void SaveDraftPreferences(DraftPreferences preferences, byte[] shapeTableChange = null)
+    private Keys ValidateDraftPreferences(DraftPreferences preferences, byte[] shapeTableChange)
     {
         if (preferences.Theme != null && !preferences.Theme.TryGetColors(out _, out _, out _))
             throw new InvalidOperationException("请选择有效的主题颜色。");
@@ -74,11 +85,18 @@ public sealed partial class TypingWindow
             throw new InvalidOperationException(shortcutError);
         bool hasShapeTable = lab.HasShapeTable || (shapeTableChange?.Length ?? lab.ShapeTableCount) > 0;
         ValidateDraftInputOptions(preferences.InputOptions, hasShapeTable);
+        if ((lab.CurrentInputScheme != preferences.InputScheme || DraftInputOptionsChanged(preferences.InputOptions, preferences.InputScheme)) &&
+            lab.Input().Length > 0)
+            throw new InvalidOperationException("请先完成当前输入，再修改输入设置。");
+        return applyShortcut;
+    }
+
+    private void SaveDraftPreferences(DraftPreferences preferences, byte[] shapeTableChange = null)
+    {
+        Keys applyShortcut = ValidateDraftPreferences(preferences, shapeTableChange);
         string previousScheme = lab.CurrentInputScheme;
         bool schemeChanged = previousScheme != preferences.InputScheme;
         bool inputChanged = DraftInputOptionsChanged(preferences.InputOptions, preferences.InputScheme);
-        if ((schemeChanged || inputChanged) && lab.Input().Length > 0)
-            throw new InvalidOperationException("请先完成当前输入，再修改输入设置。");
         if (schemeChanged)
         {
             if (!lab.SelectInputScheme(preferences.InputScheme))
@@ -111,6 +129,7 @@ public sealed partial class TypingWindow
         ApplyDraftPreferences(preferences.VerticalCandidates, schemeChanged || inputChanged);
         ApplyDraftTheme(preferences.Theme ?? DraftThemeSettings.Default);
         foreach (var window in OtherDraftWindows) window.LoadDraftPreferences(includeLayout: false);
+        SystemInputHost.Current?.SettingsChanged();
     }
 
     private void WriteDraftPreferences(DraftPreferences preferences, byte[] shapeTableChange = null)
@@ -351,6 +370,21 @@ public sealed partial class TypingWindow
             AccessibleName = "设置分类";
         }
 
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            // The managed ItemSize setter resizes the whole tab control twice.
+            // Only the native header widths need to follow the client width.
+            if (IsHandleCreated && TabCount > 0)
+            {
+                const int setItemSize = 0x1329; // TCM_SETITEMSIZE
+                int width = Math.Max(1, (ClientSize.Width - 8) / TabCount);
+                var item = GetTabRect(0);
+                if (item.Height > 0 && item.Width != width)
+                    SendDraftWindowMessage(Handle, setItemSize, IntPtr.Zero, (IntPtr)(width | (item.Height << 16)));
+            }
+            base.OnSizeChanged(e);
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
@@ -428,105 +462,121 @@ public sealed partial class TypingWindow
         }
     }
 
-    private Form CreateDraftSettingsDialog()
+    private Form CreateDraftSettingsDialog(Form inputPanel = null, Action<bool> completePanel = null)
     {
-        int Px(int value) => DraftPopupPixels(value);
+        bool inputOnly = inputPanel != null;
+        int Px(int value) => inputOnly ? (int)Math.Round(value * inputPanel.DeviceDpi / 96.0) : DraftPopupPixels(value);
         Rectangle available = Screen.FromControl(this).WorkingArea;
-        var dialog = CreateDraftToolDialog("RAMREMPad 设置",
+        var dialog = inputPanel ?? CreateDraftToolDialog("RAMREMPad 设置",
             new Size(Math.Min(Px(398), available.Width - Px(22)), Math.Min(Px(464), available.Height - Px(38))),
-            TrialDocumentEditor.Ink, TrialDocumentEditor.Paper, AutoScaleMode.Dpi);
-
+            TrialDocumentEditor.Ink, TrialDocumentEditor.Paper, AutoScaleMode.Dpi, new Size(Px(358), Px(334)));
         var frame = new TableLayoutPanel
         {
-            ColumnCount = 1, RowCount = 3, Dock = DockStyle.Fill, Padding = new Padding(Px(16), Px(12), Px(16), Px(14))
+            ColumnCount = 1, RowCount = 3, Dock = DockStyle.Fill,
+            Padding = inputOnly ? new Padding(Px(8), Px(5), Px(8), Px(6)) : new Padding(Px(11), Px(8), Px(11), Px(7))
         };
         frame.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         frame.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        frame.RowStyles.Add(new RowStyle(SizeType.Absolute, Px(28)));
         frame.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var tabs = new DraftSettingsTabs { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        var inputPage = new TabPage("输入") { BackColor = TrialDocumentEditor.Paper };
-        var filePage = new TabPage("文件") { BackColor = TrialDocumentEditor.Paper };
-        var themePage = new TabPage("主题") { BackColor = TrialDocumentEditor.Paper, Padding = new Padding(Px(14), Px(12), Px(14), Px(10)) };
-        var shortcutsPage = new TabPage("快捷键") { BackColor = TrialDocumentEditor.Paper };
-        var inputScroll = new Panel { AutoScroll = true };
-        var shortcutsScroll = new Panel { AutoScroll = true };
-        inputPage.Controls.Add(new DraftScrollFrame(inputScroll, horizontal: true) { Dock = DockStyle.Fill });
-        shortcutsPage.Controls.Add(new DraftScrollFrame(shortcutsScroll, horizontal: true) { Dock = DockStyle.Fill });
-        tabs.TabPages.Add(inputPage);
-        tabs.TabPages.Add(filePage);
-        tabs.TabPages.Add(themePage);
-        tabs.TabPages.Add(shortcutsPage);
-        // This is a fixed dialog. Setting ItemSize on every resize would
-        // re-enter TabControl.UpdateSize when its native inset changes.
-        int tabWidth = (dialog.DisplayRectangle.Width - frame.Padding.Horizontal - 8) / tabs.TabCount;
-        tabs.ItemSize = new Size(Math.Max(1, tabWidth), Math.Max(Font.Height + 8, Px(32)));
-        frame.Controls.Add(tabs, 0, 0);
+        frame.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var inputScroll = new Panel { Name = "inputScroll", AutoScroll = true };
+        var scroll = new DraftScrollFrame(inputScroll) { Dock = DockStyle.Fill };
+        if (inputOnly) frame.Controls.Add(scroll, 0, 0);
         dialog.Controls.Add(frame);
 
         var layout = new TableLayoutPanel
         {
-            ColumnCount = 1, RowCount = 6, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(Px(14), Px(12), Px(14), Px(4))
+            ColumnCount = 2, RowCount = 6, Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = inputOnly ? new Padding(Px(5), Px(6), Px(5), 0) : new Padding(Px(12), Px(8), Px(12), 0), Margin = Padding.Empty
         };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
         for (int i = 0; i < layout.RowCount; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         inputScroll.Controls.Add(layout);
-        var theme = new DraftThemeSettingsControl(this, CurrentDraftTheme, Px) { Dock = DockStyle.Fill };
-        themePage.Controls.Add(theme);
-
-        const string autoSaveLabel = "自动保存原文件";
-        var autoSave = new DraftModelSwitch
-        {
-            Text = autoSaveLabel, AccessibleName = autoSaveLabel, Checked = DraftAutoSaveEnabled,
-            AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(12)),
-            MinimumSize = new Size(Px(156), Px(27))
-        };
-        filePage.Controls.Add(autoSave);
-        const string reopenLabel = "启动时恢复上次打开的文件";
-        var reopenFiles = new DraftModelSwitch
-        {
-            Text = reopenLabel, AccessibleName = reopenLabel, Checked = DraftReopenFiles,
-            AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(53)),
-            MinimumSize = new Size(Px(220), Px(27))
-        };
-        filePage.Controls.Add(reopenFiles);
-        const string updatesLabel = "启动时自动检查更新";
-        var updates = new DraftModelSwitch
-        {
-            Text = updatesLabel, AccessibleName = updatesLabel, Checked = DraftCheckUpdates,
-            AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(94)),
-            MinimumSize = new Size(Px(220), Px(27))
-        };
-        filePage.Controls.Add(updates);
-        var versionLabel = new Label
-        {
-            ForeColor = TrialDocumentEditor.SecondaryInk, AutoSize = true, MaximumSize = new Size(Px(320), 0),
-            Location = new Point(Px(14), Px(128))
-        };
-        void UpdateVersionLabel() => versionLabel.Text = $"当前版本 {DraftUpdate.Current}　·　" +
-            (updates.Checked ? "每天检查一次，确认后下载" : "可在「文件」中手动检查");
-        updates.CheckedChanged += (_, _) => UpdateVersionLabel();
-        UpdateVersionLabel();
-        filePage.Controls.Add(versionLabel);
-
         var choices = RimeLab.InputSchemes.Where(item => lab.HasInputScheme(item.Id)).ToArray();
         var scheme = AddChoice("输入方案", choices.Select(item => item.Name).ToArray(),
             Math.Max(0, Array.FindIndex(choices, item => item.Id == lab.CurrentInputScheme)), 0);
-        var orientation = AddChoice("候选排列", new[] { "竖排", "横排" }, popup.VerticalLayout ? 0 : 1, 2);
+        var orientation = AddChoice("候选排列", new[] { "竖排", "横排" }, popup.VerticalLayout ? 0 : 1, 1);
 
         var shapeTable = new DraftShapeTableEditor(lab, Px);
-        layout.Controls.Add(shapeTable, 0, 4);
+        AddRow(shapeTable, 2);
         var inputOptions = AddDraftInputOptions(scheme, choices, shapeTable, Px);
-        layout.Controls.Add(inputOptions.Surface, 0, 5);
+        AddRow(inputOptions.Surface, 3);
 
         var feedback = new Label
         {
-            Dock = DockStyle.Fill, ForeColor = TrialDocumentEditor.SecondaryInk, AutoEllipsis = true,
-            TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0, Px(2), 0, 0)
+            Dock = DockStyle.Top, ForeColor = TrialDocumentEditor.SecondaryInk, AutoSize = true,
+            Name = "settingsFeedback", Visible = false, UseMnemonic = false,
+            TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(Px(6), Px(2), Px(6), Px(4))
         };
         frame.Controls.Add(feedback, 0, 1);
-        var (cloudReviewKey, cloudUndoKey, cloudApplyKey) = AddDraftCloudShortcutSettings(shortcutsScroll, Px, message => feedback.Text = message);
+        void Feedback(string text)
+        {
+            feedback.Text = text;
+            feedback.Visible = !string.IsNullOrEmpty(text);
+        }
+        var system = CreateSystemInputSettings(dialog, Px, Feedback);
+        if (system.Surface != null) AddRow(system.Surface, 4);
+        var ApplySystem = system.Apply;
+        Func<DraftPreferences> otherSettings = ReadInputDefaults;
+        if (!inputOnly)
+        {
+            var tabs = new DraftSettingsTabs { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            var inputPage = new TabPage("输入") { BackColor = TrialDocumentEditor.Paper };
+            var filePage = new TabPage("文件") { BackColor = TrialDocumentEditor.Paper };
+            var themePage = new TabPage("主题") { BackColor = TrialDocumentEditor.Paper, Padding = new Padding(Px(14), Px(12), Px(14), Px(10)) };
+            inputPage.Controls.Add(scroll);
+            tabs.TabPages.Add(inputPage);
+            tabs.TabPages.Add(filePage);
+            tabs.TabPages.Add(themePage);
+            int tabWidth = (dialog.DisplayRectangle.Width - frame.Padding.Horizontal - 8) / tabs.TabCount;
+            tabs.ItemSize = new Size(Math.Max(1, tabWidth), Math.Max(Font.Height + 8, Px(32)));
+            frame.Controls.Add(tabs, 0, 0);
+            var theme = new DraftThemeSettingsControl(this, CurrentDraftTheme, Px) { Dock = DockStyle.Fill };
+            themePage.Controls.Add(theme);
+
+            const string autoSaveLabel = "自动保存原文件";
+            var autoSave = new DraftModelSwitch
+            {
+                Text = autoSaveLabel, AccessibleName = autoSaveLabel, Checked = DraftAutoSaveEnabled,
+                AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(12)),
+                MinimumSize = new Size(Px(156), Px(27))
+            };
+            filePage.Controls.Add(autoSave);
+            const string reopenLabel = "启动时恢复上次打开的文件";
+            var reopenFiles = new DraftModelSwitch
+            {
+                Text = reopenLabel, AccessibleName = reopenLabel, Checked = DraftReopenFiles,
+                AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(53)),
+                MinimumSize = new Size(Px(220), Px(27))
+            };
+            filePage.Controls.Add(reopenFiles);
+            const string updatesLabel = "启动时自动检查更新";
+            var updates = new DraftModelSwitch
+            {
+                Text = updatesLabel, AccessibleName = updatesLabel, Checked = DraftCheckUpdates,
+                AutoSize = true, Cursor = Cursors.Hand, Location = new Point(Px(14), Px(94)),
+                MinimumSize = new Size(Px(220), Px(27))
+            };
+            filePage.Controls.Add(updates);
+            var versionLabel = new Label
+            {
+                ForeColor = TrialDocumentEditor.SecondaryInk, AutoSize = true, MaximumSize = new Size(Px(320), 0),
+                Location = new Point(Px(14), Px(128))
+            };
+            void UpdateVersionLabel() => versionLabel.Text = $"当前版本 {DraftUpdate.Current}　·　" +
+                (updates.Checked ? "每天检查一次，确认后下载" : "可在「文件」中手动检查");
+            updates.CheckedChanged += (_, _) => UpdateVersionLabel();
+            UpdateVersionLabel();
+            filePage.Controls.Add(versionLabel);
+
+            var (shortcuts, cloudReviewKey, cloudUndoKey, cloudApplyKey) = CreateDraftCloudShortcutSettings(Px, Feedback);
+            AddRow(shortcuts, 5);
+            otherSettings = () => new DraftPreferences(Theme: theme.Selection,
+                AutoSave: autoSave.Checked, CloudReviewShortcut: cloudReviewKey.Shortcut,
+                CloudUndoShortcut: cloudUndoKey.Shortcut, CloudApplyShortcut: cloudApplyKey.Shortcut,
+                ReopenFiles: reopenFiles.Checked, CheckUpdates: updates.Checked);
+        }
         var actions = new FlowLayoutPanel
         {
             Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, AutoSize = true,
@@ -535,42 +585,101 @@ public sealed partial class TypingWindow
         var save = new DraftSettingsButton { Text = "保存", Selected = true, Size = new Size(Px(86), Px(34)), Margin = Padding.Empty };
         var cancel = new DraftSettingsButton
         {
-            Text = "取消", DialogResult = DialogResult.Cancel, Size = new Size(Px(72), Px(34)), Margin = new Padding(0, 0, Px(6), 0)
+            Name = "settingsCancel", Text = "取消", DialogResult = DialogResult.Cancel,
+            Size = new Size(Px(72), Px(34)), Margin = new Padding(0, 0, Px(6), 0)
         };
         actions.Controls.Add(save);
         actions.Controls.Add(cancel);
         frame.Controls.Add(actions, 0, 2);
         dialog.AcceptButton = save;
-        dialog.CancelButton = cancel;
-        save.Click += (_, _) =>
+        // The taskbar flyout may open while another application still owns
+        // keyboard focus. Its Cancel action is an explicit button only.
+        if (inputOnly) cancel.Click += (_, _) => completePanel(false);
+        else dialog.CancelButton = cancel;
+        bool saving = false;
+        dialog.FormClosing += (_, e) =>
         {
+            if (saving && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
+        };
+        save.Click += async (_, _) =>
+        {
+            if (saving) return;
             try
             {
-                SaveDraftPreferences(new DraftPreferences(choices[scheme.SelectedIndex].Id, orientation.SelectedIndex == 0,
-                    theme.Selection, AutoSave: autoSave.Checked, CloudReviewShortcut: cloudReviewKey.Shortcut,
-                    CloudUndoShortcut: cloudUndoKey.Shortcut, InputOptions: inputOptions.Values,
-                    CloudApplyShortcut: cloudApplyKey.Shortcut, ReopenFiles: reopenFiles.Checked, CheckUpdates: updates.Checked),
-                    shapeTable.PendingChange);
+                var preferences = otherSettings() with
+                {
+                    InputScheme = choices[scheme.SelectedIndex].Id, VerticalCandidates = orientation.SelectedIndex == 0,
+                    InputOptions = inputOptions.Values
+                };
+                // Reject key conflicts before starting any Windows component operation.
+                ValidateDraftPreferences(preferences, shapeTable.PendingChange);
+                saving = true;
+                frame.Enabled = false;
+                await ApplySystem();
+                if (IsSystemInput)
+                {
+                    // The editor may have saved its layout while Windows was
+                    // applying an input component change. Merge only our fields.
+                    preferences = ReadInputDefaults() with
+                    {
+                        InputScheme = preferences.InputScheme, VerticalCandidates = preferences.VerticalCandidates,
+                        InputOptions = preferences.InputOptions
+                    };
+                    draftWindowPlacement = preferences.WindowPlacement;
+                    WriteDraftPreferences(preferences, shapeTable.PendingChange);
+                    SystemInputHost.Current?.SettingsChanged();
+                }
+                else
+                    SaveDraftPreferences(preferences, shapeTable.PendingChange);
                 if (shapeTable.PendingChange != null && lab.ShapeTableRestartRequired)
                     SetDraftStatus("个人形码表已保存，重启 RAMREMPad 后生效");
+                saving = false;
                 dialog.DialogResult = DialogResult.OK;
+                completePanel?.Invoke(true);
             }
-            catch (InvalidOperationException error) { feedback.Text = error.Message; }
-            catch (Exception error) when (IsFileError(error)) { feedback.Text = "无法保存设置，请检查 RAMREMPad 数据目录。"; }
+            catch (InvalidOperationException error) { Feedback(error.Message); }
+            catch (Exception error) when (IsFileError(error)) { Feedback("无法保存设置，请检查 RAMREMPad 数据目录。"); }
+            finally
+            {
+                saving = false;
+                if (!frame.IsDisposed) frame.Enabled = true;
+            }
         };
 
         return dialog;
 
+        // Settings opened from the Windows indicator only edit the input
+        // fields. Preserve editor preferences and window placement at save.
+        DraftPreferences ReadInputDefaults()
+        {
+            try
+            {
+                return draftPreferencesPath != null && File.Exists(draftPreferencesPath)
+                    ? JsonSerializer.Deserialize<DraftPreferences>(File.ReadAllText(draftPreferencesPath)) ?? new()
+                    : new();
+            }
+            catch (JsonException) { throw new InvalidOperationException("无法读取已有设置。"); }
+        }
+
+        void AddRow(Control control, int row)
+        {
+            layout.Controls.Add(control, 0, row);
+            layout.SetColumnSpan(control, 2);
+        }
+
         DraftSettingsChoice AddChoice(string label, string[] values, int selected, int row)
         {
-            layout.Controls.Add(new Label { Text = label, AutoSize = true, Margin = new Padding(0, Px(4), 0, Px(5)) }, 0, row);
+            layout.Controls.Add(new Label
+            {
+                Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 0, Px(5))
+            }, 0, row);
             var choice = new DraftSettingsChoice(this, cloud: false, cycleWithArrow: true)
             {
                 AccessibleName = label, Dock = DockStyle.Top, Height = Px(28), UseMnemonic = false,
-                Margin = new Padding(0, 0, 0, Px(12))
+                Margin = new Padding(0, 0, 0, Px(5))
             };
             choice.SetOptions(values, values.Length > 0 ? selected : -1);
-            layout.Controls.Add(choice, 0, row + 1);
+            layout.Controls.Add(choice, 1, row);
             return choice;
         }
     }

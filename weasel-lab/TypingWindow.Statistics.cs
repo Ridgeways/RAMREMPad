@@ -102,8 +102,14 @@ public sealed partial class TypingWindow
         return decoder.DecodeWithUsageAsync(request, cancellationToken, usage =>
         {
             round++;
-            string label = request.Automatic ? (request.SentenceMode ? "自动改句" : "自动校对")
-                : round == 1 ? "手动改句" : "二次重选";
+            string label = request.Kind switch
+            {
+                TrialReviewKind.AutoProofread => "自动校对",
+                TrialReviewKind.ManualProofread => "选区校对",
+                TrialReviewKind.AutoSentence => "自动改句",
+                TrialReviewKind.ManualSelection => round == 1 ? "选区改句" : "选区重选",
+                _ => round == 1 ? "手动改句" : "二次重选"
+            };
             Post(() => RecordDraftCloudUsage(label + " · " + model, usage));
         });
     }

@@ -114,7 +114,6 @@ public sealed partial class TrialParagraphChrome : UserControl
         {
             if (uiScale == value) return;
             uiScale = value;
-            documentScrollbar.Width = Math.Max(1, Px(15));
             PerformLayout();
             top.RefreshTargets();
             left.RefreshTargets();
@@ -145,7 +144,7 @@ public sealed partial class TrialParagraphChrome : UserControl
         EditorHost = new Panel { BackColor = Paper, Margin = Padding.Empty, AccessibleName = "笔记正文" };
         documentScrollbar = new DraftScrollBar
         {
-            Dock = DockStyle.Right, Width = Math.Max(1, Px(15)), BackColor = Paper,
+            Dock = DockStyle.Right, BackColor = Paper,
             Visible = false, AccessibleName = "正文滚动条"
         };
         documentScrollbar.ValueChanged += (_, _) =>
@@ -228,6 +227,13 @@ public sealed partial class TrialParagraphChrome : UserControl
         finally { updatingDocumentScrollbar = false; }
     }
 
+    internal void AlignDocumentScrollbar(float centerFromRight)
+    {
+        if (documentScrollbar.TrackCenterFromRight == centerFromRight) return;
+        documentScrollbar.TrackCenterFromRight = centerFromRight;
+        documentScrollbar.Invalidate();
+    }
+
     internal void UpdateDocumentScrollbar()
     {
         if (documentEditor == null) return;
@@ -248,8 +254,13 @@ public sealed partial class TrialParagraphChrome : UserControl
             bool visible = maximum > 0;
             if (documentScrollbar.Visible != visible)
             {
-                documentScrollbar.Visible = visible;
-                PositionRightRail();
+                EditorHost.SuspendLayout();
+                try
+                {
+                    documentScrollbar.Visible = visible;
+                    PerformLayout();
+                }
+                finally { EditorHost.ResumeLayout(true); }
             }
         }
         finally { updatingDocumentScrollbar = false; }
@@ -537,7 +548,10 @@ public sealed partial class TrialParagraphChrome : UserControl
         int rightWidth = Math.Min(documentWidth / 8, Px(compact ? 16 : 32));
         int inset = Math.Min(documentWidth / 8, Px(compact ? 6 : 14));
         int editorLeft = documentStart + leftWidth + inset;
-        int editorWidth = Math.Max(0, width - editorLeft - inset);
+        // Give the bar the outer margin all the way to the client edge. Grow its
+        // host by the same amount so the editor and paragraph rail stay put.
+        int editorWidth = Math.Max(0, width - editorLeft - (documentScrollbar.Visible ? 0 : inset));
+        documentScrollbar.Width = Math.Max(1, Px(15)) + inset;
         navigationPane?.SetBounds(0, bodyTop, paneWidth, bodyHeight);
         if (navigationDivider != null)
         {
@@ -557,7 +571,6 @@ public sealed partial class TrialParagraphChrome : UserControl
     protected override void OnDpiChangedAfterParent(EventArgs e)
     {
         base.OnDpiChangedAfterParent(e);
-        documentScrollbar.Width = Math.Max(1, Px(15));
         PerformLayout();
     }
 

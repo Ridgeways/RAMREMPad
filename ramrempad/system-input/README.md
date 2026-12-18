@@ -1,0 +1,80 @@
+# RAMREM 系统输入法
+
+RAMREM 随 RAMREMPad 一起安装和更新，默认关闭。启用后可以独立输入，和编辑器共用拼音方案、个人词频、形码表和候选排列。
+
+## 在这台电脑上使用
+
+1. 如果旧版还在运行，先保存文档并退出全部窗口，再按平常的方式启动 RAMREMPad。源码构建的入口为 `ramrempad\bin\RAMREMPad.exe`。
+2. 按 `Ctrl + ,` 打开 **设置 → 输入**，打开 **系统输入法**。**开机自启** 只决定是否在进入 Windows 时预先加载。
+3. 点击 **保存**。首次安装需要管理员授权。取消设置不会应用开关改动。
+4. 在普通桌面文本框按 **Win + 空格**，选择 **RAMREM**。可先在记事本输入 `whlowfti`，再按句号，检查“网络问题。”是否落在原光标处。系统扩展不会为你指定默认输入法。
+5. 右键单击任务栏的 **中／英**，直接调整输入方案、候选排列、个人形码表和各方案按键。点击 **保存** 生效，点 **取消** 或点面板外放弃改动。面板由 RAMREM 显示，不启动或唤起编辑器。这些选项与编辑器共用。系统输入法开关、开机自启和组件管理只在编辑器的 **设置 → 输入** 中显示。改动形码表后，关闭全部编辑器窗口，RAMREM 会重新载入。
+
+### 运行状态
+
+| 状态 | 系统输入 | 本地预测 |
+| --- | --- | --- |
+| 未启用，或已关闭系统输入 | 编辑器内的输入保持可用 | 由编辑器设置决定 |
+| 只使用 RAMREM，编辑器没有打开 | 普通 Rime，继续学习 | 不启动模型 |
+| 编辑器已打开，本地预测开启且就绪 | 共享 Rime，实时显示候选 | 借用编辑器已配置的本机解码器 |
+| 模型未启用、加载中、失败或已退出 | 继续用 Rime | 不转给云端 |
+
+启用后，在普通桌面应用中选中 RAMREM 会按需启动输入进程，无需先打开编辑器。关闭最后一个编辑器窗口时，编辑器退出，系统输入继续可用。任务栏使用 Windows 自带的输入指示区，没有额外的托盘菜单。
+
+### 键位与词库
+
+- 全拼和 8 种双拼共用 Pad 的实现。小鹤双拼可同时使用声调、后辅筛和间接辅。三项都可在 **设置 → 输入** 中按方案修改。声调键从左至右对应一至四声。
+- 有个人形码表时，两种辅码能在同一串中使用。间接辅跟在要约束的音节后，可以继续输入后面的拼音。后辅筛在拼音串末尾使用。实际字母取决于你的码表。
+- `Tab` 和 `Shift+Tab` 在组词中切换音节。数字、鼠标可选词。长句收起其他候选时，按方向键展开。空格确认，回车上屏原码，Esc 取消。
+- 单按左、右任一 Shift 或点击任务栏的“中／英”切换输入模式。组词时切到英文，当前键入的原始字母会直接上屏。只想上屏原码并继续输入中文时按回车。Shift 组合键不切换模式，Caps Lock 交给应用处理。
+- 在候选高亮时，`Ctrl+Delete` 或 `Ctrl+Shift+Delete` 会删除对应的个人学习记录，拼音保留。该操作会同时影响系统端和 Pad 的排序。
+- 两端使用 `ramrempad\.local\profile` 下同一份用户词库。RAMREM 持有一个 Rime 引擎，编辑器和其他应用各自组词。不会导入、合并或改写现有小狼毫的用户目录。未确认的拼音会随输入焦点切换而取消。
+
+### 关闭与卸载
+
+在 **设置 → 输入** 关闭 **系统输入法** 并保存，当前账户会停止使用系统输入并移除对应的开机启动项。若要移除本机注册和程序文件，在关闭开关后选择 **卸载组件**，保存并确认。卸载会影响本机其他账户，需要管理员授权。两项操作都保留编辑器、文件、词库和形码表。已打开应用里的旧组件可能保留到该应用退出，必要时重启 Windows 后再检查。
+
+更新候选、词库和本地模型只需更新 Pad。重新构建的原生接口有变化时，设置页会提供 **更新组件**，选择后点击 **保存**。先关闭使用旧组件的应用，更新后再重新打开。
+
+## 数据边界和兼容性
+
+- 组件通过 Windows 文本服务框架（TSF）接收当前输入框的按键。只有确认后才写入文本。切换窗口或选区后，之前的请求不能把文字补写到新位置。
+- 后台使用当前 Windows 账户的命名管道，核对进程、焦点和请求时效。传递键码、组词标识和光标位置。系统输入路径不读取应用正文或剪贴板，也不做上屏后的回改。
+- 有可用的 REM 时，只向 Pad 已配置的本机回环接口发送当前组词所需的信息，包括方案、未选部分的原始键序、预编辑串、候选和本次组词里已选的前缀。不会把其他应用的正文或整个词库作为上下文。选词结果仍可在本地形成用户词频。自行配置的本地服务如何处理数据由该服务决定。
+- 目标是 x64 Windows 上的 32 位和 64 位桌面文本框。跳过安全模式和能识别出的密码、PIN、私密及只读控件。自绘输入框可能不会提供完整的 TSF 信息，输入敏感内容时仍需留意应用本身的标记。
+- 当前开发构建没有代码签名。受组织策略限制的电脑、商店应用、提权窗口、安全桌面和不提供 TSF 编辑会话的控件可能不可用。请保留现有输入法，遇到问题用 Win + 空格切回。不要为了试用而关闭 Windows 的签名或安全检查。
+- 如果列表里看不到 RAMREM，打开 **设置 → 输入**。开关关闭时开启并保存，已开启时可按实际状态选择 **重新启用** 或 **更新组件** 并保存。仅重新启用当前账户时无需管理员授权。
+
+## 构建和验证
+
+从项目根目录使用 PowerShell 7.4 或更高版本，沿用 Pad 的 .NET 8 Windows 桌面运行时和已准备的输入资源。Windows 组件使用 [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261215) 编译。本次使用的压缩包是 `llvm-mingw-20261215-ucrt-x86_64.zip`，SHA-256 为 `3A8A99A53BA23F48E8F9C41214E3170A97AEB1B0B7D9DD2EB4E2C514669A2797`。可解压到 `.local\ime-compiler`，也可将环境变量 `RAMREMPAD_LLVM_MINGW` 指向包含两种架构的 clang++ 和 windres 的 bin 目录。
+
+```powershell
+# 只构建，不安装、不注册
+pwsh -NoProfile -File .\ramrempad\Build.ps1
+
+# 在临时桌面、临时用户词库运行系统输入测试
+pwsh -NoProfile -File .\ramrempad\Build.ps1 -InputSmoke
+
+# 同时运行编辑器原有回归测试
+pwsh -NoProfile -File .\ramrempad\Build.ps1 -Smoke
+```
+
+构建结果在 `ramrempad\bin`。`RAMREM.exe` 和 `RAMREMPad.exe` 分别启动系统输入和编辑器，共用 `RAMREMPad.dll`。Windows 组件、安装工具和系统输入启动程序嵌在这份 DLL 中。临时构建文件和测试程序在 `ramrempad\.local\input-probes`。自检结果保存在 `ramrempad\.local\system-input-smoke.log` 和 `ramrempad\.local\smoke.log`。默认测试使用模拟模型响应，无需下载权重。
+
+### 测试覆盖
+
+- 自检创建独立 Windows 桌面和临时 Rime 配置。形码样例来自七个测试字。测试包含两种辅码同句、声调、九种拼音输入、256 键连续组词、候选位置、跨会话学词、删词、词库交接、编辑器断开重连、独立设置和模型回退。
+- 安装检查只读本机状态，模拟注册延迟、启停超时和错误返回。测试进程单独生成标识，已安装的输入法可以保持启用或关闭。
+- Shift 覆盖带预检查和直接分发两条按键路径，检查左右键、组合键、自动重复、焦点切换、原码上屏及后续英文直出。通过 Windows 语言栏接口检查按钮、图标、点击和转换状态。
+- [测试客户程序](probe.cpp) 检查正式 DLL 的 COM 导出和对象生命周期，然后由 Windows 在测试进程内激活同源的 TSF 组件，用真实 `ITfContext` 和内存文本存储测试写入。测试组件使用临时管道地址。隔离桌面无法拿到物理键盘焦点时，测试将按键交给 Windows 已激活的按键接收接口，并核对测试进程与窗口的归属。
+- 自检不执行机器级安装、当前账户启用或登录自启，不切换真实桌面。仍需要通过实际安装体验 Win + 空格、物理键盘、不同应用、不同显示器和登录后的行为。
+
+### 维护入口
+
+- [SystemComposition.cs](SystemComposition.cs) 复用 [TypingWindow 的按键和候选逻辑](../../weasel-lab/TypingWindow.cs)、[候选窗](../../weasel-lab/CandidatePopup.cs) 和 [本地重排](../../weasel-lab/TypingWindow.LocalBackend.cs)。只有编辑器能启动或持有模型服务。
+- [wake.h](wake.h) 在普通桌面按需启动 RAMREM。[ResidentInput.cs](ResidentInput.cs) 管理输入进程和编辑器连接。[EditorEngine.cs](EditorEngine.cs) 和 [EditorSessions.cs](EditorSessions.cs) 为编辑器提供独立的 Rime 会话。系统输入未启用时，编辑器可直接使用本地引擎。
+- [SystemInputHost.cs](SystemInputHost.cs) 管理启用状态和模型借用。[SystemInputPipe.cs](SystemInputPipe.cs) 把客户端请求交给拥有引擎的 UI 线程。修改协议时同时核对 [protocol.h](protocol.h)。
+- [tip.cpp](tip.cpp) 处理 TSF 激活、焦点、按键和编辑会话。应用进程内无需加载 .NET、词库或模型。[setup.cpp](setup.cpp) 只使用自身嵌入的 DLL，将两种架构注册到各自的 COM 视图。组件目录为 `%ProgramFiles%\RAMREMPad Input`。
+- 机器注册和账户启用分开处理。只用 [InstallLayoutOrTip](https://learn.microsoft.com/en-us/windows/win32/tsf/installlayoutortip) 增减 RAMREM。Windows 接受请求后，等待当前账户的启用状态与 [TSF 配置的启用标志](https://learn.microsoft.com/en-us/windows/win32/api/msctf/ns-msctf-tf_inputprocessorprofile) 一致。等待期间只查询状态。
+- Windows 参考资料包括 [TSF 注册](https://learn.microsoft.com/en-us/windows/win32/tsf/text-service-registration)、[进程内配置](https://learn.microsoft.com/en-us/windows/win32/api/msctf/nf-msctf-itfinputprocessorprofilemgr-registerprofile)、[启用输入配置](https://learn.microsoft.com/en-us/windows/win32/tsf/installlayoutortip)、[WOW64 注册表视图](https://learn.microsoft.com/en-us/windows/win32/winprog64/shared-registry-keys) 和 [第三方输入法要求](https://learn.microsoft.com/en-us/windows/apps/develop/input/input-method-editors)。

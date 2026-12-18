@@ -13,7 +13,10 @@ public sealed partial class TypingWindow
         internal TrialDocumentEditor Document { get; } = document;
         internal TrialDraftSession Session { get; } = session;
         internal List<DraftReply> Replies { get; } = new();
+        internal bool ExpandedSelection;
+        internal DraftProofreadPlan Proofread;
         internal int UntitledNumber { get; } = number;
+        internal bool LoadingFile;
         internal string Path;
         internal string SavedText = "";
         internal Encoding Encoding = DraftUtf8;
@@ -168,7 +171,10 @@ public sealed partial class TypingWindow
         tab.Encoding = file.Encoding;
         tab.NewLine = file.NewLine;
         tab.Digest = file.Digest;
-        tab.Document.DocumentText = file.Text;
+        // A reused empty tab already has a TextChanged handler.
+        tab.LoadingFile = true;
+        try { tab.Document.DocumentText = file.Text; }
+        finally { tab.LoadingFile = false; }
         tab.Session.Update(tab.Document.DocumentText);
         tab.SavedText = tab.Document.DocumentText;
         tab.Document.ClearUndo();
@@ -191,6 +197,7 @@ public sealed partial class TypingWindow
         FinishDraftComposition();
         CancelComposition();
         DraftTab previous = activeDraftTab;
+        SaveDraftsOnLeave();
         previous.Viewport = previous.Document.GetViewport();
         draftInlineBar.Hide();
         draftInlineSelection = default;
@@ -293,6 +300,7 @@ public sealed partial class TypingWindow
         draftTabsFlow.Controls.Add(tab.View);
         tab.Document.TextChanged += (_, _) =>
         {
+            if (!tab.LoadingFile) QueueDraftSave();
             if (tab == activeDraftTab) RefreshDraftFileTitle();
         };
         UpdateDraftTabTitle(tab);
@@ -394,6 +402,13 @@ public sealed partial class TypingWindow
     private void CloseDraftTab(DraftTab tab)
     {
         if (tab == null || !draftTabs.Contains(tab)) return;
+        draftFileDialogDepth++;
+        try { CloseDraftTabCore(tab); }
+        finally { draftFileDialogDepth--; }
+    }
+
+    private void CloseDraftTabCore(DraftTab tab)
+    {
         HideDraftTabPath();
         DraftTab previous = activeDraftTab;
         if (tab == activeDraftTab || tab.Changed)
@@ -413,6 +428,7 @@ public sealed partial class TypingWindow
         }
         draftTabs.Remove(tab);
         if (!RemoveDraftRecovery(tab)) SetDraftStatus("无法清理草稿恢复记录");
+        if (draftTabs.Any(other => other.RecoveryFile != null)) QueueDraftSave();
         tab.Session.Dispose();
         tab.Replies.Clear();
         tab.View.Dispose();

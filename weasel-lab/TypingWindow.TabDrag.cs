@@ -54,6 +54,7 @@ public sealed partial class TypingWindow
             // here would commit the editor's unfinished composition.
             draftTabs.RemoveAt(from);
             draftTabs.Insert(drag.Target, drag.Tab);
+            if (draftTabs.Exists(tab => tab.RecoveryFile != null)) QueueDraftSave();
             draftTabsFlow.SuspendLayout();
             try
             {
@@ -106,7 +107,7 @@ public sealed partial class TypingWindow
         {
             pointer = point;
             bool inside = point.Y >= -Height && point.Y < 2 * Height;
-            Cursor = inside ? Cursors.SizeWE : Cursors.No;
+            Cursor = inside ? Tab.SelectButton.Cursor : Cursors.No;
             Target = inside ? source : -1;
             var tabs = owner.draftTabs;
             int left = point.X - grabX, right = left + Tab.View.Width;

@@ -1,6 +1,6 @@
 #requires -Version 7.4
 [CmdletBinding()]
-param([switch] $Smoke, [switch] $SideBySide)
+param([switch] $Smoke, [switch] $SideBySide, [switch] $InputSmoke)
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
@@ -10,6 +10,28 @@ $appName = 'RAMREMPad'
 $iconPath = Join-Path $PSScriptRoot "$appName.ico"
 $markdownIconPath = Join-Path $PSScriptRoot "$appName-Markdown.ico"
 $packageCache = Join-Path $PSScriptRoot '.local/apphost-download'
+
+function Get-PadBuildInputs {
+    $files = @(Get-ChildItem -LiteralPath (Join-Path $project 'weasel-lab') -Filter '*.cs' -File)
+    $files += Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'system-input') -File |
+        Where-Object Extension -In '.cs', '.h', '.cpp', '.rc', '.def', '.ps1', '.manifest'
+    $files += Get-Item -LiteralPath $PSCommandPath, $iconPath, $markdownIconPath,
+        (Join-Path $PSScriptRoot 'AssemblyInfo.cs'), (Join-Path $PSScriptRoot 'Program.cs')
+    foreach ($file in $files) { $file.FullName + '=' + (Get-FileHash -LiteralPath $file.FullName).Hash }
+}
+
+function Publish-PadBinary([string] $Source, [string] $Target) {
+    if ([IO.File]::Exists($Target) -and
+        (Get-FileHash -LiteralPath $Target).Hash -eq (Get-FileHash -LiteralPath $Source).Hash) { return }
+    try { [IO.File]::Move($Source, $Target, $true) }
+    catch [UnauthorizedAccessException], [IO.IOException] {
+        if (![IO.File]::Exists($Target) -or ![IO.File]::Exists($Source)) { throw }
+        # Windows can keep a mapped image alive under a temporary name.
+        # Do not end a resident IME or close documents during a rebuild.
+        $mapped = Join-Path $bin ('.RAMREM-loaded-' + [guid]::NewGuid().ToString('N') + '.tmp')
+        [IO.File]::Replace($Source, $Target, $mapped)
+    }
+}
 
 function Get-RuntimeFolder([string] $Name) {
     $shared = Join-Path $runtimeDirectory "shared/$Name"
@@ -42,7 +64,10 @@ function Get-AppHostAsset([string] $PackageId, [string] $Version, [string] $Sha2
         $entryFile = $archive.GetEntry($Entry)
         if (!$entryFile) { throw "构建组件缺少 $Entry" }
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entryFile, $staging)
-        [IO.File]::Move($staging, $asset, $true)
+        # Another build may already have the verified HostModel DLL loaded.
+        if (![IO.File]::Exists($asset) -or (Get-FileHash -LiteralPath $asset).Hash -ne (Get-FileHash -LiteralPath $staging).Hash) {
+            [IO.File]::Move($staging, $asset, $true)
+        }
     }
     finally {
         $archive.Dispose()
@@ -77,9 +102,18 @@ foreach ($folder in $core, $desktop) {
 [Microsoft.CodeAnalysis.MetadataReference[]] $references = @(
     foreach ($path in $referenceFiles.Values) { [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile($path) }
 )
+$startedWith = @(Get-PadBuildInputs)
 $sources = @(Get-ChildItem -LiteralPath (Join-Path $project 'weasel-lab') -Filter '*.cs' -File | Select-Object -ExpandProperty FullName)
 $sources += Join-Path $PSScriptRoot 'Program.cs'
 $sources += Join-Path $PSScriptRoot 'AssemblyInfo.cs'
+$sources += Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'system-input') -Filter '*.cs' -File | Select-Object -ExpandProperty FullName
+& (Join-Path $PSScriptRoot 'system-input/Build-Native.ps1') -Probes:($Smoke -or $InputSmoke)
+# Keep the two Windows architectures inside the same DLL updated by every Pad build.
+$setup = Get-Item -LiteralPath (Join-Path $PSScriptRoot '.local/input-probes/InputSetup.exe')
+$readSetup = [IO.FileInfo].GetMethod('OpenRead').CreateDelegate([Func[IO.Stream]], $setup)
+[Microsoft.CodeAnalysis.ResourceDescription[]] $embedded = @(
+    [Microsoft.CodeAnalysis.ResourceDescription]::new('RAMREMPad.InputSetup.exe', $readSetup, $false)
+)
 [Microsoft.CodeAnalysis.SyntaxTree[]] $trees = @(
     foreach ($path in $sources) {
         $options = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::Latest)
@@ -95,13 +129,41 @@ $managed = Join-Path $bin "$appName.dll"
 $appHost = Join-Path $bin "$appName.exe"
 $stagedManaged = Join-Path $bin (".$appName." + [guid]::NewGuid().ToString('N') + '.dll')
 $stagedAppHost = Join-Path $bin (".$appName." + [guid]::NewGuid().ToString('N') + '.exe')
+$stagedInput = Join-Path $bin ('.RAMREM.' + [guid]::NewGuid().ToString('N') + '.exe')
+$inputLauncher = Join-Path $bin 'RAMREM.exe'
 try {
+    # Both launchers use this one managed implementation. The input launcher
+    # has its own version resource so Windows identifies it as RAMREM.
+    $stamp = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AssemblyInfo.cs')).Replace('"RAMREMPad"', '"RAMREM"')
+    $stamp += [Environment]::NewLine + 'internal static class Stamp { public static void Main() {} }'
+    $inputTree = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($stamp)
+    $inputInfo = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('RAMREM',
+        [Microsoft.CodeAnalysis.SyntaxTree[]]@($inputTree), $references, $compilerOptions)
+    $versionFile = [IO.Path]::ChangeExtension($stagedInput, 'version.dll')
+    $icon = [IO.File]::OpenRead($iconPath)
+    try {
+        $resources = $inputInfo.CreateDefaultWin32Resources($true, $false, $null, $icon)
+        try {
+            $output = [IO.File]::Create($versionFile)
+            try { $result = $inputInfo.Emit($output, $null, $null, $resources, $null) }
+            finally { $output.Dispose() }
+            if (!$result.Success) { throw '无法生成 RAMREM 的版本信息。' }
+        } finally { $resources.Dispose() }
+        [Microsoft.NET.HostModel.AppHost.HostWriter]::CreateAppHost($appHostTemplate, $stagedInput,
+            [IO.Path]::GetFileName($managed), $true, $versionFile)
+    } finally { $icon.Dispose() }
+    if ([Diagnostics.FileVersionInfo]::GetVersionInfo($stagedInput).FileDescription -ne 'RAMREM') {
+        throw '输入法名称写入失败。'
+    }
+    # The v0.3/v0.4 portable updater accepts only the original archive paths.
+    $readInput = [IO.FileInfo].GetMethod('OpenRead').CreateDelegate([Func[IO.Stream]], (Get-Item -LiteralPath $stagedInput -Force))
+    $embedded += [Microsoft.CodeAnalysis.ResourceDescription]::new('RAMREMPad.RAMREM.exe', $readInput, $false)
     $icon = [IO.File]::OpenRead($iconPath)
     try {
         $resources = $compilation.CreateDefaultWin32Resources($true, $false, $null, $icon)
         try {
             $output = [IO.File]::Create($stagedManaged)
-            try { $result = $compilation.Emit($output, $null, $null, $resources) }
+            try { $result = $compilation.Emit($output, $null, $null, $resources, $embedded) }
             finally { $output.Dispose() }
         }
         finally { $resources.Dispose() }
@@ -119,20 +181,37 @@ try {
         $metadata.InternalName -ne "$appName.exe" -or $metadata.OriginalFilename -ne "$appName.exe") {
         throw "无法写入 $appName 应用名称。"
     }
-
-    $config = '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.WindowsDesktop.App","version":"8.0.0"}}}'
-    [IO.File]::WriteAllText((Join-Path $bin "$appName.runtimeconfig.json"), $config)
-    [IO.File]::Move($stagedManaged, $managed, $true)
-    [IO.File]::Move($stagedAppHost, $appHost, $true)
-    [IO.File]::Copy($markdownIconPath, (Join-Path $bin "$appName-Markdown.ico"), $true)
+    $guard = [IO.FileStream]::new((Join-Path $bin '.RAMREM-publish.lock'), [IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
+    try {
+        if (Compare-Object $startedWith @(Get-PadBuildInputs)) { throw '编译期间源码有变动，已保留现有程序。请重新构建。' }
+        $config = '{"runtimeOptions":{"tfm":"net8.0","framework":{"name":"Microsoft.WindowsDesktop.App","version":"8.0.0"}}}'
+        $runtime = Join-Path $bin "$appName.runtimeconfig.json"
+        if (![IO.File]::Exists($runtime) -or [IO.File]::ReadAllText($runtime) -ne $config) {
+            [IO.File]::WriteAllText($runtime, $config)
+        }
+        Publish-PadBinary $stagedInput $inputLauncher
+        Publish-PadBinary $stagedAppHost $appHost
+        Publish-PadBinary $stagedManaged $managed
+        [IO.File]::Copy($markdownIconPath, (Join-Path $bin "$appName-Markdown.ico"), $true)
+        foreach ($old in Get-ChildItem -LiteralPath $bin -Filter '.RAMREM-loaded-*.tmp' -File -Force) {
+            if ($old.Name -cnotmatch '^\.RAMREM-loaded-[a-f0-9]{32}\.tmp$' -or $old.LinkType) { continue }
+            try { [IO.File]::Delete($old.FullName) }
+            catch [UnauthorizedAccessException], [IO.IOException] { } # Still in use.
+        }
+    } finally { $guard.Dispose() }
 }
 finally {
-    foreach ($staged in $stagedManaged, $stagedAppHost) {
-        if (Test-Path -LiteralPath $staged -PathType Leaf) { Remove-Item -LiteralPath $staged -Force }
+    foreach ($staged in $stagedManaged, $stagedAppHost, $stagedInput, $versionFile) {
+        if ($staged -and (Test-Path -LiteralPath $staged -PathType Leaf)) { Remove-Item -LiteralPath $staged -Force }
     }
 }
 
 Write-Host "RAMREMPad 应用已生成：$appHost"
+if ($Smoke -or $InputSmoke) {
+    $test = Start-Process -FilePath $appHost -ArgumentList '--input-smoke' -WindowStyle Hidden -Wait -PassThru
+    if ($test.ExitCode -ne 0) { throw "系统输入验收失败，见 $(Join-Path $PSScriptRoot '.local/system-input-smoke.log')。" }
+}
 if ($Smoke) {
     $test = Start-Process -FilePath $appHost -ArgumentList '--smoke' -WindowStyle Hidden -Wait -PassThru
     if ($test.ExitCode -ne 0) { throw "RAMREMPad 验收失败，见 $(Join-Path $PSScriptRoot '.local/smoke.log')。" }

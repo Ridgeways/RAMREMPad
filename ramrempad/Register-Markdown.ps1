@@ -27,7 +27,7 @@ function Set-RegistryValue([string] $Path, [string] $Name, $Value,
 Set-RegistryValue $applications 'FriendlyAppName' 'RAMREMPad'
 Set-RegistryValue "$applications\DefaultIcon" '' $appIconValue
 Set-RegistryValue "$applications\shell\open\command" '' $command
-Set-RegistryValue $documentClass '' 'RAMREMPad Markdown 文档'
+Set-RegistryValue $documentClass '' 'Markdown文档'
 Set-RegistryValue "$documentClass\DefaultIcon" '' "`"$fileIcon`",0"
 Set-RegistryValue "$documentClass\shell\open\command" '' $command
 Set-RegistryValue $capabilities 'ApplicationName' 'RAMREMPad'

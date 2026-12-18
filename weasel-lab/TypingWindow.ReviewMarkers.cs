@@ -39,6 +39,9 @@ public sealed partial class TypingWindow
     private bool ReviewIsWaiting(TrialDraftSession.Review item) =>
         item.Request is { IsCancellationRequested: false } || draftReplies.Exists(reply => reply.Review == item);
 
+    private bool HasDraftReviewHints() => draft != null && draft.Reviews.Exists(item =>
+        !item.Automatic && !item.Stale && (item.Request != null || item.Proposal != null && !item.PreviewHidden));
+
     private IEnumerable<(int Start, int Length, bool Local)> PendingReviewRanges()
     {
         foreach (var item in draft.Reviews)
@@ -66,28 +69,35 @@ public sealed partial class TypingWindow
         int Px(int units) => (int)Math.Round(units * scale);
         var occupied = new List<Rectangle>();
         int gap = Px(4), count = 0;
-        bool trayVisible = popup.IsShowing;
-        if (trayVisible)
+        Rectangle tray = Rectangle.Empty;
+        if (popup.IsShowing)
         {
-            Rectangle tray = document.RectangleToClient(RectangleToScreen(popup.VisibleBounds));
-            occupied.Add(Rectangle.Inflate(tray, gap, gap));
+            tray = Rectangle.Inflate(document.RectangleToClient(RectangleToScreen(popup.VisibleBounds)), gap, gap);
+            occupied.Add(tray);
         }
+        if (draftInlineBar.Visible)
+            occupied.Add(document.RectangleToClient(draftInlineBar.RectangleToScreen(draftInlineBar.ClientRectangle)));
         int arrow = Px(3);
-        int width = document.NativeTextClientWidth;
+        int width = document.ReviewAreaWidth;
         int height = document.ClientSize.Height;
         foreach (var item in draft.Reviews)
         {
             if (item.Automatic || item.Stale || item.Length <= 0 || item.End < from || item.Start > to) continue;
-            if (trayVisible && !CanEditBeforeComposition(item)) continue;
             if (!CanApplyDraftProposal(item))
             {
-                if (!ReviewIsWaiting(item)) continue;
-                if (item.RequestedSelectionLength > 0 && item.Start == document.SourceSelectionStart &&
-                    item.RequestedSelectionLength == document.SourceSelectionLength)
+                // Only animate an outstanding request. A reply waiting for IME commit
+                // is already back. Anchor to the requested text, even after typing on.
+                if (item.Request is not { IsCancellationRequested: false }) continue;
+                int end = item.RequestedSelectionLength > 0 && item.Start == document.SourceSelectionStart &&
+                    item.RequestedSelectionLength == document.SourceSelectionLength
+                    ? item.Start + item.RequestedSelectionLength : item.End;
+                int firstIndex = Math.Max(from, item.Start);
+                int lastIndex = Math.Min(to, end - 1);
+                if (firstIndex <= lastIndex)
                 {
-                    var first = document.GetPositionFromSourceIndex(Math.Max(from, item.Start));
-                    var last = document.GetPositionFromSourceIndex(Math.Min(to, item.Start + item.RequestedSelectionLength - 1));
-                    var after = document.GetPositionFromSourceIndex(item.Start + item.RequestedSelectionLength);
+                    var first = document.GetPositionFromSourceIndex(firstIndex);
+                    var last = document.GetPositionFromSourceIndex(lastIndex);
+                    var after = document.GetPositionFromSourceIndex(lastIndex + 1);
                     int right = after.Y == last.Y && after.X > last.X ? after.X : last.X + document.WritingLineHeight / 2;
                     if (first.Y == last.Y) first.X = last.X = (first.X + right) / 2;
                     else
@@ -136,23 +146,41 @@ public sealed partial class TypingWindow
             int w = Math.Min(limit, Math.Max(Px(21), text.Width + 2 * pad));
             int h = Math.Min(height / 3, text.Height + Px(3) + arrow);
             if (h <= arrow) return false;
-            // The editor host's top padding is available even when the selection
-            // starts on the very first line. Keep proposal positioning unchanged.
-            int minY = edit.HasValue ? 0 : -Math.Min(document.Top, draftChrome.EditorHost.Padding.Top);
+            // Leave the area below the first line available for the candidate tray.
+            int minY = -Math.Min(document.Top, draftChrome.EditorHost.Padding.Top);
+            int inset = edit.HasValue ? Math.Min(gap, document.WritingLineHeight / 7) : 0;
+            int below = last.Y + document.WritingLineHeight - inset;
+            int room = first.Y + inset - minY;
+            // When the IME fills the row below, two rows of short changes can
+            // share the top margin. Reduce padding, keeping the same font.
+            int tightHeight = (room - Px(2)) / 2;
+            bool tight = edit.HasValue && tray.Width > width / 2 && tray.Top < below + h && tray.Bottom > below &&
+                item.ProposalChanges.Count > 1 && text.Height <= Px(23) &&
+                tightHeight >= Px(18) && tightHeight < h;
+            if (tight) h = tightHeight;
+            int tipInset = 2 * Math.Min(tight ? Px(2) : arrow, w / 5);
             for (int row = 0; row < 6; row++)
             {
                 bool above = row % 2 == 0;
-                int distance = row / 2 * (h + gap);
-                int inset = edit.HasValue ? Math.Min(gap, document.WritingLineHeight / 7) : 0;
-                int y = above ? first.Y + inset - h - distance :
-                    last.Y + document.WritingLineHeight - inset + distance;
-                int x = above ? first.X : last.X;
-                int left = Math.Clamp(x - w / 2, gap, width - w - gap);
-                Rectangle bounds = new(left, y, w, h);
-                if (y < minY || bounds.Bottom > height || occupied.Exists(other => other.IntersectsWith(bounds))) continue;
-                if (draftInlineBar.Visible && bounds.IntersectsWith(document.RectangleToClient(
-                    draftInlineBar.RectangleToScreen(draftInlineBar.ClientRectangle)))) continue;
-                Place(item, bounds, caption, false, x - left, above, edit);
+                int distance = row / 2 * (h + (tight ? Px(2) : gap));
+                int y = above ? first.Y + inset - h - distance : below + distance;
+                if (y < minY || y + h > height) continue;
+
+                // Slide the body around neighbours and the IME, keeping the
+                // pointer over the original character even on a crowded line.
+                int x = Math.Clamp(above ? first.X : last.X, gap + tipInset, width - gap - tipInset);
+                int minLeft = Math.Max(gap, x + tipInset - w);
+                int maxLeft = Math.Min(width - gap - w, x - tipInset);
+                foreach (Rectangle other in occupied)
+                {
+                    if (other.Bottom <= y || other.Top >= y + h) continue;
+                    if (other.Right <= x) minLeft = Math.Max(minLeft, other.Right);
+                    else maxLeft = Math.Min(maxLeft, other.Left - w);
+                    if (minLeft > maxLeft) break;
+                }
+                if (minLeft > maxLeft) continue;
+                int left = Math.Clamp(x - w / 2, minLeft, maxLeft);
+                Place(item, new Rectangle(left, y, w, h), caption, tight, x - left, above, edit);
                 return true;
             }
             return false;
@@ -161,7 +189,7 @@ public sealed partial class TypingWindow
         void Place(TrialDraftSession.Review item, Rectangle bounds, string caption, bool compact, int pin, bool above,
             TrialDraftSession.ProposalChange? change = null)
         {
-            occupied.Add(bounds);
+            occupied.Add(Rectangle.Inflate(bounds, gap / 2, 0));
             var markerFont = ReviewFont(document);
             if (count == draftReviewMarkers.Count)
             {
@@ -182,7 +210,7 @@ public sealed partial class TypingWindow
             }
             var marker = draftReviewMarkers[count++];
             marker.Change = change;
-            marker.Present(document, item, caption, compact, pin, above, arrow);
+            marker.Present(document, item, caption, compact, pin, above, compact && change.HasValue ? Px(2) : arrow);
             bounds.Offset(document.Left, document.Top);
             if (marker.Bounds != bounds) marker.Bounds = bounds;
             if (!marker.Visible)
@@ -238,14 +266,14 @@ public sealed partial class TypingWindow
         }
 
         internal void Present(TrialDocumentEditor document, TrialDraftSession.Review item, string caption,
-            bool iconOnly, int pin, bool above, int arrow)
+            bool compact, int pin, bool above, int arrow)
         {
             if (Item != item || applicable) began = Environment.TickCount64;
             Document = document;
             Item = item;
             applicable = Change.HasValue;
             bubble = caption != null;
-            compact = iconOnly;
+            this.compact = compact;
             this.pin = pin;
             this.above = above;
             this.arrow = arrow;
@@ -293,8 +321,10 @@ public sealed partial class TypingWindow
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
                 return;
             }
-            double phase = pulse?.Enabled == true ? (Environment.TickCount64 - began) * (Math.Tau / 2100) : 4.0;
-            (motion ??= new DraftReviewMotion()).Draw(graphics, bounds, surface, compact, Item?.LocalReview == true, phase);
+            bool local = Item?.LocalReview == true;
+            double phase = pulse?.Enabled == true ? (Environment.TickCount64 - began) * (Math.Tau / 2100) :
+                local ? 4.0 : 2.1; // Leave a complete outline when the system disables animation.
+            (motion ??= new DraftReviewMotion()).Draw(graphics, bounds, surface, compact, local, phase);
         }
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
@@ -341,8 +371,12 @@ public sealed partial class TypingWindow
                 var pointer = new Point[] { new(center - tip, edge), new(center, above ? Height - 1 : 0), new(center + tip, edge) };
                 graphics.FillPolygon(paper, pointer);
                 if (!applicable) DrawProgress(graphics, body, surface);
-                else TextRenderer.DrawText(graphics, Text, Font, body, ink, CaptionFlags |
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                else
+                {
+                    var flags = compact ? TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine : CaptionFlags;
+                    TextRenderer.DrawText(graphics, Text, Font, body, ink, flags |
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                }
                 return;
             }
             using var shape = DraftChromeShape(box, Math.Min(5 * scale, box.Width / 2f));

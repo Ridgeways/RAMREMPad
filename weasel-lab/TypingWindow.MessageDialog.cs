@@ -6,10 +6,20 @@ using System.Windows.Forms;
 
 public sealed partial class TypingWindow
 {
-    private enum DraftMessageKind { Notice, ConfirmOverwrite, SaveChanges, Update, Install, Progress }
+    private enum DraftMessageKind { Notice, ConfirmOverwrite, SaveChanges, Update, Install, Progress, Proofread }
 
     private sealed class DraftMessageForm : Form
     {
+        private const int SetRedraw = 0x000B;
+        private Rectangle bodyClip;
+        private Size resizeStart;
+        private TableLayoutPanel sizingBody;
+        private Bitmap sizingImage;
+        private int footerHeight;
+        private Timer layoutTimer;
+        private bool previewUnavailable;
+        internal int ResizeMargin { get; init; }
+        internal bool UserResized { get; private set; }
         internal Rectangle Heading { get; set; }
         internal Label Body { get; set; }
         internal int Radius { get; set; }
@@ -22,16 +32,171 @@ public sealed partial class TypingWindow
             ResizeRedraw = true;
         }
 
+        protected override void OnResizeBegin(EventArgs e)
+        {
+            resizeStart = Size;
+            previewUnavailable = false;
+            base.OnResizeBegin(e);
+        }
+
+        protected override void OnResizeEnd(EventArgs e)
+        {
+            if (!resizeStart.IsEmpty && resizeStart != Size) UserResized = true;
+            resizeStart = Size.Empty;
+            FinishSizing();
+            base.OnResizeEnd(e);
+        }
+
+        // Keep the native editor controls alive, but avoid laying out dozens of
+        // child HWNDs on every WM_SIZE. Render only this dialog's own content.
+        private Bitmap CreateSizingImage(TableLayoutPanel body)
+        {
+            // Windows may deliver the whole change as one step. At that point
+            // the old viewport is a poor preview and costs an extra full paint.
+            var area = DisplayRectangle;
+            if (previewUnavailable || body.Width < 1 || body.Height < 1 ||
+                Math.Abs(area.Width - body.Width) > body.Width / 4 ||
+                Math.Abs(area.Height - body.Height) > body.Height / 4) return null;
+            Bitmap image = null;
+            try
+            {
+                image = new Bitmap(body.Width, body.Height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+                body.DrawToBitmap(image, body.ClientRectangle);
+                return image;
+            }
+            catch (Exception error) when (error is ArgumentException or InvalidOperationException or
+                System.Runtime.InteropServices.ExternalException or OutOfMemoryException)
+            {
+                // Native controls and unusually large surfaces can reject WM_PRINT.
+                // Leave the live layout intact for the rest of this resize.
+                image?.Dispose();
+                previewUnavailable = true;
+                return null;
+            }
+        }
+
+        private void BeginSizing()
+        {
+            var body = Controls.OfType<TableLayoutPanel>().FirstOrDefault(c => c.Dock == DockStyle.Fill && c.Visible);
+            if (body == null || !body.IsHandleCreated) return;
+            sizingImage = CreateSizingImage(body);
+            sizingBody = body;
+            if (sizingImage != null)
+            {
+                footerHeight = body.GetRowHeights().LastOrDefault() + body.Padding.Bottom;
+                layoutTimer = new Timer { Interval = 100 };
+                layoutTimer.Tick += (_, _) => FinishSizing();
+                body.SuspendLayout();
+            }
+            SendDraftWindowMessage(body.Handle, SetRedraw, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private void FinishSizing(bool redraw = true)
+        {
+            if (sizingBody is not { } body) return;
+            sizingBody = null;
+            layoutTimer?.Dispose();
+            layoutTimer = null;
+            bool preview = sizingImage != null;
+            try { if (preview && !body.IsDisposed) body.ResumeLayout(redraw); }
+            finally
+            {
+                sizingImage?.Dispose();
+                sizingImage = null;
+                if (body.IsHandleCreated)
+                {
+                    SendDraftWindowMessage(body.Handle, SetRedraw, (IntPtr)1, IntPtr.Zero);
+                    if (redraw)
+                    {
+                        if (preview) body.Refresh();
+                        else Refresh();
+                    }
+                }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) FinishSizing(redraw: false);
+            base.Dispose(disposing);
+        }
+
         protected override void OnSizeChanged(EventArgs e)
         {
-            base.OnSizeChanged(e);
-            if (Radius > 0) ShapeDraftPopup(this, Radius);
+            if (ResizeMargin > 0 && !resizeStart.IsEmpty && Visible && sizingBody == null)
+                BeginSizing();
+            try
+            {
+                base.OnSizeChanged(e);
+                if (Radius > 0) ShapeDraftPopup(this, Radius);
+            }
+            finally
+            {
+                if (sizingBody != null && sizingImage == null) FinishSizing();
+            }
+            if (layoutTimer == null) return;
+            layoutTimer.Stop();
+            layoutTimer.Start();
+            Update();
+        }
+
+        private void PaintSizingContent(Graphics graphics, Bitmap image)
+        {
+            var area = DisplayRectangle;
+            int footer = Math.Min(footerHeight, Math.Min(area.Height, image.Height));
+            int width = Math.Min(area.Width, image.Width);
+            if (width < 3 || area.Height <= 0) return;
+            // Keep the content at its normal scale when there is room, and
+            // preserve its aspect ratio if the user narrows the window.
+            int height = Math.Min(image.Height - footer, (int)((long)(area.Height - footer) * image.Width / width));
+            if (height > 0)
+            {
+                var target = new Rectangle(area.Left + (area.Width - width) / 2, area.Top,
+                    width, Math.Max(1, (int)((long)height * width / image.Width)));
+                graphics.DrawImage(image, target, new Rectangle(0, 0, image.Width, height), GraphicsUnit.Pixel);
+            }
+            // The last row contains the action buttons, aligned to the edges.
+            if (footer <= 0) return;
+            int left = width / 3, right = width - left;
+            int from = image.Height - footer, to = area.Bottom - footer;
+            graphics.DrawImage(image, new Rectangle(area.Left, to, left, footer),
+                new Rectangle(0, from, left, footer), GraphicsUnit.Pixel);
+            // Extend the gap between button groups, including any separator.
+            if (width < area.Width)
+                graphics.DrawImage(image, new Rectangle(area.Left + left, to, area.Width - width, footer),
+                    new Rectangle(left, from, 1, footer), GraphicsUnit.Pixel);
+            graphics.DrawImage(image, new Rectangle(area.Right - right, to, right, footer),
+                new Rectangle(image.Width - right, from, right, footer), GraphicsUnit.Pixel);
+        }
+
+        protected override void OnLayout(LayoutEventArgs e)
+        {
+            base.OnLayout(e);
+            const int inset = 2; // Outline plus its antialiased inner edge.
+            if (!CompactHeading || Radius <= inset || ClientSize.Width <= 2 * inset || ClientSize.Height <= 2 * inset) return;
+            if (bodyClip.IsEmpty && ResizeMargin > 0 && Padding.Left >= ResizeMargin &&
+                Padding.Right >= ResizeMargin && Padding.Bottom >= ResizeMargin) return;
+
+            // A docked panel paints in its own window, after the form's outline.
+            // Clip it to the inner curve without changing the layout of its controls.
+            foreach (Control body in Controls)
+            {
+                if (body.Dock != DockStyle.Fill) continue;
+                var inner = Rectangle.Inflate(ClientRectangle, -inset, -inset);
+                inner.Offset(-body.Left, -body.Top);
+                if (inner == bodyClip && body.Region != null) return;
+                bodyClip = inner;
+                using var shape = DraftPopupFrame(inner, Radius - inset);
+                body.Region = new Region(shape);
+                return;
+            }
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
             if (Width <= 2 || Height <= 2 || Radius <= 0) return;
+            if (sizingImage != null) PaintSizingContent(e.Graphics, sizingImage);
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using var frame = DraftPopupFrame(new Rectangle(0, 0, Width - 1, Height - 1), Radius);
             using var edge = new Pen(SystemInformation.HighContrast ? ForeColor : DraftPopupEdge);
@@ -42,19 +207,50 @@ public sealed partial class TypingWindow
                 TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
 
+        internal int BorderHit(Point point)
+        {
+            int edge = ResizeMargin;
+            if (edge == 0 || !ClientRectangle.Contains(point)) return 0;
+            const int left = 10, right = 11, bottom = 15, bottomLeft = 16, bottomRight = 17;
+            int corner = edge * 3;
+            int x = point.X, y = point.Y, w = ClientSize.Width, h = ClientSize.Height;
+            if (x < edge || x >= w - edge)
+            {
+                if (y < corner) return x < edge ? ResizeTopLeft : ResizeTopRight;
+                if (y >= h - corner) return x < edge ? bottomLeft : bottomRight;
+                return x < edge ? left : right;
+            }
+            if (y < edge) return x < corner ? ResizeTopLeft : x >= w - corner ? ResizeTopRight : ResizeTop;
+            if (y >= h - edge) return x < corner ? bottomLeft : x >= w - corner ? bottomRight : bottom;
+            return 0;
+        }
+
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == CaptionHitTestMessage)
+            {
+                Point p = PointToClient(CaptionMessagePoint(m.LParam));
+                int hit = BorderHit(p);
+                if (hit == 0 && ClientRectangle.Contains(p) && p.Y < Heading.Bottom) hit = CaptionDrag;
+                if (hit != 0) { m.Result = (IntPtr)hit; return; }
+            }
             base.WndProc(ref m);
-            // The painted heading doubles as the drag handle. The close
-            // button is a separate child window with its own hit test.
-            if (m.Msg == 0x0084 && m.Result == (IntPtr)1 &&
-                PointToClient(new Point(unchecked((int)m.LParam.ToInt64()))).Y < Heading.Bottom)
-                m.Result = (IntPtr)2; // WM_NCHITTEST: HTCLIENT -> HTCAPTION
         }
     }
 
     private sealed class DraftMessageClose : DraftSettingsButton
     {
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == CaptionHitTestMessage && Parent is DraftMessageForm dialog &&
+                dialog.BorderHit(dialog.PointToClient(CaptionMessagePoint(m.LParam))) != 0)
+            {
+                m.Result = (IntPtr)CaptionTransparent;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             bool hot = Hot || Pressed;
@@ -80,24 +276,33 @@ public sealed partial class TypingWindow
     // Keep the same draggable heading and accessible close action as our message
     // dialogs. A native caption would also display a separate system tooltip.
     private DraftMessageForm CreateDraftToolDialog(string caption, Size body, Color ink, Color paper,
-        AutoScaleMode scale = AutoScaleMode.None)
+        AutoScaleMode scale = AutoScaleMode.None, Size minimum = default)
     {
         int Px(int units) => DraftPopupPixels(units);
         int height = Math.Max(Px(32), Font.Height + Px(8));
         int side = height - Px(4);
+        int edge = minimum.IsEmpty ? 1 : Px(5);
         var dialog = new DraftMessageForm
         {
+            ResizeMargin = minimum.IsEmpty ? 0 : edge,
             Text = caption, Font = Font, ForeColor = ink, BackColor = paper, CompactHeading = true,
             AutoScaleMode = scale, StartPosition = FormStartPosition.CenterParent,
             ShowIcon = false, ShowInTaskbar = false, MaximizeBox = false, MinimizeBox = false,
-            Radius = Px(9), Padding = new Padding(1, height, 1, 1),
+            Radius = Px(9), Padding = new Padding(edge, height, edge, edge),
             ClientSize = new Size(body.Width + 2, body.Height + height + 1),
             Heading = new Rectangle(Px(12), 0, body.Width - side - Px(20), height)
         };
+        if (!minimum.IsEmpty)
+        {
+            dialog.MinimumSize = new Size(Math.Min(minimum.Width, dialog.Width), Math.Min(minimum.Height, dialog.Height));
+            int right = dialog.Width - dialog.Heading.Right;
+            dialog.ClientSizeChanged += (_, _) => dialog.Heading = new Rectangle(Px(12), 0,
+                Math.Max(1, dialog.ClientSize.Width - right - Px(12)), height);
+        }
         dialog.Controls.Add(new DraftMessageClose
         {
             AccessibleName = "关闭", TabStop = false, DialogResult = DialogResult.Cancel,
-            Bounds = new Rectangle(dialog.ClientSize.Width - side - Px(4), Px(2), side, side),
+            Bounds = new Rectangle(dialog.ClientSize.Width - side - Px(4) - dialog.ResizeMargin, Px(2), side, side),
             Anchor = AnchorStyles.Top | AnchorStyles.Right
         });
         return dialog;
@@ -131,11 +336,12 @@ public sealed partial class TypingWindow
             DraftMessageKind.Update => new[] { ("更新并重启", DialogResult.Yes), ("稍后", DialogResult.Cancel) },
             DraftMessageKind.Install => new[] { ("安装公开版", DialogResult.Yes), ("稍后", DialogResult.Cancel) },
             DraftMessageKind.Progress => new[] { ("取消", DialogResult.Cancel) },
+            DraftMessageKind.Proofread => new[] { ("开始校对", DialogResult.Yes), ("取消", DialogResult.Cancel) },
             DraftMessageKind.ConfirmOverwrite => new[] { ("仍要保存", DialogResult.Yes), ("取消", DialogResult.No) },
             DraftMessageKind.SaveChanges => new[] { ("保存", DialogResult.Yes), ("不保存", DialogResult.No), ("取消", DialogResult.Cancel) },
             _ => throw new ArgumentOutOfRangeException(nameof(kind))
         };
-        int primary = kind == DraftMessageKind.ConfirmOverwrite ? 1 : 0;
+        int primary = kind is DraftMessageKind.ConfirmOverwrite or DraftMessageKind.Proofread ? 1 : 0;
         int Px(int units) => DraftPopupPixels(units);
         var palette = DraftPalette.Current;
         bool contrast = SystemInformation.HighContrast;

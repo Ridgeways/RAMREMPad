@@ -33,6 +33,9 @@ local function insert_shape(ctx, input, caret)
     local width = input:sub(caret + 1, caret + 1):match('[a-z]') and '0' or '2'
     ctx:set_property('ramrempad_inline_widths', widths:sub(1, before) .. width .. widths:sub(before + 1))
     ctx:push_input('/')
+    -- Match the native speller: subsequent Backspace edits the new input
+    -- before it can reopen the already selected prefix.
+    ctx:confirm_previous_selection()
 end
 
 local function edit_shape(ctx, key)
@@ -120,6 +123,22 @@ local function process(key, env)
         return 1
     end
     local code = key.keycode
+    -- A tone typed after an inline shape is stored *before* the slash.
+    -- Only an immediate Backspace at that same caret should undo that tone.
+    local tone = env.last_inline_tone
+    if tone and not key:release() then
+        env.last_inline_tone = nil
+        if code == 0xff08 and not key:ctrl() and not key:alt() and not key:super() and not key:shift() then
+            local ctx = env.engine.context
+            if ctx.input == tone.input and ctx.caret_pos == tone.caret and
+                ctx.composition:toSegmentation():get_confirmed_position() == tone.confirmed then
+                ctx.input = tone.input:sub(1, tone.pos - 1) .. tone.input:sub(tone.pos + 1)
+                ctx.caret_pos = tone.caret - 1
+                ctx:confirm_previous_selection()
+                return 1
+            end
+        end
+    end
     if ((code >= 0x61 and code <= 0x7a) or code == 0xff08 or code == 0xffff) and
         not key:release() and not key:ctrl() and not key:alt() and not key:super() then
         edit_shape(env.engine.context, code)
@@ -161,6 +180,7 @@ local function process(key, env)
         if rear == ';' then return 2 end
         if limit and #input >= limit then return 0 end
         ctx:push_input(';')
+        ctx:confirm_previous_selection()
         return 1
     end
     local inline_input = inline_enabled and input:find('/', 2, true)
@@ -176,12 +196,19 @@ local function process(key, env)
     local triggers = binding(ctx, 'ramrempad_tone_triggers', tones)
     local tone_index = not ctx:get_option('ramrempad_no_tone_keys') and triggers:find(character, 1, true)
     if tone_index then
-        local pair_end, tone_end = phonetic_slot(input, caret, ctx:get_property('ramrempad_inline_widths') or '')
+        local pair_end, tone_end, slash = phonetic_slot(input, caret, ctx:get_property('ramrempad_inline_widths') or '')
         if pair_end then
             local extra = pair_end + 1 - tone_end
             if limit and #input + extra > limit then return 0 end
             ctx.input = input:sub(1, pair_end) .. tones:sub(tone_index, tone_index) .. input:sub(tone_end + 1)
             ctx.caret_pos = caret + extra
+            ctx:confirm_previous_selection()
+            if slash and caret > tone_end then
+                local confirmed = ctx.composition:toSegmentation():get_confirmed_position()
+                if pair_end > confirmed then
+                    env.last_inline_tone = { input = ctx.input, pos = pair_end + 1, caret = ctx.caret_pos, confirmed = confirmed }
+                end
+            end
             return 1
         end
     end

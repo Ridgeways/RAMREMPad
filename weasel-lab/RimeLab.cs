@@ -10,7 +10,7 @@ using System.Text;
 using System.Threading;
 
 // librime's Windows C ABI. See src/rime_api.h in the 1.13.1 and 1.18.0 releases.
-public sealed class RimeLab : IDisposable
+public partial class RimeLab : IDisposable
 {
     private const string Library = "RimeLabNative";
     internal const string XiaoheSchema = "double_pinyin_flypy";
@@ -405,7 +405,7 @@ public sealed class RimeLab : IDisposable
         ResetSession();
     }
 
-    internal RimeLab CreateSession()
+    internal virtual RimeLab CreateSession()
     {
         VerifyAccess();
         var child = new RimeLab(root);
@@ -413,7 +413,7 @@ public sealed class RimeLab : IDisposable
         return child;
     }
 
-    public void ResetSession()
+    public virtual void ResetSession()
     {
         VerifyAccess();
         UIntPtr previous = session;
@@ -433,7 +433,7 @@ public sealed class RimeLab : IDisposable
         if (previous != UIntPtr.Zero) RimeDestroySession(previous);
     }
 
-    internal bool SelectInputScheme(string id)
+    internal virtual bool SelectInputScheme(string id)
     {
         VerifyAccess();
         if (!availableSchemes.Contains(id)) return false;
@@ -464,7 +464,7 @@ public sealed class RimeLab : IDisposable
         public double FinalKeyMilliseconds { get; set; }
     }
 
-    public ReplayResult Replay(string keys, int candidateLimit)
+    public virtual ReplayResult Replay(string keys, int candidateLimit)
     {
         if (string.IsNullOrEmpty(keys))
             throw new ArgumentException("A replay requires at least one key.", nameof(keys));
@@ -517,7 +517,7 @@ public sealed class RimeLab : IDisposable
         return previous[right.Count];
     }
 
-    public string[] Schemas()
+    public virtual string[] Schemas()
     {
         VerifyAccess();
         if (RimeGetSchemaList(out SchemaList schemas) == 0)
@@ -539,13 +539,13 @@ public sealed class RimeLab : IDisposable
         }
     }
 
-    public void Clear() => RimeClearComposition(Session);
+    public virtual void Clear() => RimeClearComposition(Session);
     public bool Press(char key) => PressKey(key);
-    public bool PressKey(int key, int modifiers = 0) => RimeProcessKey(Session, key, modifiers) != 0;
-    public bool SelectCandidate(int index) => index >= 0 &&
+    public virtual bool PressKey(int key, int modifiers = 0) => RimeProcessKey(Session, key, modifiers) != 0;
+    public virtual bool SelectCandidate(int index) => index >= 0 &&
         RimeSelectCandidateOnCurrentPage(Session, (UIntPtr)(uint)index) != 0;
 
-    internal bool TryDeleteUserCandidate(int index, string expectedText)
+    internal virtual bool TryDeleteUserCandidate(int index, string expectedText)
     {
         if (index < 0 || string.IsNullOrEmpty(expectedText)) return false;
 
@@ -578,9 +578,9 @@ public sealed class RimeLab : IDisposable
         return true;
     }
 
-    public void SetOption(string option, bool enabled) => RimeSetOption(Session, option, enabled ? 1 : 0);
-    public bool GetOption(string option) => RimeGetOption(Session, option) != 0;
-    internal void SetDraftInputOptions(bool toneKeys, bool shapeCodes, bool inlineShapeCodes,
+    public virtual void SetOption(string option, bool enabled) => RimeSetOption(Session, option, enabled ? 1 : 0);
+    public virtual bool GetOption(string option) => RimeGetOption(Session, option) != 0;
+    internal virtual void SetDraftInputOptions(bool toneKeys, bool shapeCodes, bool inlineShapeCodes,
         string toneTriggers, string rearShapeTrigger, string inlineShapeTrigger)
     {
         // Negative options keep the standalone schemas' existing defaults.
@@ -602,7 +602,7 @@ public sealed class RimeLab : IDisposable
 
     // A short shape inserted mid-composition abuts the next spelling. Use
     // separators only for parsing, never in Rime's input or the document.
-    internal string DelimitInlineShapes(string keys, int offset = 0)
+    internal virtual string DelimitInlineShapes(string keys, int offset = 0)
     {
         if (!UsesInlineAuxiliary(keys, CurrentInputScheme)) return keys;
         byte[] widths = new byte[keys.Length + 1];
@@ -622,7 +622,7 @@ public sealed class RimeLab : IDisposable
         return result == null ? keys : result.Append(keys, copied, keys.Length - copied).ToString();
     }
 
-    internal int CurrentInlineShapeSlot(string keys)
+    internal virtual int CurrentInlineShapeSlot(string keys)
     {
         int start = ConfirmedKeyCount();
         int caret = ReadKeyPosition("ramrempad_caret_pos", keys.Length);
@@ -732,7 +732,7 @@ public sealed class RimeLab : IDisposable
         return Encoding.UTF8.GetBytes(text.ToString());
     }
 
-    internal void SaveShapeTable(byte[] data)
+    internal virtual void SaveShapeTable(byte[] data)
     {
         VerifyAccess();
         int count = data.Length == 0 ? 0 : DecodeShapeTable(data, strict: true).Count;
@@ -798,11 +798,11 @@ public sealed class RimeLab : IDisposable
         return codes;
     }
 
-    public string Input() => ReadText(getInput(Session));
+    public virtual string Input() => ReadText(getInput(Session));
 
     // Native per-character protection, relative to the unconfirmed candidate.
     // A replay must use its own session so a delayed local review cannot affect typing.
-    internal string LearnedWordMask(string text, string replayKeys = null, string scheme = null)
+    internal virtual string LearnedWordMask(string text, string replayKeys = null, string scheme = null)
     {
         if (replayKeys == null) return ReadMask();
         return Preview("", scheme, "", () => RimeSetInput(Session, replayKeys) != 0 ? ReadMask() : "");
@@ -819,7 +819,7 @@ public sealed class RimeLab : IDisposable
         }
     }
 
-    internal (int Start, int Length)[] LearnedPhraseSpans()
+    internal virtual (int Start, int Length)[] LearnedPhraseSpans()
     {
         const int nativeUserPhraseQuery = 0xffe0; // F35, handled by the project Lua processor.
         if (!PressKey(nativeUserPhraseQuery)) return Array.Empty<(int, int)>();
@@ -842,10 +842,56 @@ public sealed class RimeLab : IDisposable
 
     public string[] PreviewCandidates(string keys, int limit) => PreviewCandidates(keys, limit, null);
 
-    internal string[] PreviewCandidates(string keys, int limit, string schema) =>
+    internal virtual string[] PreviewCandidates(string keys, int limit, string schema) =>
         Preview(keys, schema ?? CurrentInputScheme, Array.Empty<string>(), () => FirstCandidates(limit));
 
-    internal string[] ReversePinyin(Rune[] characters)
+    // Read live user entries through the same engine as typing. Never open a
+    // second database handle, commit candidates, or carry words across requests.
+    internal virtual List<(int Index, string Text)> LookupReviewTerms(IEnumerable<(int Index, string Keys)> queries)
+    {
+        var result = new List<(int, string)>();
+        return Preview("", FullPinyinSchema, result, () =>
+        {
+            SetOption("emoji_suggestion", false);
+            var buffer = new byte[512];
+            const string property = "ramrempad_review_terms";
+            int serial = 0;
+            foreach (var (index, keys) in queries)
+            {
+                if (RimeSetInput(Session, keys) == 0) continue;
+                RimeSetProperty(Session, property, "");
+                RimeSetProperty(Session, "ramrempad_probe_review_terms", (++serial).ToString(CultureInfo.InvariantCulture));
+                if (RimeGetProperty(Session, property, buffer, (UIntPtr)buffer.Length) == 0) continue;
+                int length = Array.IndexOf(buffer, (byte)0);
+                if (length <= 0) continue;
+                foreach (string term in Encoding.UTF8.GetString(buffer, 0, length).Split('\n'))
+                    result.Add((index, term));
+            }
+            return result;
+        });
+    }
+
+    // Rime can recognize a mixed word on its own, then return no candidates
+    // once another syllable follows. Look up both pieces in one scratch session.
+    internal virtual string PreviewMixedXiaohe(string keys, bool prefixOnly = false) =>
+        Preview("", XiaoheSchema, (string)null, () =>
+        {
+            // A real English word may begin with a valid mixed term. When
+            // recovering a committed string, give the complete word priority.
+            if (prefixOnly && RimeSetInput(Session, keys) != 0 &&
+                string.Equals(FirstCandidates(1).FirstOrDefault(), keys, StringComparison.OrdinalIgnoreCase)) return null;
+            if (RimeSetInput(Session, keys[..3]) == 0) return null;
+            string head = FirstCandidates(1).FirstOrDefault();
+            if (head is not { Length: >= 2 } || head[0] != keys[0] ||
+                !Rune.TryGetRuneAt(head, 1, out var first) || head.Length != 1 + first.Utf16SequenceLength ||
+                !IsPhoneticCandidateLetter(first)) return null;
+            if (prefixOnly || keys.Length == 3) return head;
+            if (RimeSetInput(Session, keys[3..]) == 0) return null;
+            string rest = FirstCandidates(1).FirstOrDefault();
+            return string.IsNullOrEmpty(rest) ? null : head + rest;
+        });
+
+    internal virtual string[] ReversePinyin(Rune[] characters)
     {
         var result = new string[characters.Length];
         if (characters.Length == 0) return result;
@@ -880,7 +926,7 @@ public sealed class RimeLab : IDisposable
         });
     }
 
-    internal string CloudPinyin(string keys, string scheme, string recorded)
+    internal virtual string CloudPinyin(string keys, string scheme, string recorded)
     {
         VerifyAccess();
         if (string.IsNullOrEmpty(keys) || !HasInputScheme(scheme)) return null;
@@ -957,7 +1003,7 @@ public sealed class RimeLab : IDisposable
         return spelling.Length is >= 1 and <= 6 ? spelling.ToString() : null;
     }
 
-    internal void LearnModelWords(string baseline, string accepted, string[] syllableKeys)
+    internal virtual void LearnModelWords(string baseline, string accepted, string[] syllableKeys)
     {
         if (string.IsNullOrEmpty(baseline) || string.IsNullOrEmpty(accepted) || baseline == accepted ||
             syllableKeys == null || syllableKeys.Any(string.IsNullOrEmpty)) return;
@@ -1023,8 +1069,8 @@ public sealed class RimeLab : IDisposable
     // Keep only short spellings, never the review, note, context or model prompt.
     private sealed record ReviewPreference(string Text, WeakReference<object> Owner, bool Created, string Input);
     private readonly Dictionary<(string Scheme, string Keys), ReviewPreference> reviewPreferences = new();
-    internal bool HasReviewPreferredWords => root.reviewPreferences.Count != 0;
-    internal string ReviewPreferredWord(string keys, string scheme) =>
+    internal virtual bool HasReviewPreferredWords => root.reviewPreferences.Count != 0;
+    internal virtual string ReviewPreferredWord(string keys, string scheme) =>
         root.reviewPreferences.GetValueOrDefault((scheme, ReviewSpelling(keys, scheme)))?.Text;
 
     private static string ReviewSpelling(string keys, string scheme)
@@ -1040,7 +1086,7 @@ public sealed class RimeLab : IDisposable
         return new string(letters);
     }
 
-    internal void RespectExplicitWord(string keys, string text)
+    internal virtual void RespectExplicitWord(string keys, string text)
     {
         if (!HasReviewPreferredWords || string.IsNullOrEmpty(keys)) return;
         var key = (CurrentInputScheme, ReviewSpelling(keys, CurrentInputScheme));
@@ -1048,7 +1094,7 @@ public sealed class RimeLab : IDisposable
             root.reviewPreferences.Remove(key);
     }
 
-    internal void ForgetReviewPreference(object owner)
+    internal virtual void ForgetReviewPreference(object owner)
     {
         foreach (var (key, word) in root.reviewPreferences.ToArray())
         {
@@ -1064,8 +1110,8 @@ public sealed class RimeLab : IDisposable
         }
     }
 
-    internal void LearnReviewRun(object owner, string scheme, string[] keys, string[] before,
-        string[] after, long deadline)
+    internal virtual void LearnReviewRun(object owner, string scheme, string[] keys, string[] before,
+        string[] after, long deadline, bool selectedWord = false)
     {
         if (owner == null || !availableSchemes.Contains(scheme) || keys.Length == 0 ||
             keys.Length != before.Length || keys.Length != after.Length || Stopwatch.GetTimestamp() >= deadline) return;
@@ -1082,6 +1128,19 @@ public sealed class RimeLab : IDisposable
                 if (before[i] == after[i]) continue;
                 var match = FindModelWord(i, first, after, keys, separator, deadline);
                 bool created = false;
+                // A short, explicit selection supplies the word boundary even
+                // when a shorter dictionary word matches part of the change.
+                if (selectedWord && keys.Length is >= 2 and <= 4)
+                {
+                    selectedWord = false;
+                    string word = string.Concat(after);
+                    string input = string.Join(separator, keys);
+                    if (match?.Text != word && SelectReviewPhrase(input, keys, after, 0, keys.Length, deadline))
+                    {
+                        match = (input, word, keys.Length);
+                        created = true;
+                    }
+                }
                 // A one-character diff can belong to a new word. Compare with
                 // the native segmentation before falling back to the single.
                 if (match == null || match.Value.Text == after[i])
@@ -1233,7 +1292,7 @@ public sealed class RimeLab : IDisposable
         }
     }
 
-    public bool CaretAtEnd()
+    public virtual bool CaretAtEnd()
     {
         var context = new Context { DataSize = DataSize<Context>() };
         if (RimeGetContext(Session, ref context) == 0)
@@ -1242,7 +1301,7 @@ public sealed class RimeLab : IDisposable
         finally { RimeFreeContext(ref context); }
     }
 
-    public int HighlightedIndex()
+    public virtual int HighlightedIndex()
     {
         var context = new Context { DataSize = DataSize<Context>() };
         if (RimeGetContext(Session, ref context) == 0)
@@ -1253,7 +1312,7 @@ public sealed class RimeLab : IDisposable
 
     public string Preedit() => Preedit(out _);
 
-    internal string Preedit(out string selected)
+    internal virtual string Preedit(out string selected)
     {
         selected = "";
         var context = new Context { DataSize = DataSize<Context>() };
@@ -1270,7 +1329,7 @@ public sealed class RimeLab : IDisposable
         finally { RimeFreeContext(ref context); }
     }
 
-    internal int ConfirmedKeyCount()
+    internal virtual int ConfirmedKeyCount()
     {
         const string property = "ramrempad_confirmed_keys";
         RimeSetProperty(Session, property, "");
@@ -1286,7 +1345,7 @@ public sealed class RimeLab : IDisposable
         return length > 0 && int.TryParse(value.AsSpan(0, length), out int count) ? count : fallback;
     }
 
-    public string TakeCommit()
+    public virtual string TakeCommit()
     {
         var commit = new Commit { DataSize = DataSize<Commit>() };
         if (RimeGetCommit(Session, ref commit) == 0)
@@ -1301,7 +1360,7 @@ public sealed class RimeLab : IDisposable
         }
     }
 
-    public string[] Candidates()
+    public virtual string[] Candidates()
     {
         var context = new Context { DataSize = DataSize<Context>() };
         if (RimeGetContext(Session, ref context) == 0)
@@ -1341,7 +1400,7 @@ public sealed class RimeLab : IDisposable
         }
     }
 
-    public void Dispose()
+    public virtual void Dispose()
     {
         if (disposed) return;
         VerifyAccess();
