@@ -78,6 +78,8 @@ public sealed partial class TypingWindow
     {
         const int getMinMaxInfo = 0x0024;
         const int calculateClient = 0x0083;
+        const int size = 0x0005, activate = 0x0006, activateApp = 0x001C;
+        const int destroy = 0x0002, enterMenuLoop = 0x0211;
         const int nonClientMove = 0x00A0, nonClientDown = 0x00A1, nonClientUp = 0x00A2, nonClientHover = 0x02A0;
         const int mouseMove = 0x0200, buttonUp = 0x0202, captureChanged = 0x0215, nonClientLeave = 0x02A2;
         if (message.Msg == getMinMaxInfo)
@@ -118,6 +120,32 @@ public sealed partial class TypingWindow
         bool overMaximize = message.WParam == new IntPtr(CaptionMaximize);
         switch (message.Msg)
         {
+            case activate:
+                // WA_ACTIVE can arrive before the shell's SC_RESTORE, or alone.
+                // The existing low-priority UI tick yields to queued commands.
+                CancelDraftActivation();
+                if ((message.WParam.ToInt64() & 0xffff) == 1 && IsIconic(message.HWnd) && timer != null)
+                {
+                    pendingDraftActivation = message.HWnd;
+                    timer.Tick += RestoreActivatedDraft;
+                }
+                return false;
+            case size:
+            case destroy:
+            case activateApp when message.WParam == IntPtr.Zero:
+                // A normal restore, a later minimize or switching away wins.
+                CancelDraftActivation();
+                return false;
+            case SystemCommandMessage when pendingDraftActivation == message.HWnd &&
+                IsDraftRestoreCommand(message) && IsIconic(message.HWnd):
+                CancelDraftActivation();
+                base.WndProc(ref message);
+                RememberDraftRestore(message.HWnd);
+                return true;
+            case SystemCommandMessage:
+            case enterMenuLoop:
+                restoredDraftActivation = IntPtr.Zero;
+                return false;
             case CaptionHitTestMessage:
                 int hit = DraftFrameHit(CaptionMessagePoint(message.LParam));
                 if (hit == 0) return false;

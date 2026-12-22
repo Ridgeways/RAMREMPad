@@ -12,7 +12,7 @@ public sealed partial class TypingWindow
         bool leavingEditor = editor.Focused && target != editor;
         if (target == draftSearch) FocusDraftSearch();
         else target.Focus();
-        if (leavingEditor && !editor.Focused && lab.Input().Length != 0)
+        if (leavingEditor && !editor.Focused && HasComposition)
         {
             // Preserve the engine's page, highlight, pending choice and insertion point.
             draftCompositionSuspended = true;

@@ -27,6 +27,7 @@ internal sealed partial class SystemInputHost : IDisposable
     private readonly Timer modelTimer;
     private TrialCloudDecoder borrowed;
     private int? borrowedLimit;
+    private int borrowedRemPid;
     private readonly bool isolated;
     private bool testLogin;
     private TypingWindow.SystemComposition composition;
@@ -98,6 +99,7 @@ internal sealed partial class SystemInputHost : IDisposable
             pipe = new SystemInputPipe(composition, settings: settings);
             StartupError = null;
             if (isolated) return;
+            pipe.StartSearch();
             EditorChanged();
             published = $"{Environment.ProcessId}:{pipe.Name}";
             Store(Key, slot, published);
@@ -130,12 +132,14 @@ internal sealed partial class SystemInputHost : IDisposable
         var window = editor();
         var decoder = window?.AvailableInputModel;
         int? limit = decoder == null ? null : window.InputSyllables;
-        if (decoder == borrowed && limit == borrowedLimit && !link.ModelChanged) return;
+        int remPid = decoder == null ? 0 : window.InputRemPid;
+        if (decoder == borrowed && limit == borrowedLimit && remPid == borrowedRemPid && !link.ModelChanged) return;
         try
         {
             link.Call(new(EngineOp.Model, Model: decoder == null ? null : window.DescribeInputModel()));
             borrowed = decoder;
             borrowedLimit = limit;
+            borrowedRemPid = remPid;
             link.ModelChanged = false;
         }
         catch (Exception e) when (e is IOException or InvalidOperationException or Win32Exception or
@@ -143,6 +147,7 @@ internal sealed partial class SystemInputHost : IDisposable
         {
             borrowed = null;
             borrowedLimit = null;
+            borrowedRemPid = 0;
         }
     }
 
@@ -191,7 +196,12 @@ internal sealed partial class SystemInputHost : IDisposable
 
     // The installer is part of this exact build. Do not load a second copy
     // from the application directory or require a separate installer update.
-    private static async Task<int> ComponentAsync(string operation)
+    // Preparing the helper and starting a process can take longer than painting
+    // the entire dialog, even before the first asynchronous wait.
+    private static Task<int> ComponentAsync(string operation) =>
+        Task.Run(() => RunComponentAsync(operation));
+
+    private static async Task<int> RunComponentAsync(string operation)
     {
         bool elevated = operation is "--install" or "--uninstall";
         using var image = typeof(SystemInputHost).Assembly.GetManifestResourceStream(Setup)
@@ -259,7 +269,7 @@ internal sealed partial class SystemInputHost : IDisposable
     {
         if (!HasSetup || await ComponentAsync("--verify") != 0)
             throw new InvalidDataException("内置的 32 位或 64 位 Windows 输入组件校验失败。");
-        await ReadStatusAsync();
+        await ReadStatusAsync(ComponentAsync);
     }
 
     private static InvalidOperationException ComponentError(string op, int code)
@@ -288,13 +298,13 @@ internal sealed partial class SystemInputHost : IDisposable
         if (code != 0) throw ComponentError(op, code);
     }
 
-    private static async Task<int> ReadStatusAsync()
+    private static async Task<int> ReadStatusAsync(Func<string, Task<int>> component)
     {
-        int code = await ComponentAsync("--status");
+        int code = await component("--status");
         if (code is ChangePending or StateUnavailable)
         {
             await Task.Delay(200);
-            code = await ComponentAsync("--status");
+            code = await component("--status");
         }
         // A partial account activation needs repair, not another UAC prompt.
         if (code == ChangePending) return UserDisabled;
@@ -303,7 +313,26 @@ internal sealed partial class SystemInputHost : IDisposable
     }
 
     internal async Task<int> StatusAsync() => isolated ? (Running ? 0 : Missing) :
-        HasSetup ? await ReadStatusAsync() : throw new InvalidOperationException("缺少系统输入组件。");
+        HasSetup ? await ReadStatusAsync(ComponentAsync) : throw new InvalidOperationException("缺少系统输入组件。");
+
+    // Share only the read-only preview between settings windows. Every change
+    // still checks the current installation and account immediately before use.
+    private Task<int> settingsStatus;
+    private long statusStarted;
+
+    internal Task<int> SettingsStatusAsync()
+    {
+        if (isolated) return StatusAsync();
+        if (componentUpgrade is { IsCompleted: false }) return StatusAfterUpgradeAsync();
+        long now = Environment.TickCount64;
+        if (settingsStatus == null || settingsStatus.IsCompleted &&
+            (!settingsStatus.IsCompletedSuccessfully || now - statusStarted >= 30_000))
+        {
+            statusStarted = now;
+            settingsStatus = StatusAsync();
+        }
+        return settingsStatus;
+    }
 
     internal void SetLogin(bool enabled)
     {
@@ -316,15 +345,23 @@ internal sealed partial class SystemInputHost : IDisposable
         else if (AtLogin) Store(LoginKey, LoginValue, null);
     }
 
-    internal async Task ChangeAsync(bool enable, bool login, bool remove = false)
+    internal Task ChangeAsync(bool enable, bool login, bool remove = false) =>
+        ApplyChangeAsync(enable, login, remove, repairStatus: null);
+
+    // A maintenance button only acts on the already enabled input method.
+    // Never commit a login switch or enable an unconfigured account here.
+    internal Task RepairAsync(int displayedStatus) =>
+        ApplyChangeAsync(enable: true, login: false, remove: false, repairStatus: displayedStatus);
+
+    private async Task ApplyChangeAsync(bool enable, bool login, bool remove, int? repairStatus)
     {
-        if (Busy) return;
+        if (Busy) throw new InvalidOperationException("正在处理系统输入法设置。");
         // An isolated desktop exercises the same switch and engine without
         // registering a profile, publishing a pipe or changing login settings.
         if (isolated)
         {
             if (enable) Start(); else Stop();
-            SetLogin(enable && login);
+            if (!repairStatus.HasValue) SetLogin(enable && login);
             return;
         }
         if (OtherCopy) throw new InvalidOperationException("另一份 RAMREMPad 已启用系统输入，请先在那份程序中关闭。");
@@ -332,6 +369,8 @@ internal sealed partial class SystemInputHost : IDisposable
         try
         {
             int status = await StatusAsync();
+            if (repairStatus.HasValue && (status != repairStatus.Value || !Configured || OtherCopy))
+                throw new InvalidOperationException("系统输入法状态已改变，请重新打开设置。");
             if (enable)
             {
                 bool configuredBefore = Configured;
@@ -344,8 +383,11 @@ internal sealed partial class SystemInputHost : IDisposable
                 try
                 {
                     await RunAsync("--enable");
-                    Store(Key, "Host", App);
-                    SetLogin(login);
+                    if (!repairStatus.HasValue)
+                    {
+                        Store(Key, "Host", App);
+                        SetLogin(login);
+                    }
                 }
                 catch
                 {
@@ -375,7 +417,11 @@ internal sealed partial class SystemInputHost : IDisposable
         {
             throw new InvalidOperationException("已取消 Windows 组件操作。", ex);
         }
-        finally { Busy = false; }
+        finally
+        {
+            settingsStatus = null;
+            Busy = false;
+        }
     }
 
     public void Dispose()

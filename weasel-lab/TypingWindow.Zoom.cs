@@ -20,7 +20,7 @@ public sealed partial class TypingWindow
     private Timer draftZoomTimer;
     private Font draftBaseUiFont;
     private Font draftScaledUiFont;
-    private DraftZoomInput draftZoomInput;
+    private DraftWindowInput draftWindowInput;
 
     internal float DraftUiScale => draftZoomPercent / 100f;
 
@@ -53,12 +53,12 @@ public sealed partial class TypingWindow
         Deactivate += (_, _) => ApplyPendingDraftZoom();
         Shown += (_, _) =>
         {
-            draftZoomInput = new DraftZoomInput(this);
-            Application.AddMessageFilter(draftZoomInput);
+            draftWindowInput = new DraftWindowInput(this);
+            Application.AddMessageFilter(draftWindowInput);
         };
         Disposed += (_, _) =>
         {
-            if (draftZoomInput != null) Application.RemoveMessageFilter(draftZoomInput);
+            if (draftWindowInput != null) Application.RemoveMessageFilter(draftWindowInput);
             draftZoomTimer.Dispose();
             draftScaledUiFont?.Dispose();
         };
@@ -320,20 +320,25 @@ public sealed partial class TypingWindow
         {
             int parameters = ((int)delta << 16) | (control ? 0x0008 : 0);
             var message = Message.Create(target.Handle, 0x020A, (IntPtr)parameters, IntPtr.Zero);
-            return draftZoomInput.PreFilterMessage(ref message);
+            return draftWindowInput.PreFilterMessage(ref message);
         }
     }
 
-    private sealed class DraftZoomInput(TypingWindow window) : IMessageFilter
+    private sealed class DraftWindowInput(TypingWindow window) : IMessageFilter
     {
         public bool PreFilterMessage(ref Message message)
         {
+            if (window.FilterDraftRestore(message)) return true;
+            if (message.Msg == 0x100 && message.WParam == (IntPtr)Keys.Escape &&
+                window.draftChrome?.CancelParagraphDrag() == true) return true;
+            if (window.FilterDraftReviewKey(message)) return true;
             const int Wheel = 0x020A;
             const int ControlDown = 0x0008;
             if (message.Msg != Wheel && (window.draftPendingZoom == null ||
                 message.Msg is not (0x0100 or 0x0201 or 0x0204 or 0x00A1))) return false;
             if (Control.FromChildHandle(message.HWnd)?.FindForm() != window) return false;
             if (message.Msg != Wheel) { window.ApplyPendingDraftZoom(); return false; }
+            if (window.popup?.FilterWheel(message) == true) return true;
 
             int delta = unchecked((short)(message.WParam.ToInt64() >> 16));
             if ((message.WParam.ToInt64() & ControlDown) == 0)

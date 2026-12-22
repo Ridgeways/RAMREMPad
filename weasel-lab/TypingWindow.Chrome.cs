@@ -63,7 +63,7 @@ public sealed partial class TypingWindow
         FlushConfirmation();
         if (DraftEditor.IsRendered != rendered)
         {
-            if (lab.Input().Length == 0) ToggleDraftView();
+            if (!HasComposition) ToggleDraftView();
             else SetDraftStatus("上屏后可切换视图");
         }
         editor.Focus();
@@ -255,6 +255,11 @@ public sealed partial class TypingWindow
 
     private void ShowDraftFileMenu()
     {
+        if (draftFileMenu?.Visible == true)
+        {
+            draftFileMenu.Close();
+            return;
+        }
         if (draftFileMenu == null)
         {
             draftFileMenu = CreateDraftPopupMenu();
@@ -434,7 +439,7 @@ public sealed partial class TypingWindow
 
     private enum DraftCommandIcon { None, File, ScrollToEnd, TabClose }
 
-    private sealed class DraftCommandButton : Button
+    private sealed class DraftCommandButton : DraftPopupButton
     {
         private bool hovered;
         private bool selected;

@@ -42,8 +42,20 @@ internal static partial class DraftUpdate
             ? DraftUpdateMode.Installer : DraftUpdateMode.Portable;
     }
 
-    internal static string PackageName(Version version, DraftUpdateMode mode) =>
-        $"RAMREMPad-v{version}-windows-x64." + (mode == DraftUpdateMode.Portable ? "zip" : "msi");
+    // Source builds are updated in their original directory by the local build.
+    internal static string PackageName(Version version, DraftUpdateMode mode) => mode switch
+    {
+        DraftUpdateMode.Portable => $"RAMREMPad-v{version}-windows-x64.zip",
+        DraftUpdateMode.Installer => $"RAMREMPad-v{version}-windows-x64.msi",
+        _ => null
+    };
+
+    internal static Version LocalBuildVersion(string root)
+    {
+        var assembly = System.Reflection.AssemblyName.GetAssemblyName(Path.Combine(root, Library));
+        if (assembly.Name != "RAMREMPad") throw new InvalidDataException();
+        return new Version(assembly.Version.ToString(3));
+    }
 
     internal static Version ParseVersion(string tag)
     {
@@ -64,6 +76,7 @@ internal static partial class DraftUpdate
             throw new InvalidDataException();
         var version = ParseVersion(release.GetProperty("tag_name").GetString());
         if (version <= current) return null;
+        if (mode == DraftUpdateMode.Development) return new DraftRelease(version, mode, 0, null);
         var assets = release.GetProperty("assets").EnumerateArray().ToArray();
         JsonElement Asset(string name) => assets.Single(item => item.GetProperty("name").GetString() == name);
         var file = Asset(PackageName(version, mode));
@@ -143,6 +156,7 @@ internal static partial class DraftUpdate
     internal static async Task<string> DownloadAsync(DraftRelease release, string work,
         IProgress<int> progress, CancellationToken token, HttpClient client = null)
     {
+        if (release.Package == null) throw new InvalidDataException("源码构建不下载公开安装包。");
         client ??= Web;
         string sums = await ReadTextAsync(client, release.DownloadRoot + Sums, 65536, token).ConfigureAwait(false);
         string expected = ReadChecksum(sums, release);

@@ -16,6 +16,9 @@ public sealed partial class TypingWindow
     private sealed record LocalServiceLaunch(string Endpoint, string Executable, string[] Arguments, string WorkingDirectory = null,
         Dictionary<string, string> Environment = null, bool Enabled = true, string CommandLine = null);
     private TrialCloudDecoder draftCandidateDecoder;
+    // Installed only for a single system composition. Never put application
+    // text in the editor context, shared decoder or its fallback requests.
+    private Func<TrialModelCandidateRequest, CancellationToken, Task<TrialModelCandidateResult>> systemContextPrediction;
     private CancellationTokenSource draftCandidateRequest;
     private int draftCandidateRevision;
     private string draftCandidateKeys = "";
@@ -53,6 +56,7 @@ public sealed partial class TypingWindow
 
     private void TrackDraftCandidateKeys(string keys)
     {
+        if (keys.Length == 0) systemContextPrediction = null;
         // Observe every edit, even if debounce or a busy worker hides it from
         // the next request. Backspacing and retyping must start a fresh prefix.
         if (keys.Length <= draftCandidateKeys.Length || !keys.StartsWith(draftCandidateKeys, StringComparison.Ordinal) ||
@@ -83,6 +87,16 @@ public sealed partial class TypingWindow
         return count;
     }
 
+    // Enforce manual choices even with older backends and learned words.
+    private string RespectInlineChoices(string text)
+    {
+        if (inlineShapes.Fixed == null || text == null) return text;
+        var actual = text.EnumerateRunes().GetEnumerator();
+        foreach (var expected in inlineShapes.Fixed.EnumerateRunes())
+            if (!actual.MoveNext() || expected.Value != '.' && expected != actual.Current) return null;
+        return actual.MoveNext() ? null : text;
+    }
+
     private async void SendDraftCandidateIfDue()
     {
         if (!requestPending || draftCandidateRequest != null || draftLocalServiceStartup != null || Environment.TickCount64 < requestAt) return;
@@ -105,6 +119,7 @@ public sealed partial class TypingWindow
         }
         var decoder = draftCandidateDecoder;
         if (decoder == null || EligibleKeys() is not { } keys) return;
+        var predict = IsSystemInput ? systemContextPrediction : null;
         string context = ContextBeforeCaret();
         string prefix = selectedPreeditPrefix;
         // A manual selection remains part of Rime's input until the last segment
@@ -120,8 +135,14 @@ public sealed partial class TypingWindow
         }
         var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys[offset..],
             preeditText[prefix.Length..], context + prefix, nativeCandidates, DraftWholeSyllables, draftCompositionId);
+        var prediction = request;
+        if (inlineShapes.Fixed != null)
+        {
+            if (inlineShapes.ModelKeys == null) return;
+            prediction = request with { Keys = inlineShapes.ModelKeys, FixedCharacters = inlineShapes.Fixed };
+        }
         if (DraftUsesXiaohe)
-            draftSubmittedSyllables = Math.Max(draftSubmittedSyllables, CompleteXiaoheSyllables(keys));
+            draftSubmittedSyllables = Math.Max(draftSubmittedSyllables, CompleteXiaoheSyllables(prediction.Keys));
         int revision = draftCandidateRevision;
         // The local bridge waits up to five seconds for its worker and then reports a timeout.
         using var work = new CancellationTokenSource(TimeSpan.FromSeconds(6));
@@ -130,9 +151,11 @@ public sealed partial class TypingWindow
         long started = Environment.TickCount64;
         try
         {
-            var result = await decoder.RefineCandidateAsync(request, work.Token);
+            var result = predict == null ? await decoder.RefineCandidateAsync(prediction, work.Token)
+                : await predict(prediction, work.Token);
             if (!IsCurrentCandidateRequest() || work.IsCancellationRequested ||
-                EligibleKeys() != keys || selectedPreeditPrefix != prefix || ContextBeforeCaret() != context) return;
+                EligibleKeys() != keys || selectedPreeditPrefix != prefix || ContextBeforeCaret() != context ||
+                predict != systemContextPrediction) return;
             draftCandidateConnected = true;
             draftCandidateError = null;
             string candidate = result.Candidate;
@@ -144,7 +167,7 @@ public sealed partial class TypingWindow
             if (candidate != null && RimeLab.UsesInlineAuxiliary(request.Keys, request.Scheme) &&
                 !lab.MatchesInlineAuxiliary(lab.DelimitInlineShapes(keys, offset)[offset..], candidate)) candidate = null;
             string native = nativeCandidates[Math.Clamp(lab.HighlightedIndex(), 0, nativeCandidates.Length - 1)];
-            candidate = ProtectLocalWords(request, native, candidate);
+            candidate = RespectInlineChoices(ProtectLocalWords(request, native, candidate));
             draftCandidateEvaluated = result.Evaluated;
             checkedMode = candidate == null ? "skip" : "whole";
             checkedMs = Environment.TickCount64 - started;
@@ -187,10 +210,13 @@ public sealed partial class TypingWindow
         TrialDraftSession.Code[] replay = null)
     {
         string keys = request.Keys, scheme = request.Scheme;
+        bool inline = RimeLab.UsesInlineAuxiliary(keys, scheme);
         if (original.Length is < 2 or > 128 || keys.Length > 384 || !lab.HasInputScheme(scheme) ||
-            (replay == null && scheme != lab.CurrentInputScheme) || keys.Contains('/') ||
+            (replay == null && scheme != lab.CurrentInputScheme) ||
+            (keys.Contains('/') && (!inline || replay != null)) ||
             RimeLab.AuxiliaryShapeStart(keys, scheme) >= 0) return candidate;
-        bool preferences = lab.HasReviewPreferredWords && !keys.Any(char.IsAsciiDigit);
+        bool constrained = inline || keys.Any(char.IsAsciiDigit);
+        bool preferences = lab.HasReviewPreferredWords && (!constrained || replay == null);
         string mask = candidate == null || candidate == original ? "" :
             lab.LearnedWordMask(original, replay == null ? null : keys, scheme);
         if (mask.Length == 0 && !preferences) return candidate;
@@ -202,17 +228,48 @@ public sealed partial class TypingWindow
         if (!HanText.TryHanOffsets(proposed, count, out var output))
             return mask.Length == 0 ? candidate : original;
 
+        // Without a manually confirmed prefix, do not splice half a prediction onto
+        // a learned word. Keep a contiguous edit together if it crosses
+        // the word boundary. Unchanged characters separate independent edits.
+        if (IsSystemInput && replay == null && string.IsNullOrEmpty(request.Context) && mask.Length != 0)
+        {
+            int start = 0;
+            char[] expanded = null;
+            for (int end = 0; end <= count; end++)
+            {
+                if (end < count && !original.AsSpan(source[end]..source[end + 1])
+                    .SequenceEqual(proposed.AsSpan(output[end]..output[end + 1]))) continue;
+                var edit = mask.AsSpan(start, end - start);
+                if (edit.Contains('1') && edit.Contains('0'))
+                    Array.Fill(expanded ??= mask.ToCharArray(), '1', start, edit.Length);
+                start = end + 1;
+            }
+            if (expanded != null) mask = new string(expanded);
+        }
+
         // Reuse the editor's syllable alignment for full pinyin, double pinyin
         // and delimited input. Explicit tones and shape codes take priority.
         var codes = replay;
         if (preferences && codes == null)
         {
             using var pending = new TrialDraftSession();
-            pending.RecordCommit(0, original, keys, TrialDraftSession.Selection.None, request.Preedit, scheme);
+            pending.RecordCommit(0, original, inline ? lab.DelimitInlineShapes(keys) : keys,
+                TrialDraftSession.Selection.None, request.Preedit, scheme);
             codes = pending.CodesFor(0, original.Length);
         }
         if (preferences && codes.Length != count) preferences = false;
         if (!preferences && mask.Length == 0) return candidate;
+        string[] bare = null;
+        if (preferences && constrained)
+        {
+            bare = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                var glyph = Rune.GetRuneAt(original, source[i]);
+                bare[i] = ReviewSpellingForLearning(codes[i], glyph, glyph);
+                if (bare[i] == null) { preferences = false; break; }
+            }
+        }
         var merged = new StringBuilder(proposed.Length);
         for (int i = 0; i < count;)
         {
@@ -221,12 +278,25 @@ public sealed partial class TypingWindow
                 int length = Math.Min(4, count - i);
                 for (; length >= 2; length--)
                 {
-                    string spelling = scheme == RimeLab.FullPinyinSchema
+                    string spelling = bare != null
+                        ? string.Join(scheme == RimeLab.FullPinyinSchema ? "'" : "", bare, i, length)
+                        : scheme == RimeLab.FullPinyinSchema
                         ? string.Join("'", codes.Skip(i).Take(length).Select(code => code.Keys))
                         : string.Concat(codes[i].Keys, codes[i + 1].Keys,
                             length >= 3 ? codes[i + 2].Keys : "", length == 4 ? codes[i + 3].Keys : "");
                     string word = lab.ReviewPreferredWord(spelling, scheme);
-                    if (word == null || !HanText.TryHanOffsets(word, length, out _)) continue;
+                    if (word == null || !HanText.TryHanOffsets(word, length, out var target)) continue;
+                    if (constrained)
+                    {
+                        // Check the original filters again before inserting a
+                        // pending word that is not in the native dictionary yet.
+                        bool allowed = true;
+                        for (int j = 0; j < length && allowed; j++)
+                            if (bare[i + j] != codes[i + j].Keys)
+                                allowed = ReviewSpellingForLearning(codes[i + j], Rune.GetRuneAt(original, source[i + j]),
+                                    Rune.GetRuneAt(word, target[j])) != null;
+                        if (!allowed) continue;
+                    }
                     // Background checks can preserve an accepted word, never
                     // insert a different historical spelling into the document.
                     if (replay != null && !original.AsSpan(source[i], source[i + length] - source[i]).SequenceEqual(word)) continue;
@@ -302,6 +372,7 @@ public sealed partial class TypingWindow
 
         private SharedLocalService((string Host, int Port) key) => this.key = key;
         internal Process OwnedProcess { get; private set; }
+        internal LocalServiceLaunch OwnedLaunch { get; private set; }
         internal Task Ready { get; private set; }
 
         internal static SharedLocalService Acquire(TrialCloudDecoder decoder, LocalServiceLaunch launch, out bool first)
@@ -333,7 +404,8 @@ public sealed partial class TypingWindow
                 bool existing = await LocalPortIsListeningAsync(decoder.Endpoint, token);
                 token.ThrowIfCancellationRequested();
                 if (existing) return;
-                OwnedProcess = StartDraftLocalServiceProcess(ValidateDraftLocalServiceLaunch(launch, launch.Endpoint));
+                OwnedLaunch = ValidateDraftLocalServiceLaunch(launch, launch.Endpoint);
+                OwnedProcess = StartDraftLocalServiceProcess(OwnedLaunch);
                 await WaitForDraftLocalServiceAsync(OwnedProcess, decoder, token);
             }
             finally
@@ -627,7 +699,7 @@ public sealed partial class TypingWindow
                     if (!SendNavigation(PageDownKey)) break;
                 int index = Array.IndexOf(nativeCandidates, "公");
                 require(index >= 0, "未找到可手选的「公」 · " + input);
-                Choose(("公", index), TrialDraftSession.Selection.Number);
+                Choose(new("公", index), TrialDraftSession.Selection.Number);
                 fixture.PartialReply = reply;
                 require(DispatchEditorCharacter('0') && lab.Input() == input + "0" &&
                     CandidatePopup.FormatPreedit(preeditText) == "公 yì", "分段选词声调显示错误 · " + preeditText);
@@ -640,6 +712,47 @@ public sealed partial class TypingWindow
                 require(DispatchEditorCharacter(key) && lab.Input().Length == 0 && draft.Text == expected,
                     "分段选词上屏丢失或重复已选文字 · " + draft.Text);
             }
+            fixture.PartialReply = null;
+            fixture.ExpectedScheme = RimeLab.XiaoheSchema;
+            require(lab.SelectInputScheme(fixture.ExpectedScheme), "无法切换回小鹤双拼");
+            ApplyDraftInputOptions(draftInputOptions);
+            foreach (string reply in new[] { "一二者网络", "一二这网络" })
+            {
+                DraftEditor.DocumentText = sample;
+                DraftEditor.SetSourceSelection(sample.Length, 0);
+                foreach (char key in "yiervewhlo") require(DispatchEditorCharacter(key), "间接辅预测组字失败");
+                require(SendNavigation(TabKey) && SendNavigation(TabKey) && SendNavigation(TabKey) &&
+                    DispatchEditorCharacter('/') && DispatchEditorCharacter('q'), "未能定位中间音节");
+                fixture.FixedReply = reply;
+                Choose(CandidateEntries().First(e => e.Text == "者"), TrialDraftSession.Selection.Pointer);
+                require(lab.Input() == "yierve/qwhlo" && selectedPreeditPrefix == "" && draft.Text == sample,
+                    "本地预测前已经提交了部分拼音");
+                string native = nativeCandidates[0];
+                await waitUntil(() => checkedMode != null && fixture.FixedReply == null);
+                require(CurrentCandidate() == (reply[2] == '者' ? reply : native) && draft.Text == sample,
+                    "未按已选字约束整串预测");
+                CancelComposition();
+            }
+            DraftEditor.DocumentText = sample;
+            DraftEditor.SetSourceSelection(sample.Length, 0);
+            // Use a fresh prefix. Earlier picks learned a protected phrase in
+            // this same temporary dictionary, which must outrank a prediction.
+            fixture.TailReply = "伍肆叁者";
+            foreach (char key in "wusisjve/q") require(DispatchEditorCharacter(key), "句尾间接辅预测组字失败");
+            require(pickingInlineGlyph && !PrepareConfirmation(' '),
+                "确认末字仍在等待下一次预测");
+            await waitUntil(() => checkedMode != null);
+            var picks = CandidateEntries();
+            require(picks[0] is { Text: "者", NativeIndex: -1 } && popup.ShapeHintAt(0) == "qe" &&
+                picks.Count(e => e.Text == "者") == 1, "预测的末字未显示形码或挤占多个位置");
+            fixture.FixedReply = "五四三这";
+            require(DispatchEditorCharacter(' ') && lab.Input() == "wusisjve/q" && draft.Text == sample &&
+                inlineShapes.Fixed == "...者" && CurrentCandidate() == fixture.TailReply && !PrepareConfirmation(' '),
+                "预测的末字未单独锁定，或整句确认仍等待后台换词");
+            await waitUntil(() => checkedMode != null && fixture.FixedReply == null);
+            string shown = CandidateEntries()[0].Text;
+            require(shown.EndsWith("者") && DispatchEditorCharacter(' ') && lab.Input() == "" && draft.Text == sample + shown,
+                "预测覆盖了末字，或第二次空格提交的内容与可见整句不符");
         }
         finally
         {
@@ -662,6 +775,8 @@ public sealed partial class TypingWindow
 
         internal bool HeldRequestStarted => started.Task.IsCompleted;
         internal string PartialReply { get; set; }
+        internal string FixedReply { get; set; }
+        internal string TailReply { get; set; }
         internal string ExpectedScheme { get; set; } = RimeLab.FullPinyinSchema;
         internal int? ExpectedWholeSyllables { get; set; }
         internal string CompositionId { get; private set; }
@@ -687,7 +802,19 @@ public sealed partial class TypingWindow
             }
             else require(!payload.TryGetProperty("compositionId", out _) && !payload.TryGetProperty("wholeSyllables", out _),
                 "非实时预测请求携带了实时组字参数");
-            if (PartialReply != null)
+            string constrained = null;
+            if (payload.TryGetProperty("fixedCharacters", out var fixedCharacters))
+            {
+                bool atTail = keys == "wusisjve";
+                require(FixedReply != null && fixedCharacters.GetString() == (atTail ? "...者" : "..者..") &&
+                    (atTail || keys == "yiervewhlo") &&
+                    payload.GetProperty("context").GetString() == context &&
+                    payload.GetProperty("candidates").EnumerateArray().All(item => item.GetString()[atTail ? 3 : 2] == '者'),
+                    "整串拼音、已选字位置或预测语境有误");
+                constrained = FixedReply;
+                FixedReply = null;
+            }
+            else if (PartialReply != null)
                 require(keys == "yi0" && payload.GetProperty("preedit").GetString() == "yi0" &&
                     payload.GetProperty("context").GetString() == context + "公", "已选的「公」未与待选音节分开");
             else
@@ -700,7 +827,7 @@ public sealed partial class TypingWindow
             }
             if (keys == "zheli") return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             string candidate = keys == "youxiang" ? "油箱" : keys == "shijie" &&
-                payload.GetProperty("candidates").EnumerateArray().Any(item => item.GetString() == "世界") ? "视界" : PartialReply;
+                payload.GetProperty("candidates").EnumerateArray().Any(item => item.GetString() == "世界") ? "视界" : constrained ?? PartialReply ?? TailReply;
             string result = keys switch
             {
                 "shijie" or "youxiang" => JsonSerializer.Serialize(new { candidate, evaluated = true }),

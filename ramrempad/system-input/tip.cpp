@@ -2,11 +2,14 @@
 #include "keys.h"
 #include "field.h"
 #include "languagebar.h"
+#include "searchview.h"
 
 namespace rrp {
 static LONG live = 0;
 #ifdef RRP_TEST_CLIENT
 static Ptr<ITfKeyEventSink> testKeys;
+static bool testSearch = false;
+static SearchView* testView = nullptr;
 #endif
 static constexpr GUID extended = {0x6e4e2102,0xf9cd,0x433d,{0xb4,0x96,0x30,0x3c,0xe0,0x3a,0x65,0x07}};
 // ITfTextInputProcessorEx is missing from older MinGW headers.
@@ -67,10 +70,11 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
     HWND timerWindow = nullptr, field = nullptr;
     uint64_t generation = 1;
     Client pipe;
+    SearchView searchView;
     bool advised = false, composing = false, busy = false;
     HWND shiftField = nullptr;
     Ptr<ITfContext> shiftContext;
-    bool restricted = false;
+    bool restricted = false, console = false;
 
     static LRESULT CALLBACK timerProc(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         if (message == WM_TIMER && w == 1) {
@@ -109,6 +113,7 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         clearShift();
         composing = false;
         watch(false);
+        searchView.destroy();
         field = nullptr;
         pipe.close(); // host discards the uncommitted suffix on disconnect
         selection.reset();
@@ -141,7 +146,12 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         Ptr<ITfRange> range;
         range.reset(selected.range);
         selected.range->Release();
-        if (sensitive(ctx, cookie, range.get())) return S_FALSE;
+        Ptr<ITfRange> caret;
+        if (range->Clone(caret.put()) != S_OK || !caret ||
+            caret->Collapse(cookie, selected.style.ase == TF_AE_START ? TF_ANCHOR_START : TF_ANCHOR_END) != S_OK)
+            return S_FALSE;
+        auto access = fieldAccess(ctx, cookie, caret.get());
+        if (access == FieldAccess::Blocked) return S_FALSE;
         if (selection) {
             BOOL start = FALSE, end = FALSE;
             if (FAILED(selection->IsEqualStart(cookie, range.get(), TF_ANCHOR_START, &start)) ||
@@ -149,16 +159,26 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         }
         Ptr<ITfInsertAtSelection> insert;
         if (!insert.query(ctx)) return S_FALSE;
-        Ptr<ITfRange> caret;
-        if (FAILED(range->Clone(caret.put())) || !caret) return S_FALSE;
-        caret->Collapse(cookie, selected.style.ase == TF_AE_START ? TF_ANCHOR_START : TF_ANCHOR_END);
-        locate(ctx, cookie, caret.get(), field, packet);
+        if (packet.command != Command::Pick) locate(ctx, cookie, caret.get(), field, packet);
+        bool displayHere = pipe.inContainer();
+#ifdef RRP_TEST_CLIENT
+        displayHere = testSearch;
+        testView = &searchView;
+#endif
+        if (displayHere && searchView.prepare(ctx, field)) packet.modifiers |= withPopup;
         origin = {};
         ClientToScreen(field, &origin);
         moved = false;
         if (!current(ctx, packet)) return S_FALSE;
         Response response{};
-        if (!pipe.send(packet, response) || !current(ctx, packet)) return S_FALSE;
+        Surroundings nearby;
+        BOOL collapsed = FALSE;
+        bool include = composing && selection && !console && !selected.style.fInterimChar &&
+            access == FieldAccess::Text && pipe.mayRead(packet) &&
+            range->IsEqualStart(cookie, range.get(), TF_ANCHOR_END, &collapsed) == S_OK && collapsed &&
+            readSurroundings(ctx, cookie, caret.get(), nearby);
+        if (!current(ctx, packet) || !pipe.send(packet, response, include ? &nearby : nullptr) ||
+            !current(ctx, packet)) return S_FALSE;
         if (response.length) {
             Ptr<ITfRange> inserted;
             HRESULT hr = insert->InsertTextAtSelection(cookie, 0, response.text, (LONG)response.length, inserted.put());
@@ -172,6 +192,7 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         if (generation != packet.context) return S_OK;
         composing = response.composing();
         selection.reset(composing && !response.length ? range.get() : nullptr);
+        if (searchView.available()) searchView.present(response);
         watch(composing);
         if (packet.command == Command::Toggle && eaten) setEnglish(response.english());
         return S_OK;
@@ -213,13 +234,19 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         if (!composing || busy || !active) return;
         if (GetFocus() != field) { cancel(); return; }
         Packet p;
+        if (searchView.takePointer(p)) { execute(active.get(), p); return; }
         p.command = Command::Check;
         p.context = generation;
         p.window = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(field));
+        if (searchView.available()) {
+            p.modifiers |= withPopup;
+            p.key = searchView.revision();
+        }
         Response state{};
         // A quiet popup does not need to take an edit lock on every tick.
         // A pointer commit stays queued until its original field is checked.
         if (!pipe.send(p, state) || (!state.eaten() && !state.composing())) { cancel(); return; }
+        if (searchView.available()) searchView.present(state);
         POINT now{};
         ClientToScreen(field, &now);
         if (!state.eaten() && !moved && now.x == origin.x && now.y == origin.y) return;
@@ -318,6 +345,7 @@ public:
         if (!mgr) return E_INVALIDARG;
         if (manager) Deactivate();
         restricted = (flags & TF_TMAE_SECUREMODE) != 0;
+        console = (flags & TF_TMAE_CONSOLE) != 0;
         if (restricted) return S_OK;
         manager.reset(mgr);
         tid = client;

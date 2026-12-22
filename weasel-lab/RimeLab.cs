@@ -540,12 +540,24 @@ public partial class RimeLab : IDisposable
     }
 
     public virtual void Clear() => RimeClearComposition(Session);
+    // Reopen a frozen run without replaying number, punctuation or shape
+    // keys as new selection commands.
+    internal virtual bool RestoreSpelling(string keys)
+    {
+        if (string.IsNullOrEmpty(keys) || Input().Length != 0) return false;
+        if (RimeSetInput(Session, keys) != 0 && Input() == keys) return true;
+        Clear();
+        return false;
+    }
     public bool Press(char key) => PressKey(key);
     public virtual bool PressKey(int key, int modifiers = 0) => RimeProcessKey(Session, key, modifiers) != 0;
     public virtual bool SelectCandidate(int index) => index >= 0 &&
         RimeSelectCandidateOnCurrentPage(Session, (UIntPtr)(uint)index) != 0;
 
-    internal virtual bool TryDeleteUserCandidate(int index, string expectedText)
+    internal virtual bool TryDeleteUserCandidate(int index, string expectedText) =>
+        DeleteUserCandidate(index, expectedText, automatic: false);
+
+    private bool DeleteUserCandidate(int index, string expectedText, bool automatic)
     {
         if (index < 0 || string.IsNullOrEmpty(expectedText)) return false;
 
@@ -573,9 +585,21 @@ public partial class RimeLab : IDisposable
         var result = new byte[2];
         if (RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) == 0 ||
             result[0] != (byte)'1' || RimeDeleteCandidateOnCurrentPage(Session, (UIntPtr)(uint)index) == 0) return false;
-        foreach (var key in root.reviewPreferences.Where(p => p.Value.Text == expectedText).Select(p => p.Key).ToArray())
-            root.reviewPreferences.Remove(key);
+        if (!automatic)
+            foreach (var key in root.reviewPreferences.Where(p => p.Value.Text == expectedText).Select(p => p.Key).ToArray())
+                root.reviewPreferences.Remove(key);
         return true;
+    }
+
+    internal virtual int UserCommitCount(int index)
+    {
+        if (index < 0) return 0;
+        RimeSetProperty(Session, "ramrempad_commits", "");
+        RimeSetProperty(Session, "ramrempad_probe_commits", index.ToString(CultureInfo.InvariantCulture));
+        byte[] buffer = new byte[16];
+        if (RimeGetProperty(Session, "ramrempad_commits", buffer, (UIntPtr)buffer.Length) == 0) return 0;
+        int end = Array.IndexOf(buffer, (byte)0);
+        return end > 0 && int.TryParse(buffer.AsSpan(0, end), CultureInfo.InvariantCulture, out int count) ? count : 0;
     }
 
     public virtual void SetOption(string option, bool enabled) => RimeSetOption(Session, option, enabled ? 1 : 0);
@@ -622,12 +646,105 @@ public partial class RimeLab : IDisposable
         return result == null ? keys : result.Append(keys, copied, keys.Length - copied).ToString();
     }
 
-    internal virtual int CurrentInlineShapeSlot(string keys)
+    private const string InlinePinProperty = "ramrempad_inline_pins";
+    private string ReadInlinePins(string keys)
+    {
+        byte[] bytes = new byte[keys.Length * 4 + 1];
+        if (RimeGetProperty(Session, InlinePinProperty, bytes, (UIntPtr)bytes.Length) == 0) return "";
+        int length = Array.IndexOf(bytes, (byte)0);
+        return length > 0 ? Encoding.UTF8.GetString(bytes, 0, length) : "";
+    }
+
+    // Pins travel with their slash in Lua. Expose them by pending syllable to
+    // the UI and the decoder. No raw spelling, confirmed prefix or user word
+    // is rewritten when the cursor moves back to the end.
+    internal readonly record struct InlineState(int Slot, string Fixed = null, string ModelKeys = null,
+        string RawLeft = null, string RawRight = null);
+
+    internal virtual InlineState InlineShapes(string keys)
     {
         int start = ConfirmedKeyCount();
         int caret = ReadKeyPosition("ramrempad_caret_pos", keys.Length);
-        if (caret <= start || caret > keys.Length) return -1;
-        return InlineShapeSlot(DelimitInlineShapes(keys[..caret], start).AsSpan(start));
+        if (start < 0 || start >= keys.Length || caret > keys.Length) return new(-1);
+        string before = caret <= start ? "" : DelimitInlineShapes(keys[..caret], start)[start..];
+        int slot = InlineShapeSlot(before);
+        string pins = ReadInlinePins(keys);
+        if (pins.Length == 0) return new(slot);
+        var selected = pins.EnumerateRunes().Skip(keys.AsSpan(0, start).Count('/')).ToArray();
+        if (selected.Length == 0) return new(slot);
+        var pending = DelimitInlineShapes(keys, start).AsSpan(start);
+        var input = pending;
+        var mask = new StringBuilder();
+        var model = new StringBuilder();
+        // Rime only expands the spelling left of the caret. Reuse the same
+        // syllable boundaries for pins in the raw suffix and unmatched input.
+        var display = new StringBuilder();
+        int slash = 0, syllable = 0, displayCaret = -1;
+        while (!input.IsEmpty)
+        {
+            if (pending.Length - input.Length == before.Length) displayCaret = display.Length;
+            if (input[0] is ' ' or '\x60') { input = input[1..]; continue; }
+            if (input.Length < 2 || !IsDoublePinyinSyllable(input[..2], XiaoheSchema)) break;
+            var original = input;
+            int size = input.Length > 2 && input[2] is '7' or '8' or '9' or '0' ? 3 : 2;
+            model.Append(input[..size]);
+            input = input[size..];
+            int length = XiaoheInlineAuxiliaryLength(input);
+            if (display.Length > 0) display.Append(' ');
+            // A locked character supersedes even a bare / or a one-key shape.
+            // The worker only accepts complete pairs, so omit just that filter.
+            if (length > 0 && slash < selected.Length && selected[slash].Value != '-')
+            {
+                string glyph = selected[slash].ToString();
+                mask.Append(glyph);
+                if (caret < keys.Length && syllable == slot)
+                    display.Append(original[..(size + length)]);
+                else display.Append(glyph);
+                // Backspacing the suffix can expose a pin at the end. This
+                // is still a resolved slot, not a newly opened picker.
+                if (caret == keys.Length && length == input.Length) slot = -1;
+            }
+            else
+            {
+                mask.Append('.');
+                model.Append(input[..length]);
+                display.Append(original[..(size + length)]);
+            }
+            if (length > 0) slash++;
+            syllable++;
+            input = input[length..];
+        }
+        if (!input.IsEmpty)
+        {
+            if (display.Length > 0) display.Append(' ');
+            display.Append(input);
+        }
+        if (caret == keys.Length) displayCaret = display.Length;
+        string raw = display.ToString();
+        return new(slot, mask.ToString(), input.IsEmpty ? model.ToString() : null,
+            displayCaret < 0 ? null : raw[..displayCaret],
+            displayCaret < 0 || displayCaret == raw.Length ? null : raw[displayCaret..].TrimStart());
+    }
+
+    internal virtual bool PinInlineCandidate(int index, bool onlyIfUnique = false)
+    {
+        string keys = Input();
+        if (!InlineAuxiliaryShapeEnabled || !keys.Contains('/')) return false;
+        int slot = InlineShapes(keys).Slot;
+        int caret = ReadKeyPosition("ramrempad_caret_pos", keys.Length);
+        if (slot < 0 || caret > keys.Length) return false;
+        var candidates = Candidates();
+        if ((uint)index >= (uint)candidates.Length) return false;
+        string glyph = InlineChoice(candidates[index], slot);
+        if (glyph == null) return false;
+        // The page is a fast precheck. Check all translations in case another
+        // selectable glyph is on a later page. A bare trigger never auto-picks.
+        if (onlyIfUnique && (caret == 0 || !char.IsAsciiLetterLower(keys[caret - 1]) ||
+            UniqueInlineChoice(CandidateTexts(), slot)?.Glyph != glyph)) return false;
+        int slashes = keys.AsSpan(0, caret).Count('/');
+        if (slashes == 0) return false;
+        RimeSetProperty(Session, onlyIfUnique ? "ramrempad_auto_pin_choice" : "ramrempad_pin_choice", glyph);
+        return CaretAtEnd() && ReadInlinePins(keys).EnumerateRunes().ElementAtOrDefault(slashes - 1).ToString() == glyph;
     }
 
     // The inline translator returns a whole phrase even when only one
@@ -650,11 +767,37 @@ public partial class RimeLab : IDisposable
         return -1;
     }
 
-    internal string InlineShapeHint(string candidate, int slot)
+    // Count the same distinct glyphs as the picker. Emoji expansions and
+    // phrases that differ only before the chosen syllable add no new choice.
+    internal static (int Index, string Glyph)? UniqueInlineChoice(IEnumerable<string> candidates, int slot)
+    {
+        (int Index, string Glyph)? only = null;
+        int index = 0;
+        foreach (string text in candidates)
+        {
+            string glyph = InlineChoice(text, slot);
+            if (glyph != null)
+            {
+                if (only == null) only = (index, glyph);
+                else if (only.Value.Glyph != glyph) return null;
+            }
+            index++;
+        }
+        return only;
+    }
+
+    // Emoji filters can insert variants after Lua has produced a page. Only a
+    // single written character at the requested syllable can be picked.
+    internal static string InlineChoice(string candidate, int slot)
     {
         if (slot < 0 || string.IsNullOrEmpty(candidate)) return null;
-        foreach (Rune glyph in candidate.EnumerateRunes())
-            if (slot-- == 0) return AuxiliaryShapeCode(glyph.ToString());
+        var letters = candidate.EnumerateRunes();
+        while (letters.MoveNext())
+        {
+            if (slot-- != 0) continue;
+            Rune glyph = letters.Current;
+            return !letters.MoveNext() && IsPhoneticCandidateLetter(glyph) ? glyph.ToString() : null;
+        }
         return null;
     }
 
@@ -1067,7 +1210,11 @@ public partial class RimeLab : IDisposable
 
     // A manual correction is stronger evidence than an ordinary space commit.
     // Keep only short spellings, never the review, note, context or model prompt.
-    private sealed record ReviewPreference(string Text, WeakReference<object> Owner, bool Created, string Input);
+    internal sealed record ReviewWord(long Ticket, int Index, string Text);
+    private sealed record DeferredReview(string[] Keys, ReviewPreference Previous);
+    private sealed record ReviewPreference(string Text, WeakReference<object> Owner, bool Created, string Input,
+        long Ticket, DeferredReview Deferred = null, int WrittenCount = 0);
+    private long nextReviewTicket;
     private readonly Dictionary<(string Scheme, string Keys), ReviewPreference> reviewPreferences = new();
     internal virtual bool HasReviewPreferredWords => root.reviewPreferences.Count != 0;
     internal virtual string ReviewPreferredWord(string keys, string scheme) =>
@@ -1094,27 +1241,111 @@ public partial class RimeLab : IDisposable
             root.reviewPreferences.Remove(key);
     }
 
-    internal virtual void ForgetReviewPreference(object owner)
+    internal virtual void ForgetReviewPreference(object owner) => ForgetReviewWord(owner, 0);
+
+    private void ForgetReviewWord(object owner, long ticket)
     {
+        bool Matches(ReviewPreference w) => (ticket == 0 || w.Ticket == ticket) &&
+            w.Owner.TryGetTarget(out var source) && source == owner;
         foreach (var (key, word) in root.reviewPreferences.ToArray())
         {
-            if (!word.Owner.TryGetTarget(out var source) || source != owner) continue;
-            root.reviewPreferences.Remove(key);
-            // Never clear a pre-existing word's personal history on undo.
-            if (!word.Created) continue;
-            Preview("", key.Scheme, false, () =>
+            if (Matches(word))
             {
-                if (RimeSetInput(Session, word.Input) == 0 || LearnedWordMask(word.Text).Length != 0) return false;
-                return TryDeleteUserCandidate(Array.IndexOf(Candidates(), word.Text), word.Text);
-            });
+                if (word.Deferred != null) DropDeferredWord(key, word);
+                else
+                {
+                    root.reviewPreferences.Remove(key);
+                    UndoNewEntry(key.Scheme, word);
+                }
+            }
+            if (word.Deferred?.Previous is { } previous && Matches(previous))
+            {
+                if (Matches(word)) root.reviewPreferences.Remove(key);
+                else root.reviewPreferences[key] = word with { Deferred = word.Deferred with { Previous = null } };
+                UndoNewEntry(key.Scheme, previous);
+            }
         }
     }
 
-    internal virtual void LearnReviewRun(object owner, string scheme, string[] keys, string[] before,
-        string[] after, long deadline, bool selectedWord = false)
+    private void UndoNewEntry(string scheme, ReviewPreference word)
+    {
+        // Rime deletion drops the entire user ranking. Never use it for an
+        // older entry, or for a new one the user has since chosen again.
+        if (!word.Created || word.WrittenCount <= 0) return;
+        Preview("", scheme, false, () =>
+        {
+            if (RimeSetInput(Session, word.Input) == 0) return false;
+            int index = Array.IndexOf(Candidates(), word.Text);
+            return UserCommitCount(index) == word.WrittenCount && DeleteUserCandidate(index, word.Text, automatic: true);
+        });
+    }
+
+    private int NewUserCommitCount(string input, string text)
+    {
+        Clear();
+        if (RimeSetInput(Session, input) == 0) return 0;
+        int count = UserCommitCount(Array.IndexOf(Candidates(), text));
+        Clear();
+        return count;
+    }
+
+    private void DropDeferredWord((string Scheme, string Keys) key, ReviewPreference word)
+    {
+        if (word.Deferred.Previous is { } previous) root.reviewPreferences[key] = previous;
+        else root.reviewPreferences.Remove(key);
+    }
+
+    // A ticket is invalid as soon as a different correction or an explicit
+    // candidate choice supersedes it. Never recreate it from the editor's copy.
+    internal virtual void ResolveReviewWord(object owner, long ticket, bool keep)
+    {
+        if (ticket <= 0 || owner == null) return;
+        if (!keep) { ForgetReviewWord(owner, ticket); return; }
+        foreach (var (key, word) in root.reviewPreferences)
+        {
+            if (word.Ticket != ticket || word.Deferred == null ||
+                !word.Owner.TryGetTarget(out var source) || source != owner) continue;
+            DropDeferredWord(key, word);
+            if (GetOption("private_mode")) return;
+            var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 75 / 1000;
+            bool traditional = GetOption("transcription");
+            bool created = false;
+            int written = 0;
+            bool committed = Preview("", key.Scheme, false, () =>
+            {
+                SetOption("transcription", traditional);
+                SetOption("emoji_suggestion", false);
+                int row = FindLexicalCandidate(word.Input, word.Text, deadline, out bool existing);
+                // There is no native decrement for one old selection. Keep a
+                // personal word preferred and let its next real use add weight.
+                if (existing) return true;
+                if (row >= 0)
+                {
+                    if (RimeSelectCandidate(Session, (UIntPtr)(uint)row) == 0 || TakeCommit() != word.Text) return false;
+                }
+                else
+                {
+                    if (!word.Created) return false;
+                    string[] text = word.Text.EnumerateRunes().Select(r => r.ToString()).ToArray();
+                    if (!SelectReviewPhrase(word.Input, word.Deferred.Keys, text, 0, text.Length, deadline)) return false;
+                }
+                created = true;
+                written = NewUserCommitCount(word.Input, word.Text);
+                return true;
+            });
+            if (committed)
+                root.reviewPreferences[key] = word with { Deferred = null, Created = created, WrittenCount = written };
+            return;
+        }
+    }
+
+    internal virtual ReviewWord[] LearnReviewRun(object owner, string scheme, string[] keys, string[] before,
+        string[] after, long deadline, bool selectedWord = false, bool defer = false)
     {
         if (owner == null || !availableSchemes.Contains(scheme) || keys.Length == 0 ||
-            keys.Length != before.Length || keys.Length != after.Length || Stopwatch.GetTimestamp() >= deadline) return;
+            keys.Length != before.Length || keys.Length != after.Length || Stopwatch.GetTimestamp() >= deadline ||
+            GetOption("private_mode")) return [];
+        var tracked = new List<ReviewWord>();
         string separator = scheme == FullPinyinSchema ? "'" : "";
         bool traditional = GetOption("transcription");
         Preview("", scheme, false, () =>
@@ -1135,7 +1366,7 @@ public partial class RimeLab : IDisposable
                     selectedWord = false;
                     string word = string.Concat(after);
                     string input = string.Join(separator, keys);
-                    if (match?.Text != word && SelectReviewPhrase(input, keys, after, 0, keys.Length, deadline))
+                    if (match?.Text != word && SelectReviewPhrase(input, keys, after, 0, keys.Length, deadline, defer))
                     {
                         match = (input, word, keys.Length);
                         created = true;
@@ -1168,7 +1399,7 @@ public partial class RimeLab : IDisposable
                             native.Length == after.Length &&
                             FindLexicalCandidate(input, string.Concat(native[left..end]), deadline) >= 0;
                         if (aligned && FindLexicalCandidate(input, word, deadline) < 0 &&
-                            SelectReviewPhrase(input, keys, after, left, end, deadline))
+                            SelectReviewPhrase(input, keys, after, left, end, deadline, defer))
                         {
                             match = (input, word, end);
                             created = true;
@@ -1176,33 +1407,52 @@ public partial class RimeLab : IDisposable
                     }
                 }
                 if (match is not { } chosen) continue;
-                if (!created)
+                if (!defer && !created)
                 {
-                    int row = FindLexicalCandidate(chosen.Input, chosen.Text, deadline);
-                    if (row < 0 || RimeSelectCandidate(Session, (UIntPtr)(uint)row) == 0) continue;
-                    if (TakeCommit() != chosen.Text) { Clear(); continue; }
+                    int row = FindLexicalCandidate(chosen.Input, chosen.Text, deadline, out bool existing);
+                    if (row < 0) continue;
+                    if (!existing)
+                    {
+                        if (RimeSelectCandidate(Session, (UIntPtr)(uint)row) == 0) continue;
+                        if (TakeCommit() != chosen.Text) { Clear(); continue; }
+                        created = true;
+                    }
                 }
                 Clear();
-                if (chosen.Text != after[i])
+                var preferences = root.reviewPreferences;
+                var key = (scheme, ReviewSpelling(chosen.Input, scheme));
+                if (preferences.Count >= 128 && !preferences.ContainsKey(key)) preferences.Remove(preferences.Keys.First());
+                int start = chosen.End - chosen.Text.EnumerateRunes().Count();
+                var previous = preferences.GetValueOrDefault(key);
+                long ticket;
+                if (defer && previous?.Deferred != null && previous.Text == chosen.Text &&
+                    previous.Owner.TryGetTarget(out var priorOwner) && priorOwner == owner)
+                    ticket = previous.Ticket;
+                else
                 {
-                    var preferences = root.reviewPreferences;
-                    var key = (scheme, ReviewSpelling(chosen.Input, scheme));
-                    if (preferences.Count >= 128 && !preferences.ContainsKey(key)) preferences.Remove(preferences.Keys.First());
-                    preferences[key] = new(chosen.Text, new(owner), created, chosen.Input);
+                    ticket = ++root.nextReviewTicket;
+                    if (previous?.Deferred != null) previous = previous.Deferred.Previous;
+                    preferences[key] = new(chosen.Text, new(owner), created, chosen.Input, ticket,
+                        defer ? new(keys[start..chosen.End], previous) : null,
+                        !defer && created ? NewUserCommitCount(chosen.Input, chosen.Text) : 0);
                 }
+                tracked.Add(new(ticket, start, chosen.Text));
                 first = chosen.End;
                 i = first - 1;
             }
             return true;
         });
+        return tracked.ToArray();
     }
 
-    private bool SelectReviewPhrase(string input, string[] keys, string[] text, int start, int end, long deadline)
+    private bool SelectReviewPhrase(string input, string[] keys, string[] text, int start, int end, long deadline,
+        bool verifyOnly = false)
     {
         // Verify each original syllable before making a single native commit.
         // Selecting all characters in one composition lets Rime learn the word.
         for (int i = start; i < end; i++)
             if (FindLexicalCandidate(keys[i], text[i], deadline) < 0) return false;
+        if (verifyOnly) return true;
         Clear();
         if (RimeSetInput(Session, input) == 0) return false;
         try
@@ -1244,8 +1494,12 @@ public partial class RimeLab : IDisposable
         return null;
     }
 
-    private int FindLexicalCandidate(string input, string text, long deadline)
+    private int FindLexicalCandidate(string input, string text, long deadline) =>
+        FindLexicalCandidate(input, text, deadline, out _);
+
+    private int FindLexicalCandidate(string input, string text, long deadline, out bool existingUserEntry)
     {
+        existingUserEntry = false;
         const int candidateLimit = 64;
         if (Stopwatch.GetTimestamp() >= deadline || RimeSetInput(Session, input) == 0 ||
             RimeCandidateListBegin(Session, out CandidateIterator iterator) == 0)
@@ -1260,8 +1514,12 @@ public partial class RimeLab : IDisposable
                 RimeSetProperty(Session, resultProperty, "");
                 RimeSetProperty(Session, "ramrempad_probe_lexical", iterator.Index.ToString(CultureInfo.InvariantCulture));
                 var result = new byte[2];
-                if (RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) != 0 && result[0] == (byte)'1')
+                if (RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) != 0 &&
+                    (result[0] == (byte)'1' || result[0] == (byte)'2'))
+                {
+                    existingUserEntry = result[0] == (byte)'2';
                     return iterator.Index;
+                }
             }
             return -1;
         }
@@ -1312,9 +1570,12 @@ public partial class RimeLab : IDisposable
 
     public string Preedit() => Preedit(out _);
 
-    internal virtual string Preedit(out string selected)
+    internal string Preedit(out string selected) => Preedit(out selected, out _);
+
+    internal virtual string Preedit(out string selected, out int caret)
     {
         selected = "";
+        caret = 0;
         var context = new Context { DataSize = DataSize<Context>() };
         if (RimeGetContext(Session, ref context) == 0)
             return "";
@@ -1324,7 +1585,13 @@ public partial class RimeLab : IDisposable
             if (composition.Preedit != IntPtr.Zero && composition.SelectionStart > 0 &&
                 composition.SelectionStart <= composition.Length)
                 selected = Marshal.PtrToStringUTF8(composition.Preedit, composition.SelectionStart);
-            return ReadText(composition.Preedit);
+            string text = ReadText(composition.Preedit);
+            // Rime indexes UTF-8 bytes. The displayed text can already contain
+            // confirmed Chinese characters, including supplementary ideographs.
+            caret = composition.Cursor >= composition.Length ? text.Length :
+                composition.Cursor <= 0 || text.Length == 0 ? 0 :
+                Marshal.PtrToStringUTF8(composition.Preedit, composition.Cursor).Length;
+            return text;
         }
         finally { RimeFreeContext(ref context); }
     }
@@ -1383,16 +1650,15 @@ public partial class RimeLab : IDisposable
         }
     }
 
-    private string[] FirstCandidates(int count)
+    private string[] FirstCandidates(int count) => CandidateTexts().Take(count).ToArray();
+
+    private IEnumerable<string> CandidateTexts()
     {
-        if (RimeCandidateListBegin(Session, out CandidateIterator iterator) == 0)
-            return Array.Empty<string>();
+        if (RimeCandidateListBegin(Session, out CandidateIterator iterator) == 0) yield break;
         try
         {
-            var candidates = new List<string>(count);
-            while (candidates.Count < count && RimeCandidateListNext(ref iterator) != 0)
-                candidates.Add(ReadText(iterator.Candidate.Text));
-            return candidates.ToArray();
+            while (RimeCandidateListNext(ref iterator) != 0)
+                yield return ReadText(iterator.Candidate.Text);
         }
         finally
         {

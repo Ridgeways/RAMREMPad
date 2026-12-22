@@ -62,32 +62,79 @@ local function is_lexical_candidate(candidate, input)
     return phrase and phrase.entry.remaining_code_length == 0
 end
 
+-- For a first use of a complete short word, distinguish a newly composed
+-- term from a normal reordering of two existing homophones. This lookup
+-- has no user dictionary and never participates in commits.
+local function new_short_word(env, input, text)
+    local reader = env.stock_reader
+    if not reader then
+        local lookup = 'xiaohe_inline_aux_lookup'
+        local config = env.engine.schema.config
+        if config:get_string(lookup .. '/dictionary') ~= 'rime_mint' or
+            config:get_bool(lookup .. '/enable_user_dict') ~= false then return false end
+        reader = Component.ScriptTranslator(env.engine, lookup, 'script_translator')
+        if not reader then return false end
+        env.stock_reader = reader
+    end
+    input = input:gsub("^[ '`]+", ""):gsub("[ '`]+$", "")
+    if input == '' then return false end
+    local ok, novel = pcall(function()
+        local segment = Segment(0, #input)
+        segment.tags = Set({ 'abc' })
+        local translation = reader:query(input, segment)
+        if not translation then return false end
+        local scanned = 0
+        for candidate in translation:iter() do
+            if candidate._end < #input then break end
+            if candidate.text == text and is_lexical_candidate(candidate, input) then return false end
+            scanned = scanned + 1
+            if scanned >= 64 then return false end
+        end
+        return scanned > 0
+    end)
+    return ok and novel
+end
+
 -- The current candidate excludes any prefix the user has already selected.
 -- Use character positions, not byte offsets in a particular pinyin scheme.
-local function learned_word_mask(ctx, original)
+local function learned_word_mask(ctx, original, env)
     local candidate = ctx:get_selected_candidate()
     local genuine = candidate and candidate:get_genuine()
     if not genuine or genuine._end ~= #ctx.input or
         genuine.start ~= ctx.composition:toSegmentation():get_confirmed_position() then return '' end
-    local parts, position = {}, 1
-    local function append(entry)
+    -- Inline assembly keeps a mask for the first full, shape-checked choice.
+    -- No candidate text is retained in properties or copied to the model.
+    if ctx.input:find('/', genuine.start + 1, true) then
+        local segment = ctx.composition:back()
+        if not segment or segment.selected_index ~= 0 or genuine.text ~= original then return '' end
+        local mask = ctx:get_property('ramrempad_inline_word_mask') or ''
+        return #mask == utf8.len(original) and mask or ''
+    end
+    local parts, position, key_start = {}, 1, genuine.start
+    local function append(entry, key_length)
         local count = utf8.len(entry.text)
         local next_pos = utf8.offset(original, count + 1, position)
         if not next_pos then return false end
-        local protect = count >= 2 and entry.commit_count >= 2 and entry.remaining_code_length == 0
-            and original:sub(position, next_pos - 1) == entry.text
+        local protect = count >= 2 and entry.remaining_code_length == 0
+            and original:sub(position, next_pos - 1) == entry.text and
+            (entry.commit_count >= 2 or
+                entry.commit_count == 1 and count <= automatic_sentence_limit and key_length
+                and not ctx:get_option('private_mode')
+                and new_short_word(env, ctx.input:sub(key_start + 1, key_start + key_length), entry.text))
         parts[#parts + 1] = string.rep(protect and '1' or '0', count)
         position = next_pos
+        key_start = key_start + (key_length or 0)
         return true
     end
     if genuine.type == 'user_phrase' or genuine.type == 'phrase' then
         local phrase = genuine:to_phrase()
-        if not phrase or not append(phrase.entry) then return '' end
+        if not phrase or not append(phrase.entry, genuine._end - genuine.start) then return '' end
     else
         local sentence = genuine:to_sentence()
         if not sentence then return '' end
-        for _, entry in ipairs(sentence.entrys) do
-            if not append(entry) then return '' end
+        local lengths = sentence.word_lengths
+        for i, entry in ipairs(sentence.entrys) do
+            if not append(entry, lengths[i]) then return '' end
         end
     end
     return position == #original + 1 and table.concat(parts) or ''
@@ -120,8 +167,86 @@ local function review_terms(ctx)
     return table.concat(terms, '\n')
 end
 
+-- Remember the exact unfinished input at a partial choice, not the spelling
+-- displayed by the translator. Edits after it still have their own Backspace.
+local function remember_choice(ctx, env)
+    local input = ctx.input
+    local boundary = ctx.composition:toSegmentation():get_confirmed_position()
+    if boundary == 0 or boundary >= #input then
+        env.partial_choice = nil
+        return
+    end
+    local previous = env.partial_choice
+    while previous and previous.boundary >= boundary do previous = previous.previous end
+    env.partial_choice = { input = input, boundary = boundary, previous = previous }
+end
+
+local function partial_key(key, env)
+    local code = key.keycode
+    local choice = env.partial_choice
+    if not choice or (code ~= 0xff08 and code ~= 0xff09 and code ~= 0xfe20) or
+        key:release() or key:ctrl() or key:alt() or key:super() then return false end
+    local ctx = env.engine.context
+    local raw = ctx.input
+    local segments = ctx.composition:toSegmentation()
+    local boundary = segments:get_confirmed_position()
+    while choice and choice.boundary > boundary do choice = choice.previous end
+    env.partial_choice = choice
+    if not choice or boundary ~= choice.boundary or boundary >= #raw then return false end
+    local caret = ctx.caret_pos
+    if code == 0xff08 then
+        if key:shift() then return false end
+        if caret ~= boundary and (caret ~= #raw or raw ~= choice.input) then
+            if caret > boundary and caret < #raw then ctx:confirm_previous_selection() end
+            return false
+        end
+        for _, segment in ipairs(segments:get_segments()) do
+            if segment._end == boundary and segment.status == 'kSelected' then
+                -- Undo the native edit guard only after the added keys are gone.
+                local tags = segment.tags
+                tags.selected_before_editing = nil
+                segment.tags = tags
+                if not ctx:reopen_previous_selection() then return false end
+                env.partial_choice = choice.previous
+                return true
+            end
+        end
+        return false
+    end
+
+    -- If the remaining spelling has no translation, the native navigator has
+    -- no stops. Keep a stop after the choice, then visit the raw syllables.
+    local full = env.engine.schema.config:get_bool('ramrempad_full_pinyin')
+    local tail = raw:sub(boundary + 1)
+    local current = ctx:get_selected_candidate()
+    if choice.navigating ~= raw and current then
+        if caret == boundary then ctx.caret_pos = #raw; return true end
+        local single = full and current._end == #raw and not current:get_genuine().preedit:find("[ ']") or
+            not full and tail:match('^[a-z][a-z;]?[7890]?$')
+        if not single then return false end
+        ctx.caret_pos = caret == #raw and boundary or #raw
+        return true
+    end
+    choice.navigating = raw
+    local pattern = full and "^[a-z][7890]?" or "^[a-z][a-z]?[7890]?"
+    local previous, following = #raw, boundary
+    local pos = boundary
+    while pos <= #raw do
+        if pos < caret then previous = pos end
+        if pos > caret then following = pos; break end
+        local chunk = raw:match(pattern, pos + 1)
+        pos = pos + (chunk and #chunk or 1)
+    end
+    ctx.caret_pos = (key:shift() or code == 0xfe20) and previous or following
+    return true
+end
+
 local function init(env)
     local context = env.engine.context
+    env.partial_selection = context.select_notifier:connect(function(ctx) remember_choice(ctx, env) end)
+    env.partial_reset = context.update_notifier:connect(function(ctx)
+        if env.partial_choice and not ctx:is_composing() then env.partial_choice = nil end
+    end)
     env.learning_connection = context.commit_notifier:connect(limit_learning)
     env.user_candidate_connection = context.property_update_notifier:connect(function(ctx, name)
         if name == 'ramrempad_probe_confirmed' then
@@ -129,15 +254,24 @@ local function init(env)
             local pos = ctx.composition:toSegmentation():get_confirmed_position()
             ctx:set_property('ramrempad_confirmed_keys', tostring(pos))
             ctx:set_property('ramrempad_caret_pos', tostring(ctx.caret_pos))
+        elseif name == 'ramrempad_pin_choice' or name == 'ramrempad_auto_pin_choice' then
+            env.last_inline_tone = nil
+            env.last_inline_pin = require('xiaohe_inline_aux').pin_choice(ctx, ctx:get_property(name),
+                name == 'ramrempad_auto_pin_choice')
         elseif name == 'ramrempad_probe_review_terms' then
             ctx:set_property('ramrempad_review_terms', review_terms(ctx))
         elseif name == 'ramrempad_probe_learned_words' then
-            ctx:set_property('ramrempad_learned_word_mask', learned_word_mask(ctx, ctx:get_property(name)))
-        elseif name == 'ramrempad_probe_candidate' then
+            ctx:set_property('ramrempad_learned_word_mask', learned_word_mask(ctx, ctx:get_property(name), env))
+        elseif name == 'ramrempad_probe_candidate' or name == 'ramrempad_probe_commits' then
             local index = tonumber(ctx:get_property(name))
             local segment = ctx.composition:back()
             local candidate = segment and index and segment:get_candidate_at(index)
-            if candidate and is_user_candidate(candidate:get_genuine()) then
+            local genuine = candidate and candidate:get_genuine()
+            if name == 'ramrempad_probe_commits' then
+                local phrase = genuine and genuine.type == 'user_phrase' and genuine:to_phrase()
+                local n = phrase and phrase.entry.remaining_code_length == 0 and phrase.entry.commit_count or 0
+                ctx:set_property('ramrempad_commits', tostring(n))
+            elseif is_user_candidate(genuine) then
                 ctx:set_property('ramrempad_user_candidate', '1')
             else
                 ctx:set_property('ramrempad_user_candidate', '0')
@@ -146,12 +280,20 @@ local function init(env)
             local index = tonumber(ctx:get_property(name))
             local segment = ctx.composition:back()
             local candidate = segment and index and segment:get_candidate_at(index)
-            ctx:set_property('ramrempad_lexical_candidate', is_lexical_candidate(candidate, ctx.input) and '1' or '0')
+            local status = '0'
+            if is_lexical_candidate(candidate, ctx.input) then
+                local genuine = candidate:get_genuine()
+                status = genuine.type == 'user_phrase' and genuine:to_phrase().entry.commit_count > 0 and '2' or '1'
+            end
+            ctx:set_property('ramrempad_lexical_candidate', status)
         end
     end)
 end
 
 local function fini(env)
+    if env.stock_reader then env.stock_reader:disconnect(); env.stock_reader = nil end
+    env.partial_selection:disconnect()
+    env.partial_reset:disconnect()
     env.learning_connection:disconnect()
     env.user_candidate_connection:disconnect()
 end
@@ -167,4 +309,35 @@ local function filter(input)
     end
 end
 
-return { init = init, fini = fini, filter = filter }
+-- Run immediately after emoji_suggestion and before script conversion and
+-- paging. An emoji derived from a matching word has no shape code of its own.
+local shape_choices = {}
+
+function shape_choices.init(env)
+    local config = env.engine.schema.config
+    env.rear_trigger = config:get_string('aux_code/trigger_word')
+    env.has_inline = config:get_string('xiaohe_inline_aux_lookup/dictionary') ~= nil
+end
+
+function shape_choices.tags_match(segment, env)
+    if segment:has_tag('xiaohe_inline_aux') then return true end
+    -- Tab can leave a coded syllable to the right of the active segment.
+    -- Check the full input, using the engine's normalized trigger keys.
+    local ctx = env.engine.context
+    local raw = ctx.input
+    if env.has_inline and raw:find('/', 2, true) and not ctx:get_option('ramrempad_no_inline_aux') then
+        return true
+    end
+    return env.rear_trigger ~= nil and raw:find(env.rear_trigger, 2, true) ~= nil
+        and not ctx:get_option('ramrempad_no_shape_codes')
+end
+
+function shape_choices.func(input)
+    for candidate in input:iter() do
+        if candidate.type ~= 'simplified' or candidate.text == candidate:get_genuine().text then
+            yield(candidate)
+        end
+    end
+end
+
+return { init = init, fini = fini, filter = filter, shape_choices = shape_choices, partial_key = partial_key }

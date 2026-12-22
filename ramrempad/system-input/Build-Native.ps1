@@ -35,7 +35,7 @@ function Test-InputBuild([string] $Output, [string[]] $Inputs) {
 }
 
 $common = @($PSCommandPath, (Join-Path $app 'RAMREMPad.ico'), (Join-Path $PSScriptRoot 'protocol.h'))
-$tipSources = $common + @('client.h','wake.h','keys.h','field.h','languagebar.h','tip.cpp','tip.rc','tip.def' | ForEach-Object { Join-Path $PSScriptRoot $_ })
+$tipSources = $common + @('client.h','wake.h','search.h','searchview.h','keys.h','field.h','languagebar.h','tip.cpp','tip.rc','tip.def' | ForEach-Object { Join-Path $PSScriptRoot $_ })
 $setupSources = $common + @('setup.cpp','setup.rc','setup.manifest' | ForEach-Object { Join-Path $PSScriptRoot $_ })
 $setup = Join-Path $work 'InputSetup.exe'
 Push-Location -LiteralPath $work

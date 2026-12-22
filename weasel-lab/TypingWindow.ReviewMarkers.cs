@@ -107,7 +107,7 @@ public sealed partial class TypingWindow
                     }
                     if (TryBubble(item, first, last, DraftReviewMarker.WaitingText, null)) continue;
                 }
-                var size = new Size(Px(62), Px(24));
+                var size = new Size(WaitingWidth(item, Px(DraftReviewMotion.LocalWidth)), Px(24));
                 var bounds = document.DraftReviewMarkerBounds(item.Start, item.End, from, to, size,
                     Px(17), gap, occupied);
                 if (!bounds.IsEmpty) Place(item, bounds, null, bounds.Width != size.Width, 0, false);
@@ -135,6 +135,9 @@ public sealed partial class TypingWindow
         }
         HideDraftReviewMarkers(count);
 
+        int WaitingWidth(TrialDraftSession.Review item, int standardWidth) =>
+            item.LocalReview || SystemInformation.HighContrast ? standardWidth : Px(DraftReviewMotion.CloudWidth);
+
         bool TryBubble(TrialDraftSession.Review item, Point first, Point last, string caption,
             TrialDraftSession.ProposalChange? edit)
         {
@@ -143,7 +146,8 @@ public sealed partial class TypingWindow
             if (limit <= 2 * pad) return false;
             Size text = edit.HasValue ? TextRenderer.MeasureText(caption, ReviewFont(document),
                 new Size(limit - 2 * pad, 0), DraftReviewMarker.CaptionFlags) : new Size(Px(50), Px(21));
-            int w = Math.Min(limit, Math.Max(Px(21), text.Width + 2 * pad));
+            int preferredWidth = Math.Max(Px(21), text.Width + 2 * pad);
+            int w = Math.Min(limit, edit.HasValue ? preferredWidth : WaitingWidth(item, preferredWidth));
             int h = Math.Min(height / 3, text.Height + Px(3) + arrow);
             if (h <= arrow) return false;
             // Leave the area below the first line available for the candidate tray.
@@ -323,7 +327,7 @@ public sealed partial class TypingWindow
             }
             bool local = Item?.LocalReview == true;
             double phase = pulse?.Enabled == true ? (Environment.TickCount64 - began) * (Math.Tau / 2100) :
-                local ? 4.0 : 2.1; // Leave a complete outline when the system disables animation.
+                local ? 4.0 : 0.0; // Leave a complete outline when the system disables animation.
             (motion ??= new DraftReviewMotion()).Draw(graphics, bounds, surface, compact, local, phase);
         }
 

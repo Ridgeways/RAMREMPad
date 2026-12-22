@@ -3,6 +3,7 @@
 #include <msctf.h>
 #include <cstdint>
 #include <new>
+#include <memory>
 #include <strsafe.h>
 
 namespace rrp {
@@ -13,7 +14,7 @@ inline constexpr wchar_t name[] = L"RAMREM";
 inline constexpr wchar_t settings[] = L"Software\\RAMREMPad\\SystemInput";
 inline constexpr DWORD magic = 0x31505252;
 
-enum class Command : DWORD { Key = 1, Poll, Cancel, Toggle, Finish, Check, Settings };
+enum class Command : DWORD { Key = 1, Poll, Cancel, Toggle, Finish, Check, Settings, Pick };
 struct Packet {
     DWORD signature = magic, sequence = 0;
     Command command = Command::Key;
@@ -21,12 +22,39 @@ struct Packet {
     LONG x = 0, y = 0, width = 1, height = 18;
     uint64_t window = 0, context = 0;
 };
+// One optional extension to a Key, negotiated on the same pipe. Older hosts
+// never set the response bit, and older clients ignore it.
+inline constexpr DWORD withSurroundings = 0x100;
+struct Surroundings {
+    uint16_t beforeCount = 0, afterCount = 0;
+    wchar_t before[64]{}, after[16]{};
+    ~Surroundings() { SecureZeroMemory(this, sizeof(*this)); }
+};
+static_assert(sizeof(Surroundings) == 164);
+inline constexpr DWORD withPopup = 0x200;
+struct ViewHeader {
+    LONG x, y, width, height, radius;
+    DWORD revision;
+    DWORD bytes() const {
+        if (!revision || width < 1 || width > 4096 || height < 1 || height > 4096 ||
+            width * height > 4096 * 1024 || radius < 0 || radius > 256 ||
+            x < -1000000 || x > 1000000 || y < -1000000 || y > 1000000) return 0;
+        return (DWORD)(width * height * 4);
+    }
+};
+static_assert(sizeof(ViewHeader) == 24);
+struct CandidateView {
+    ViewHeader header{};
+    std::unique_ptr<BYTE[]> pixels;
+};
 struct Response {
     DWORD signature, sequence, flags, length;
     wchar_t text[4096];
+    CandidateView view;
     bool eaten() const { return (flags & 1) != 0; }
     bool composing() const { return (flags & 2) != 0; }
     bool english() const { return (flags & 4) != 0; }
+    bool wantsSurroundings() const { return (flags & 8) != 0; }
 };
 static_assert(sizeof(Packet) == 56 && offsetof(Response, text) == 16 && sizeof(wchar_t) == 2);
 

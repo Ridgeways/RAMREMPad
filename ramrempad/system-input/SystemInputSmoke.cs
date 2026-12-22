@@ -62,38 +62,6 @@ internal sealed partial class EditorEngine
         report("系统输入开关 · 本地引擎交接、在途拼音保护、原编辑窗口持续输入通过");
     }
 
-    internal async Task VerifySharedModel(TypingWindow window, int modelPid, Action<string> report)
-    {
-        if (testDesktop == null || window.DescribeInputModel() is not { } model)
-            throw new InvalidOperationException("没有可借用的本地模型。");
-        StartInput();
-        try
-        {
-            EngineReply State(string keys = "") => Call(new(EngineOp.Smoke, Keys: keys));
-            Call(new(EngineOp.Model, Model: model with { Endpoint = "https://example.invalid/disabled" }));
-            if (State().Values[0] != "off") throw new InvalidOperationException("独立进程接受了远程地址。");
-            Call(new(EngineOp.Model, Model: model));
-            var state = State("vegewftikengueji");
-            long deadline = Environment.TickCount64 + 1300;
-            while (state.Values[0] != "evaluated" && Environment.TickCount64 < deadline)
-            {
-                await Task.Delay(12);
-                state = State();
-            }
-            if (state.Values[0] != "evaluated" || state.Values[1] != model.Endpoint || state.Values[2] != "borrowed")
-                throw new InvalidOperationException("独立进程没有完成共享模型推理。" + string.Join(" ", state.Values));
-            string predicted = state.Values[3];
-            CheckPopup(state, "借用 REM 后", report);
-            if (string.IsNullOrEmpty(predicted) || State(".").Text != predicted + "。")
-                throw new InvalidOperationException("独立进程没有提交共享模型候选。");
-            Call(new(EngineOp.Model));
-            if (State("uijp ").Text != "世界" || State().Values[0] != "off")
-                throw new InvalidOperationException("取消共享后没有立即退回 Rime。");
-            report($"RAMREM 进程 {state.Index} 借用编辑器模型服务 {modelPid}，独立上屏「{predicted}。」· 取消共享后「世界」");
-        }
-        finally { StopInput(); }
-    }
-
     internal async Task VerifyResident(Action<string> report)
     {
         if (testDesktop == null || !Shared) throw new InvalidOperationException("独立输入测试需要隔离进程。");
@@ -143,10 +111,20 @@ internal sealed partial class EditorEngine
             report("独立进程连续右键、隐藏、鼠标点击取消并立即重开共 10 轮，复用同一窗口、键位改动取消后重置通过");
             report("同一面板再次打开并绘制耗时 (ms) · " + string.Join(" / ", panels.Values));
             CheckPopup(Input("ui"), "关闭独立设置后", report);
+            var review = new object();
+            var unresolved = editor.LearnReviewRun(review, RimeLab.XiaoheSchema, ["wh", "xk", "mi"],
+                ["网", "星", "密"], ["网", "星", "米"], Stopwatch.GetTimestamp() + Stopwatch.Frequency,
+                selectedWord: true, defer: true);
+            if (unresolved.Length != 1 || editor.ReviewPreferredWord("whxkmi", RimeLab.XiaoheSchema) != "网星米")
+                throw new InvalidOperationException("独立引擎断开前未收到待学词。");
             pipe.Dispose();
             pipe = null;
             await Task.Delay(180);
             AttachShared();
+            editor.ResolveReviewWord(review, unresolved[0].Ticket, true);
+            if (editor.ReviewPreferredWord("whxkmi", RimeLab.XiaoheSchema) != null ||
+                editor.LookupReviewTerms([(0, "wang'xing'mi")]).Any(t => t.Text == "网星米"))
+                throw new InvalidOperationException("编辑器断开后遗留或恢复了尚未确认的临时改词。");
             CheckPopup(Input(""), "编辑器断开并重连后", report);
             var after = Input("jp ");
             if (!Running || first.Index != after.Index || after.Text != "世界")
@@ -210,15 +188,26 @@ internal sealed partial class SystemInputHost
             return new(Index: count, Values: samples.ToArray());
         }
         string text = "";
+        InputSurroundings nearby = null;
         foreach (char key in request.Keys ?? "")
         {
             var task = composition.HandleAsync(new(520, 1, SystemInputCommand.Key, key, 0,
-                new Rectangle(140, 150, 1, 20), () => true));
+                new Rectangle(140, 150, 1, 20), () => true, nearby));
             if (!task.IsCompletedSuccessfully || !task.Result.Handled)
                 throw new InvalidOperationException("独立 RAMREM 进程未处理输入。");
             text += task.Result.Commit;
         }
         return new(Text: text, Index: Environment.ProcessId, Values: composition.SmokeModelState());
+    }
+
+    internal static InputSurroundings SmokeContext(string left, string right)
+    {
+        byte[] block = new byte[InputSurroundings.WireSize];
+        block[0] = (byte)left.Length;
+        block[2] = (byte)right.Length;
+        System.Text.Encoding.Unicode.GetBytes(left, block.AsSpan(4));
+        System.Text.Encoding.Unicode.GetBytes(right, block.AsSpan(4 + 2 * InputSurroundings.BeforeLimit));
+        return InputSurroundings.Decode(block);
     }
 }
 
@@ -271,9 +260,14 @@ public sealed partial class TypingWindow
             return "visible";
         }
 
+        internal (string Text, string Hint)[] SmokeVisibleChoices() => input.popup.IsShowing
+            ? input.CandidateEntries().Select((entry, i) => (entry.Text, input.popup.ShapeHintAt(i))).ToArray()
+            : Array.Empty<(string, string)>();
+
         internal string[] SmokeModelState() => new[]
         {
-            input.draftCandidateDecoder == null ? "off" : input.draftCandidateEvaluated == true ? "evaluated" : "waiting",
+            input.draftCandidateDecoder == null ? "off" :
+                input.checkedMode != null && input.draftCandidateEvaluated == true ? "evaluated" : "waiting",
             input.draftCandidateDecoder?.Endpoint.AbsoluteUri ?? "",
             input.draftLocalService == null && !input.HasDraftLocalModelService ? "borrowed" : "owned",
             input.lab.Input().Length == 0 ? "" : input.CurrentCandidate(),
@@ -282,11 +276,12 @@ public sealed partial class TypingWindow
             $"visible={surface.Visible} popup={input.popup.IsShowing} shown={IsWindowVisible(surface.Handle)}",
             $"top={GetAncestor(WindowFromPoint(new Point(surface.Left + 12, surface.Top + 12)), 2) == surface.Handle}",
             $"pinned={(GetWindowStyle(surface.Handle,-20) & 8) != 0}",
-            $"age={Environment.TickCount64 - lastContact} pending={input.lab.Input().Length}"
+            $"age={Environment.TickCount64 - lastContact} pending={input.lab.Input().Length}",
+            input.systemContextPrediction != null ? "in-use" : rem is { Alive: true } ? "ready" : "plain"
         };
 
         // Called only on the isolated, verified --input-smoke desktop, using
-        // the disposable smoke profile and its seven artificial shape codes.
+        // the disposable smoke profile and its artificial shape codes.
         internal static async Task VerifyAsync(RimeLab root, string profile, TypingWindow editor, EditorEngine link,
             Action<string> report)
         {
@@ -295,6 +290,17 @@ public sealed partial class TypingWindow
                 if (!ok) throw new InvalidOperationException(what);
             }
             TypingWindow source = null;
+            Require(SystemInputHost.SmokeContext(new string('甲', 64), new string('乙', 16)) is
+                { Before.Length: 64, After.Length: 16 } &&
+                SystemInputHost.SmokeContext("跨\n段", "") == null &&
+                SystemInputHost.SmokeContext(new string('甲', 65), "") == null &&
+                InputSurroundings.Decode(new byte[InputSurroundings.WireSize - 1]) == null,
+                "输入框上下文长度或段落边界校验错误");
+            Require(!LocalRemChannel.Accepts(new Uri("http://127.0.0.1/v1/chat/completions?forward=true")) &&
+                !LocalRemChannel.Accepts(new Uri("http://127.0.0.1/proxy")) &&
+                !LocalRemChannel.Accepts(new Uri("http://localhost.example.invalid/v1/chat/completions")) &&
+                LocalRemChannel.Open(new Uri("http://127.0.0.1/v1/chat/completions"), Environment.ProcessId) == null,
+                "未验证的接口取得了上下文通道");
             await SystemInputHost.VerifyComponentAsync();
             // Delayed registration can be reproduced without changing the
             // installed IME or the user's selected keyboard during smoke tests.
@@ -354,8 +360,134 @@ public sealed partial class TypingWindow
             Require(input.draftCandidateDecoder == null && input.draft == null && input.editor == null &&
                 input.draftLocalService == null && !input.HasDraftLocalModelService, "无编辑器时加载了文档或本地模型");
             Require(!(await Send('7')).Handled && !(await Send(TabKey)).Handled, "未组字时拦截了数字或 Tab");
-            await Type("vu8yi");
+            // Only address our own hidden forms on the disposable desktop.
+            // Both a cancelled logoff and an actual close go through Form.WmClose.
+            const int querySession = 0x0011, endSession = 0x0016;
+            using (var ending = new SystemComposition(root, profile, () => null))
+            {
+                var closing = ending.input;
+                CloseReason reason = CloseReason.None;
+                closing.FormClosed += (_, e) => reason = e.CloseReason;
+                Require(SendDraftSmokeMessage(closing.Handle, querySession, 0, 0) != 0,
+                    "输入法阻止了结束会话");
+                SendDraftSmokeMessage(closing.Handle, endSession, 1, 0);
+                Require(reason == CloseReason.WindowsShutDown && closing.IsDisposed,
+                    "输入法隐藏窗口没有完成关机清理");
+            }
+            await Type("vu8");
+            var currentHandle = input.Handle;
+            Require(SendDraftSmokeMessage(currentHandle, querySession, 0, 0) != 0, "输入法没有响应关机请求");
+            SendDraftSmokeMessage(currentHandle, endSession, 0, 0);
+            Require(!input.IsDisposed && input.Handle == currentHandle && lab.Input() == "vu8",
+                "取消关机后丢失了输入会话");
+            await Type("yi");
             await Confirm(',', "逐一，");
+            report("输入法隐藏窗口正常结束会话，取消关机后同一会话可继续组字上屏");
+            async Task VerifySearchFrame(bool vertical)
+            {
+                host.Reset();
+                input.popup.VerticalLayout = vertical;
+                var display = Screen.FromRectangle(caret);
+                var work = display.WorkingArea;
+                var screen = Rectangle.FromLTRB(work.Left, work.Top, work.Right, work.Bottom + 72);
+                var startCaret = new Rectangle(work.Left + 220, work.Top + 48, 1, 24);
+                var taskbar = new Rectangle(work.Left + 80, work.Bottom + 10, 300, 48);
+                var bottomCaret = new Rectangle(work.Left + 135, work.Bottom + 22, 1, 24);
+                var projected = SearchInputPipe.SearchCaret(startCaret, taskbar, screen, work, 144);
+                Require(SearchInputPipe.SearchCaret(startCaret, work, screen, work, 144) == startCaret &&
+                    SearchInputPipe.SearchCaret(startCaret, Rectangle.Empty, screen, work, 144) == startCaret &&
+                    SearchInputPipe.SearchCaret(bottomCaret, taskbar, screen, work, 144) == bottomCaret &&
+                    projected.Top == taskbar.Top && projected.X == startCaret.X &&
+                    SearchInputPipe.SearchCaret(startCaret, taskbar, screen, screen, 144) == startCaret &&
+                    SearchInputPipe.SearchCaret(new Rectangle(-1870, 52, 1, 24), new Rectangle(-1900, 835, 200, 40),
+                        new Rectangle(-1920, -200, 1920, 1080), new Rectangle(-1920, -200, 1920, 1032), 96)
+                        == new Rectangle(-1870, 835, 1, 40), "开始菜单、任务栏和多屏搜索候选定位错误");
+                // Captured on the same Windows 11 desktop while alternating
+                // Start and taskbar. Replay the previous field's stale caret.
+                foreach (int dpi in new[] { 96, 120, 144, 192 })
+                {
+                    int Scale(int value) => (int)Math.Round(value * dpi / 144.0);
+                    int left = dpi == 144 ? 0 : -Scale(2560);
+                    int top = dpi == 144 ? 0 : -130;
+                    Rectangle Bounds(int x, int y, int right, int bottom) => Rectangle.FromLTRB(
+                        left + Scale(x), top + Scale(y), left + Scale(right), top + Scale(bottom));
+                    var full = Bounds(0, 0, 2560, 1600);
+                    var usable = Bounds(0, 0, 2560, 1528);
+                    var menu = Bounds(636, 193, 1923, 1528);
+                    var tray = Bounds(801, 193, 2088, 1600);
+                    var header = Bounds(678, 223, 1881, 274);
+                    var box = Bounds(819, 1540, 1148, 1588);
+                    var oldPoint = Bounds(874, 1550, 876, 1578);
+                    foreach (bool inStart in new[] { true, false, true, false, true })
+                    {
+                        var currentPanel = inStart ? menu : tray;
+                        oldPoint = SearchInputPipe.SearchCaret(oldPoint, currentPanel, full, usable, dpi);
+                        var middle = new Point(oldPoint.Left, oldPoint.Top + oldPoint.Height / 2);
+                        Require((inStart ? header : box).Contains(middle) &&
+                            SearchInputPipe.SearchCaret(oldPoint, currentPanel, full, usable, dpi) == oldPoint,
+                            $"搜索入口反向定位或漂移 · {dpi} · {currentPanel} · {oldPoint}");
+                    }
+                    var real = Bounds(982, 232, 985, 260);
+                    Require(SearchInputPipe.SearchCaret(real, menu, full, usable, dpi) == real,
+                        "开始菜单的有效光标位置被替换");
+                }
+                if (!display.Bounds.Contains(bottomCaret)) bottomCaret.Y = work.Bottom - 25;
+                int previous = 0;
+                foreach (char key in "uijp")
+                {
+                    bool upper = (key is 'i' or 'p') != vertical;
+                    var searchCaret = upper ? startCaret : bottomCaret;
+                    var reply = await host.HandleAsync(new(2, context, SystemInputCommand.Key, key, 0, searchCaret,
+                        () => true, ClientPopup: true));
+                    using var frame = reply.Frame;
+                    Require(frame != null && reply.Handled && reply.Composing && !host.surface.Visible,
+                        "搜索候选没有提供独立画面或重复显示了后台窗");
+                    int version = BitConverter.ToInt32(frame.Buffer, 20);
+                    int y = BitConverter.ToInt32(frame.Buffer, 4);
+                    int bottom = y + BitConverter.ToInt32(frame.Buffer, 12);
+                    int gap = upper ? y - startCaret.Bottom : Math.Min(work.Bottom, bottomCaret.Top) - bottom;
+                    Require(gap >= 0 && gap < host.surface.DeviceDpi / 4,
+                        upper ? "开始菜单候选未跟随上方输入框" : "任务栏候选未跟随下方输入框");
+                    Require(version > previous, "搜索候选版本没有随组字更新");
+                    if (key == 'p')
+                    {
+                        int width = BitConverter.ToInt32(frame.Buffer, 8), height = BitConverter.ToInt32(frame.Buffer, 12);
+                        using var bitmap = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
+                        var bits = bitmap.LockBits(new Rectangle(Point.Empty, bitmap.Size),
+                            System.Drawing.Imaging.ImageLockMode.WriteOnly, bitmap.PixelFormat);
+                        try { Marshal.Copy(frame.Buffer, CandidatePopup.SearchFrame.Header, bits.Scan0, width * height * 4); }
+                        finally { bitmap.UnlockBits(bits); }
+                        bitmap.Save(Path.Combine(Path.GetDirectoryName(profile),
+                            vertical ? "system-input-search-vertical.png" : "system-input-search.png"),
+                            System.Drawing.Imaging.ImageFormat.Png);
+                        var idle = await host.HandleAsync(new(2, context, SystemInputCommand.Check, version, 0, searchCaret,
+                            () => true, ClientPopup: true));
+                        Require(idle.Frame == null && idle.Composing, "搜索空闲检查重复传输相同的候选画面");
+                        var unchanged = await host.HandleAsync(new(2, context, SystemInputCommand.Poll, version, 0,
+                            searchCaret, () => true, ClientPopup: true));
+                        Require(unchanged.Frame == null && unchanged.Composing, "搜索位置没变时重复传输");
+                        var hit = new Rectangle(40 * host.surface.DeviceDpi / 96, 52 * host.surface.DeviceDpi / 96, 1, 1);
+                        var stale = await host.HandleAsync(new(2, context, SystemInputCommand.Pick, previous, 0, hit,
+                            () => true, ClientPopup: true));
+                        using var refresh = stale.Frame;
+                        Require(stale.Commit == "" && stale.Composing && lab.Input() == "uijp", "点击过期搜索候选导致误选");
+                        // A late prediction is already in the host, but the
+                        // native window still shows the previous first choice.
+                        input.popup.Present("shi jie", new[] { "时节", "世界" }, 0,
+                            _ => throw new InvalidOperationException("尚未显示的重排结果替换了点选目标"));
+                        var picked = await host.HandleAsync(new(2, context, SystemInputCommand.Pick, version, 0, hit,
+                            () => true, ClientPopup: true));
+                        Require(picked.Commit == "世界" && !picked.Composing, "搜索候选点选与画面不一致");
+                    }
+                    previous = version;
+                }
+            }
+            bool wasVertical = input.popup.VerticalLayout;
+            await VerifySearchFrame(false);
+            await VerifySearchFrame(true);
+            host.Reset();
+            input.popup.VerticalLayout = wasVertical;
+            report("搜索横竖排、开始菜单和任务栏反向光标切换、点选、过期点击拒绝、同帧不重传和单一窗口显示通过");
             await Type("ve;");
             Require(input.popup.ShapeHintAt(input.CandidateEntries().FindIndex(item => item.Text == "这")) == "qc",
                 "单字后辅筛未显示形码提示");
@@ -377,7 +509,15 @@ public sealed partial class TypingWindow
             Require(lab.Input() == "xkma9;qa" && host.surface.Visible &&
                 input.popup.ShapeHintAt(0) == null && input.CurrentCandidate() == "形码", "后辅筛结果或词组提示错误");
             await Confirm('.', "形码。");
-            await Type("wh9/qblowfti");
+            // A single resolved syllable now commits immediately. Enter the
+            // phrase first, then constrain its first syllable as in the editor.
+            async Task ShapeFirst(string rest)
+            {
+                await Type("wh9" + rest);
+                Require((await Send(TabKey)).Composing, "无法回到首个音节");
+                await Type("/qb");
+            }
+            await ShapeFirst("lowfti");
             string sentence = input.CurrentCandidate();
             Require(sentence?.Length == 4 && sentence[0] == '网' && (await Send(TabKey)).Handled &&
                 input.CurrentCandidate() == "网" && input.popup.ShapeHintAt(0) == "qb", "间接辅与切分音节冲突");
@@ -386,7 +526,8 @@ public sealed partial class TypingWindow
             for (int i = 0; i < 3; i++) Require((await Send(TabKey)).Handled, "Tab 未切换音节");
             Require(lab.CaretAtEnd() && sentence == input.CurrentCandidate(), "Tab 未回到末尾");
             await Confirm('.', sentence + "。");
-            await Type("wh9/qblowfti;qb");
+            await ShapeFirst("lowfti");
+            await Type(";qb");
             Require(input.CurrentCandidate() == sentence, "同串间接辅和后辅筛冲突 · " + input.CurrentCandidate());
             await Confirm('1', sentence);
             report($"无编辑器 · 数字与 Tab 透传 · 声调、标点、后辅筛、间接辅同句、Tab 双向切分 · {sentence}");
@@ -424,8 +565,9 @@ public sealed partial class TypingWindow
                 [RimeLab.XiaoheSchema] = new(ToneTriggers: "78:0", RearShapeTrigger: "=", InlineShapeTrigger: "-")
             }));
             host.ApplySettings();
-            await Type("wh-q:b");
-            await Confirm(' ', "网");
+            // The final shape key resolves the only syllable and commits it.
+            await Type("wh-q:");
+            await Confirm('b', "网");
             await Type("ve=qc");
             await Confirm('.', "这。");
             editor.SaveDraftPreferences(new DraftPreferences());
@@ -467,6 +609,49 @@ public sealed partial class TypingWindow
             Require(input.CurrentCandidate() == "扭", "编辑器学习未影响系统候选");
             await Confirm(' ', "扭");
             report("同一引擎两路学习 · 系统手选造词进入编辑器、编辑器调频反馈给系统、Ctrl+Delete 删词不丢拼音");
+
+            // An explicitly shaped first character must not hide the ordinary
+            // dictionary for the rest. Only the accepted choice may be learned.
+            const string shaped = "wh9/qbxkma", plain = "whxkma", assembled = "网星码";
+            bool HasAssembledWord() => editor.lab.LookupReviewTerms(new[] { (0, "wang'xing'ma") })
+                .Any(term => term.Text == assembled);
+            var suffixOwner = new object();
+            editor.lab.LearnReviewRun(suffixOwner, RimeLab.XiaoheSchema, new[] { "xk", "ma" },
+                new[] { "行", "吗" }, new[] { "星", "码" }, Stopwatch.GetTimestamp() + Stopwatch.Frequency, true);
+            await ShapeFirst("xkma");
+            var shapedRequest = new TrialModelCandidateRequest(lab.CurrentInputScheme, shaped,
+                input.preeditText, "", input.nativeCandidates);
+            Require(input.CurrentCandidate() == assembled && input.nativeCandidates.Contains("网行吗") &&
+                input.nativeCandidates.All(t => t.StartsWith("网", StringComparison.Ordinal)) &&
+                lab.LearnedWordMask(assembled) == "011" &&
+                input.ProtectLocalWords(shapedRequest, assembled, "网行吗") == assembled,
+                "间接辅没有保留已学后缀、原生备选或模型保护位置");
+            await Confirm(EscapeKey, "");
+            Require(!HasAssembledWord(), "取消间接辅也写入了整词");
+            await ShapeFirst("xkma");
+            await Confirm(' ', assembled);
+            Require(HasAssembledWord() && editor.lab.PreviewCandidates("wh9xk7ma9", 6).FirstOrDefault() == assembled &&
+                !editor.lab.PreviewCandidates("wh0xk7ma9", 6).Contains(assembled),
+                "间接辅上屏没有按实际声调学习三个字");
+            editor.lab.ForgetReviewPreference(suffixOwner);
+            await Type(plain);
+            Require(input.CurrentCandidate() == assembled && lab.LearnedWordMask(assembled) == "111" &&
+                lab.UserCommitCount(0) == 1, "间接辅新词未受到保护，或一次上屏重复计数");
+            await Confirm(EscapeKey, "");
+            await Type("vege" + plain);
+            var inClause = new TrialModelCandidateRequest(lab.CurrentInputScheme, "vege" + plain,
+                input.preeditText, "前文", input.nativeCandidates);
+            Require(input.CurrentCandidate() == "这个" + assembled &&
+                lab.LearnedWordMask("这个" + assembled) == "00111" &&
+                input.ProtectLocalWords(inClause, "这个" + assembled, "这歌往星马") == "这歌" + assembled,
+                "一次上屏的新词在长句里被改写，或错误地锁住了邻词");
+            await Confirm(EscapeKey, "");
+            await ShapeFirst("xkma");
+            Require(input.CurrentCandidate() == assembled && lab.LearnedWordMask(assembled) == "111" &&
+                (await Send(DeleteKey, 4)).Handled && !HasAssembledWord(),
+                "间接辅不能重新读取或删除已经学过的整词");
+            host.Reset();
+            report("间接辅 · 共享词库后缀、模型保护、取消、声调、三字词学习与删除通过");
 
             var watch = Stopwatch.StartNew();
             string longInput = string.Concat(Enumerable.Repeat("uijp", 64));
@@ -524,6 +709,7 @@ public sealed partial class TypingWindow
             editor.SaveDraftPreferences(new());
             host.ApplySettings();
             report("复用同一回环解码器 · 无外部正文 · 故障回退、窗口关闭取消迟到回复、禁用远程端点通过（模拟响应）");
+
             await VerifyNativeAsync(host, editor, report);
             await VerifyInputSettingsAsync(editor, profile, report, Require);
             report("系统输入自检通过");
@@ -563,14 +749,14 @@ public sealed partial class TypingWindow
             using (var form = await Open())
             {
                 var tabs = All(form).OfType<DraftSettingsTabs>().Single();
-                require(tabs.TabPages.Cast<TabPage>().Select(p => p.Text).SequenceEqual(new[] { "输入", "文件", "主题" }),
+                require(tabs.TabPages.Cast<TabPage>().Select(p => p.Text).SequenceEqual(new[] { "输入", "文件", "段落", "主题" }),
                     "设置分类未合并");
                 var page = tabs.SelectedTab;
                 var toggle = Find<DraftModelSwitch>(page, "systemInputEnabled");
                 var startup = Find<DraftModelSwitch>(page, "systemInputLogin");
                 var scroll = Find<Panel>(page, "inputScroll");
                 var shortcuts = All(page).OfType<DraftShortcutButton>().ToArray();
-                require(shortcuts.Length == 3 && toggle.Visible && toggle.Enabled && !toggle.Checked && !startup.Visible &&
+                require(shortcuts.Length == 4 && toggle.Visible && toggle.Enabled && !toggle.Checked && !startup.Visible &&
                     !system.Running && !system.AtLogin, "主开关、开机自启或改句快捷键初始状态有误");
                 Capture(form, "");
                 report($"输入页 · {form.DeviceDpi} DPI · 窗口 {form.Width}×{form.Height} · 可视 {scroll.ClientSize.Height} · 内容 {scroll.DisplayRectangle.Height}");
@@ -618,8 +804,8 @@ public sealed partial class TypingWindow
                 SendDraftSmokeMessage(form.Handle, 0x0232, 0, 0);
                 scroll.AutoScrollPosition = Point.Empty;
                 await Task.Delay(45);
-                require(tabs.GetTabRect(2).Right <= tabs.ClientSize.Width &&
-                    tabs.GetTabRect(2).Right >= tabs.ClientSize.Width - 16, "恢复尺寸后标签宽度未对齐");
+                require(tabs.GetTabRect(tabs.TabCount - 1).Right <= tabs.ClientSize.Width &&
+                    tabs.GetTabRect(tabs.TabCount - 1).Right >= tabs.ClientSize.Width - 16, "恢复尺寸后标签宽度未对齐");
                 ClickSwitch(toggle);
                 require(toggle.Checked && startup.Visible && !system.Running, "未保存就启用了系统输入");
                 form.CancelButton.PerformClick();
@@ -657,7 +843,7 @@ public sealed partial class TypingWindow
                 scheme.SelectedIndex = 0;
                 var keys = All(form).OfType<DraftShortcutButton>().ToArray();
                 keys[0].SetShortcut(Keys.F11);
-                All(form).OfType<DraftSettingsButton>().Single(b => b.Text == "恢复默认").PerformClick();
+                All(form).OfType<DraftSettingsButton>().Single(b => b.AccessibleName == "恢复默认改句快捷键").PerformClick();
                 require(tone.Text == "78:0" && rear.Text == "=" && inline.Text == "-" &&
                     keys[0].Shortcut == DefaultCloudReviewShortcut, "重置改句快捷键覆盖了方案键位");
                 keys[0].SetShortcut(Keys.F11);
@@ -690,10 +876,18 @@ public sealed partial class TypingWindow
             {
                 ClickSwitch(Find<DraftModelSwitch>(form, "systemInputEnabled"));
                 ClickSwitch(Find<DraftModelSwitch>(form, "systemInputLogin"));
+                var startup = Find<DraftModelSwitch>(form, "systemInputLogin");
+                var action = Find<DraftSettingsButton>(form, "systemInputAction");
+                var startupBounds = startup.Bounds;
+                action.Visible = true;
+                require(startup.Bounds == startupBounds && startup.Right <= action.Left,
+                    "组件状态返回时开机自启开关跳位或被按钮遮挡");
+                action.Visible = false;
+                require(startup.Bounds == startupBounds, "隐藏组件按钮后开机自启开关跳位");
                 form.AcceptButton.PerformClick();
                 require(system.Running && !system.AtLogin, "无法单独启用输入法");
             }
-            report("输入页三种入口键按方案保存 · 快捷键重置、冲突检查、原生边角、连续调宽调高、暂停排版、焦点选区、小屏滚动、开关保存和取消通过（隔离模拟系统注册）");
+            report("输入页四种入口键按方案保存 · 快捷键重置、冲突检查、原生边角、连续调宽调高、暂停排版、焦点选区、小屏滚动、组件按钮布局、开关保存和取消通过（隔离模拟系统注册）");
             for (int j = 0; j < 8; ++j)
             {
                 var timer = Stopwatch.StartNew();
@@ -877,7 +1071,7 @@ public sealed partial class TypingWindow
             using var pipe = new SystemInputPipe(host, (client, hwnd) =>
                 client == Volatile.Read(ref pid) && GetWindowThreadProcessId(hwnd, out uint owner) != 0 && client == owner,
                 _ => settings++);
-            foreach (int bits in withModel ? new[] { 64 } : new[] { 64, 32 })
+            foreach (int bits in new[] { 64, 32 })
             {
                 string bin = AppContext.BaseDirectory;
                 string test = Path.GetFullPath(Path.Combine(bin, "..", ".local", "input-probes", $"Probe{bits}.exe"));
@@ -898,6 +1092,24 @@ public sealed partial class TypingWindow
                     string result = "";
                     while (await process.StandardOutput.ReadLineAsync() is string line)
                     {
+                        if (line is "@mail" or "@oil" or "@design" or "@involve")
+                        {
+                            long deadline = Environment.TickCount64 + 1250;
+                            while (host.input.checkedMode == null && Environment.TickCount64 < deadline)
+                                await Task.Delay(10);
+                            var (keys, expected) = line switch
+                            {
+                                "@mail" => ("yzxl", "邮箱"), "@oil" => ("yzxl", "油箱"),
+                                "@design" => ("ueji", "设计"), _ => ("ueji", "涉及")
+                            };
+                            string predicted = host.input.CurrentCandidate();
+                            bool ok = host.input.checkedMode != null && host.input.draftCandidateEvaluated == true &&
+                                host.input.systemContextPrediction != null && host.input.lab.Input() == keys &&
+                                predicted == expected;
+                            report($"{bits} 位 TSF · {line} · {host.input.nativeCandidates.FirstOrDefault()} → {predicted} · 期望 {expected} · REM {host.input.draftCandidateEvaluated} · {host.input.checkedMs:F0} ms");
+                            await process.StandardInput.WriteLineAsync(ok ? "1" : "0");
+                            continue;
+                        }
                         if (line == "@model")
                         {
                             try

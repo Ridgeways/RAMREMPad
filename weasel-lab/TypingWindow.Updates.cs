@@ -83,6 +83,15 @@ public sealed partial class TypingWindow
         try
         {
             var mode = DraftUpdate.DetectMode(AppContext.BaseDirectory);
+            if (mode == DraftUpdateMode.Development)
+            {
+                var local = DraftUpdate.LocalBuildVersion(AppContext.BaseDirectory);
+                if (local > DraftUpdate.Current)
+                {
+                    ShowDraftMessage($"正在运行 {DraftUpdate.Current}，本机已更新至 {local}。\n关闭全部编辑器窗口后重新打开即可生效。", "检查更新");
+                    return;
+                }
+            }
             var release = await WithUpdateProgress("正在检查更新", $"当前版本 {DraftUpdate.Current}",
                 TimeSpan.FromSeconds(25), (token, _) => DraftUpdate.CheckAsync(mode, token));
             if (IsDisposed) return;
@@ -92,14 +101,19 @@ public sealed partial class TypingWindow
                 ShowDraftMessage($"当前版本 {DraftUpdate.Current}，暂无更新的正式版。", "检查更新");
                 return;
             }
-            bool development = mode == DraftUpdateMode.Development;
-            string detail = development ? "将单独安装公开版，保留当前开发目录和窗口。" :
-                "重启前会逐一确认所有窗口中未保存的更改。";
+            if (mode == DraftUpdateMode.Development)
+            {
+                ShowDraftMessage($"当前版本 {DraftUpdate.Current}，最新正式版 {release.Version}。\n此副本从本机源码构建，更新由本机构建流程完成。", "检查更新");
+                return;
+            }
+            string detail = "重启前会逐一确认所有窗口中未保存的更改。";
+            if (SystemInputHost.Current?.Enabled == true)
+                detail += "\n如需同步更新系统输入法组件，重启后 Windows 会请求授权。";
             string size = $"{release.Size / 1048576.0:0.#} MB";
             if (ShowDraftMessage($"当前版本 {DraftUpdate.Current}，下载大小 {size}。\n{detail}",
-                $"发现新版本 {release.Version}", development ? DraftMessageKind.Install : DraftMessageKind.Update)
+                $"发现新版本 {release.Version}", DraftMessageKind.Update)
                 != DialogResult.Yes) return;
-            if (!development && HasPendingUpdateInput()) return;
+            if (HasPendingUpdateInput()) return;
 
             downloading = true;
             work = DraftUpdate.CreateWork(UpdateProfile);
@@ -107,19 +121,6 @@ public sealed partial class TypingWindow
                 TimeSpan.FromMinutes(10), (token, progress) =>
                     DraftUpdate.DownloadAsync(release, work, progress, token));
             if (IsDisposed) return;
-            if (development)
-            {
-                string file = Path.Combine(work, release.Package);
-                int result = await Task.Run(() => DraftUpdate.RunInstaller(file, hash, release.Version));
-                if (!IsDisposed) ShowDraftMessage(result switch
-                {
-                    0 => "公开版已安装，可从开始菜单打开。当前开发版保持不变。",
-                    3010 => "公开版已安装，重启 Windows 后生效。",
-                    1602 => "已取消安装。",
-                    _ => $"Windows 安装程序未能完成安装（{result}）。"
-                }, "安装公开版");
-                return;
-            }
             if (mode == DraftUpdateMode.Installer)
                 DraftUpdate.ValidateInstaller(Path.Combine(work, release.Package), release.Version);
             DraftUpdate.PrepareHelper(work);
@@ -184,7 +185,7 @@ public sealed partial class TypingWindow
 
     private bool HasPendingUpdateInput()
     {
-        if (!draftWindows.Any(window => !window.IsDisposed && window.lab.Input().Length != 0)) return false;
+        if (!draftWindows.Any(window => !window.IsDisposed && window.HasComposition)) return false;
         ShowDraftMessage("请先完成候选框中的输入，再更新。已保留当前输入和所有窗口。", "还有未上屏的内容");
         return true;
     }
@@ -200,7 +201,7 @@ public sealed partial class TypingWindow
         foreach (var window in windows)
             if (window.IsDisposed || !window.ConfirmCloseDraftTabs()) return false;
         if (windows.Length != draftWindows.Count || windows.Any(window => window.IsDisposed ||
-            !draftWindows.Contains(window) || window.lab.Input().Length != 0 ||
+            !draftWindows.Contains(window) || window.HasComposition ||
             window.draftTabs.Any(tab => !texts.TryGetValue(tab, out var text) || text != tab.Document.DocumentText)))
         {
             ShowDraftMessage("确认期间窗口或内容发生了变化，请核对后重新更新。", "已暂停更新");

@@ -106,7 +106,7 @@ public sealed partial class TypingWindow
         // foreground composition needs its candidate response first.
         if (!(sentence ? SentenceLocalServiceReady() : AutoLocalServiceReady()) ||
             ((sentence ? sentenceCandidateDecoder : autoCandidateDecoder) != null &&
-            (draftCandidateRequest != null || requestPending || lab.Input().Length != 0)) ||
+            (draftCandidateRequest != null || requestPending || HasComposition)) ||
             draftReplies.Any(reply => Blocks(reply.Review)) || draft.Reviews.Any(item => item.Request != null && Blocks(item)))
         {
             queue.NextCheck = now + 150;
@@ -167,6 +167,19 @@ public sealed partial class TypingWindow
         return (source[anchor..start], split - anchor);
     }
 
+    // Resolve this when sending. Changing the model later must not recolor past edits.
+    private static bool UsesPredictionModel(AutoModelOptions route, DraftCloudPreferences manual,
+        DraftCloudPreferences prediction)
+    {
+        if (route?.UseCandidate == true) return true;
+        string endpoint = route?.ShareConnection == false ? route.Endpoint : manual.Endpoint;
+        string model = route?.Model ?? manual.Model;
+        return !string.IsNullOrWhiteSpace(model) &&
+            string.Equals(model.Trim(), prediction.Model?.Trim(), StringComparison.Ordinal) &&
+            Uri.TryCreate(endpoint, UriKind.Absolute, out var address) && address.IsLoopback &&
+            SameCloudEndpoint(endpoint, prediction.Endpoint);
+    }
+
     private async Task SendAutoReviewAsync(DraftTab tab, int start, string body, TrialCloudRequest request)
     {
         using var ticket = new CancellationTokenSource();
@@ -174,6 +187,8 @@ public sealed partial class TypingWindow
         var item = new TrialDraftSession.Review
         {
             Automatic = true, SentenceMode = sentence, LocalReview = IsAutoLocal(sentence),
+            UsesPredictionModel = UsesPredictionModel((sentence ? DraftSentenceOptions : DraftAutoOptions).Model,
+                draftCloudPreferences, draftCandidatePreferences),
             Start = start, Length = body.Length, Request = ticket
         };
         tab.Session.Reviews.Add(item);
@@ -260,7 +275,8 @@ public sealed partial class TypingWindow
             var item = new TrialDraftSession.Review
             {
                 Start = start, Length = length, Automatic = batch.Automatic,
-                SentenceMode = batch.SentenceMode, LocalReview = batch.LocalReview
+                SentenceMode = batch.SentenceMode, LocalReview = batch.LocalReview,
+                UsesPredictionModel = batch.UsesPredictionModel
             };
             var readings = reply.Readings.Where(pair => pair.Key >= first && pair.Key < i)
                 .ToDictionary(pair => pair.Key - first, pair => pair.Value);
@@ -273,11 +289,29 @@ public sealed partial class TypingWindow
             ApplyDraftText(item, word.Replacement, nextCodes);
             item.Highlights = highlights;
         }
+        if (batch.SelectionProofread && !batch.Automatic)
+        {
+            // A manual F8 selection uses the batch path for longer passages.
+            // Learn only verified edits actually applied, with their adjacent
+            // typed syllables available for word boundaries.
+            string applied = draft.Text.Substring(batch.Start, batch.Length);
+            if (applied != reply.Original)
+                LearnDraftReplacement(batch, reply.Original, applied, draft.CodesFor(batch.Start, batch.Length)
+                    .Select(c => c with { Start = c.Start - batch.Start }).ToArray(), complete: false, defer: true);
+        }
         UpdateDraftCloudFooter();
     }
 
     private async Task VerifyAutoSentenceReview(Action<bool, string> require, Func<Func<bool>, Task> waitUntil)
     {
+        var prediction = new DraftCloudPreferences("http://127.0.0.1:18575/v1/chat/completions", "prediction");
+        var shared = new AutoModelOptions(true, prediction.Model, null);
+        var own = shared with { ShareConnection = false, Endpoint = prediction.Endpoint };
+        require(UsesPredictionModel(null, prediction, prediction) && UsesPredictionModel(own, prediction, prediction) &&
+            UsesPredictionModel(shared, prediction with { Model = "other" }, prediction) &&
+            !UsesPredictionModel(own with { Model = "other" }, prediction, prediction) &&
+            !UsesPredictionModel(own with { Endpoint = "http://127.0.0.1:18576/v1/chat/completions" }, prediction, prediction),
+            "相同预测模型应同时匹配接口和模型名");
         var options = new AutoReviewOptions(true, Before: 3, After: 2,
             Model: new AutoModelOptions(false, "fixture", null, "https://sentence.invalid/v1/chat/completions"),
             SentenceMode: true);
@@ -347,7 +381,8 @@ public sealed partial class TypingWindow
             InsertCommit("。");
             await Pump();
             require(calls == 1 && masks[0] == "□□□。" && draft.Text == "原稿假乙丙。", "短句标点未立即触发遮盖重选或错误改动旧文");
-            require(draft.Reviews.Any(item => item is { Automatic: true, SentenceMode: true, LocalReview: false, BeforeEdit: "甲" }),
+            require(draft.Reviews.Any(item => item is { Automatic: true, SentenceMode: true, LocalReview: false, BeforeEdit: "甲" }
+                && AppliedHighlight(item) == DraftReviewHighlight.AutoSentence),
                 "自动改句应用后丢失云端来源");
             require(TryDraftShortcut(DefaultCloudUndoShortcut) && draft.Text == "原稿甲乙丙。", "自动改句无法撤回");
             InsertCommit("？！");
@@ -423,7 +458,8 @@ public sealed partial class TypingWindow
             Flush();
             require(sent.Count == 2 && sent[0].SentenceMode && !sent[1].SentenceMode &&
                 draft.Text == "假乙丙。" && draft.Reviews.Any(item =>
-                    item is { Automatic: true, SentenceMode: false, LocalReview: true, BeforeEdit: "甲" }),
+                    item is { Automatic: true, SentenceMode: false, LocalReview: true, BeforeEdit: "甲" }
+                    && AppliedHighlight(item) == DraftReviewHighlight.AutoBatch),
                 "逐句未改时异源分批未独立生效，或应用后丢失本地来源");
 
             Reset();

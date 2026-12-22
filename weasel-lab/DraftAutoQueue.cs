@@ -65,6 +65,27 @@ internal sealed class DraftAutoQueue
         NextCheck = now;
     }
 
+    internal void Relocate(TrialDraftSession.ParagraphMove move)
+    {
+        if (checkedSentence is { } previous && previous.Start < move.End && previous.End > move.Start)
+            checkedSentence = null;
+        if (pending.Count == 0) return;
+        var changed = pending.Where(p => p.Start < move.End && p.End > move.Start).ToArray();
+        if (changed.Length == 0) return;
+        Edit(move.Start, move.End - move.Start, move.End - move.Start);
+        int index = 0;
+        foreach (var (part, destination) in move.Parts)
+        {
+            while (index < changed.Length && changed[index].End <= part.Start) index++;
+            for (int i = index; i < changed.Length && changed[i].Start < part.End; i++)
+            {
+                int begin = Math.Max(changed[i].Start, part.Start) - part.Start;
+                int end = Math.Min(changed[i].End, part.End) - part.Start;
+                Add(destination + begin, destination + end, LastInput);
+            }
+        }
+    }
+
     // Exclude the edited interval, shifting untouched text with the document.
     internal void Edit(int start, int removed, int inserted)
     {

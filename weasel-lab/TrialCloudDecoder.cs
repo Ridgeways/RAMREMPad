@@ -40,7 +40,7 @@ public readonly record struct TrialCloudRequest(string Text, string[] Pinyin, st
 }
 
 internal sealed record TrialModelCandidateRequest(string Scheme, string Keys, string Preedit, string Context, string[] Candidates,
-    int? WholeSyllables = null, string CompositionId = null);
+    int? WholeSyllables = null, string CompositionId = null, string FixedCharacters = null);
 internal readonly record struct TrialModelCandidateResult(string Candidate, bool? Evaluated);
 
 public sealed class TrialCloudDecoder
@@ -412,10 +412,13 @@ public sealed class TrialCloudDecoder
             context = request.Context,
             candidates = request.Candidates,
             wholeSyllables = request.WholeSyllables,
-            compositionId = request.CompositionId
+            compositionId = request.CompositionId,
+            fixedCharacters = request.FixedCharacters
         }, RequestJson);
         var messages = new List<object> { new { role = "user", content = input } };
         string instructions = CandidateInstructions;
+        if (request.FixedCharacters != null)
+            instructions += "\nfixedCharacters 每个位置对应一个音节，点号表示待推断，汉字表示用户已确定的字。保留这些字，结合它们重新判断前后音节。";
         if (request.Keys.Any(key => key is '7' or '8' or '9' or '0'))
             instructions += "\n尊重键序中明确输入的声调。7、8、9、0 对应第一至第四声，0 也匹配轻声。";
         if (RimeLab.UsesInlineAuxiliary(request.Keys, request.Scheme))

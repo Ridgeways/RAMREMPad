@@ -1,7 +1,9 @@
 using System;
 using System.Drawing;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 public sealed partial class TypingWindow
@@ -11,6 +13,63 @@ public sealed partial class TypingWindow
     private DraftWindowPlacement savedDraftWindowPlacement;
     private bool draftWindowPlacementInitialized;
     private Rectangle? draftWindowOrigin;
+    private IntPtr pendingDraftActivation;
+    private IntPtr restoredDraftActivation;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetActiveWindow();
+
+    private void CancelDraftActivation()
+    {
+        restoredDraftActivation = IntPtr.Zero;
+        if (pendingDraftActivation == IntPtr.Zero) return;
+        pendingDraftActivation = IntPtr.Zero;
+        timer.Tick -= RestoreActivatedDraft;
+    }
+
+    private void RestoreActivatedDraft(object sender, EventArgs args)
+    {
+        IntPtr window = pendingDraftActivation;
+        CancelDraftActivation();
+        if (window == IntPtr.Zero || IsDisposed || Disposing || !IsHandleCreated ||
+            Handle != window || !Visible || !Enabled || GetActiveWindow() != window || !IsIconic(window)) return;
+        // The thread's active window can outlive a switch to another process.
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground != IntPtr.Zero && foreground != window) return;
+        RestoreDraftWindowIfMinimized();
+        RememberDraftRestore(window);
+    }
+
+    private void RememberDraftRestore(IntPtr window)
+    {
+        if (GetActiveWindow() == window && !IsIconic(window))
+            restoredDraftActivation = window;
+    }
+
+    private static bool IsDraftRestoreCommand(in Message message) =>
+        message.Msg == SystemCommandMessage && (message.WParam.ToInt64() & 0xFFF0) == SystemRestore;
+
+    private bool FilterDraftRestore(in Message message)
+    {
+        // A second SC_RESTORE is redundant and can undo the maximized state.
+        // Coalesce posted requests for this switch, never sent caption commands.
+        if (restoredDraftActivation == IntPtr.Zero) return false;
+        // A new input action ends the switch. Releasing Alt does not.
+        const int keyDown = 0x0100, systemKeyDown = 0x0104, pointerDown = 0x0246;
+        const int mouseDown = 0x0201, horizontalWheel = 0x020E;
+        const int captionDown = 0x00A1, captionLastButton = 0x00AD;
+        if (message.Msg is keyDown or systemKeyDown or pointerDown or
+            (>= mouseDown and <= horizontalWheel) or (>= captionDown and <= captionLastButton))
+        {
+            restoredDraftActivation = IntPtr.Zero;
+            return false;
+        }
+        return message.HWnd == restoredDraftActivation && message.LParam == IntPtr.Zero &&
+            IsDraftRestoreCommand(message) && !IsIconic(message.HWnd);
+    }
 
     internal void PlaceNewDraftWindow(TypingWindow source)
     {
@@ -24,7 +83,7 @@ public sealed partial class TypingWindow
 
     internal void RestoreDraftWindowIfMinimized()
     {
-        if (WindowState == FormWindowState.Minimized) SendDraftSystemCommand(SystemRestore);
+        if (IsHandleCreated && IsIconic(Handle)) SendDraftSystemCommand(SystemRestore);
     }
 
     private void ApplyDraftWindowPlacement()
@@ -84,6 +143,99 @@ public sealed partial class TypingWindow
 
     private static int ScaleDraftWindowLength(int value, int targetDpi, int sourceDpi) =>
         (int)Math.Clamp(Math.Round(value * (double)targetDpi / sourceDpi), 1, int.MaxValue);
+
+    private async Task VerifyDraftActivationAsync(Action<bool, string> require, Func<Func<bool>, Task> waitUntil)
+    {
+        bool enabled = Enabled;
+        FormWindowState original = WindowState;
+        using var other = new Form { ShowInTaskbar = false };
+        try
+        {
+            Enabled = true;
+            other.Show();
+            foreach (bool maximized in new[] { false, true })
+            {
+                WindowState = maximized ? FormWindowState.Maximized : FormWindowState.Normal;
+                SelectTestWindow(this);
+                editor.Focus();
+                SelectTestWindow(other);
+                SelectTestWindow(this);
+                require(pendingDraftActivation == IntPtr.Zero && !IsIconic(Handle) && IsZoomed(Handle) == maximized,
+                    "未最小化时切窗不应请求还原或改变窗口大小");
+                int caret = editor.SelectionStart;
+                foreach (char key in "wo") require(DispatchEditorCharacter(key), "切窗前未进入组字状态");
+                string preedit = preeditText;
+                RunDraftCaptionCommand(CaptionMinimize);
+                SelectTestWindow(other);
+                require(IsIconic(Handle) && !popup.IsShowing, "最小化后候选框仍可见");
+                // Activate without issuing the usual shell restore command.
+                SelectTestWindow(this);
+                await waitUntil(() => !IsIconic(Handle) && editor.Focused && popup.IsShowing);
+                require(!IsIconic(Handle) && IsZoomed(Handle) == maximized && editor.Focused,
+                    "最小化后仅收到激活消息时未恢复原窗口或正文焦点");
+                require(DeliverQueuedRestore() && IsZoomed(Handle) == maximized, "迟到的切窗还原命令重复改变窗口状态");
+                require(lab.Input() == "wo" && preeditText == preedit && popup.IsShowing &&
+                    editor.SelectionStart == caret, "还原窗口后丢失组字、候选框或光标位置");
+                CancelComposition();
+            }
+
+            RunDraftCaptionCommand(CaptionMaximize);
+            require(!IsZoomed(Handle) && !IsIconic(Handle), "切窗后标题栏还原操作被拦截");
+            RunDraftCaptionCommand(CaptionMaximize);
+            RunDraftCaptionCommand(CaptionMinimize);
+            SelectTestWindow(other);
+            SelectTestWindow(this);
+            bool firstIgnored = DeliverQueuedRestore();
+            bool duplicateIgnored = DeliverQueuedRestore();
+            require(!firstIgnored && duplicateIgnored && IsZoomed(Handle) && !IsIconic(Handle) &&
+                pendingDraftActivation == IntPtr.Zero,
+                "正常还原后再次收到切窗消息时退出了最大化");
+            var press = Message.Create(editor.Handle, 0x0100, (IntPtr)Keys.Left, IntPtr.Zero);
+            Application.FilterMessage(ref press);
+            require(!DeliverQueuedRestore() && !IsZoomed(Handle) && !IsIconic(Handle), "新操作后的正常还原命令被拦截");
+
+            RunDraftCaptionCommand(CaptionMinimize);
+            SelectTestWindow(other);
+            SelectTestWindow(this);
+            SelectTestWindow(other);
+            await Task.Delay(140);
+            require(IsIconic(Handle) && GetActiveWindow() == other.Handle, "切走后最小化窗口抢回了焦点");
+            SelectTestWindow(this);
+            RestoreDraftWindowIfMinimized();
+            RunDraftCaptionCommand(CaptionMinimize);
+            await Task.Delay(140);
+            require(IsIconic(Handle), "之前的激活请求撤销了后来的最小化操作");
+        }
+        finally
+        {
+            CancelComposition();
+            RestoreDraftWindowIfMinimized();
+            WindowState = original;
+            other.Close();
+            SelectTestWindow(this);
+            editor.Focus();
+            Enabled = enabled;
+        }
+
+        // Keep the smoke test on its own UI thread. Requesting the desktop
+        // foreground can fail before a minimized window even receives WM_ACTIVATE.
+        [DllImport("user32.dll")]
+        static extern IntPtr SetActiveWindow(IntPtr window);
+
+        void SelectTestWindow(Form target)
+        {
+            SetActiveWindow(target.Handle);
+            require(GetActiveWindow() == target.Handle, "切窗测试未能激活目标窗口");
+        }
+
+        bool DeliverQueuedRestore()
+        {
+            var restore = Message.Create(Handle, SystemCommandMessage, (IntPtr)SystemRestore, IntPtr.Zero);
+            if (Application.FilterMessage(ref restore)) return true;
+            WndProc(ref restore);
+            return false;
+        }
+    }
 
     private void VerifyDraftWindowPlacement(Action<bool, string> require)
     {

@@ -40,14 +40,12 @@ public sealed partial class TypingWindow
             return;
         }
         if (graphics == null) clip = DraftEditor.ClientRectangle;
-        float dpi = DraftEditor.DeviceDpi / 96f * DraftUiScale;
-        int width = (int)Math.Round(22 * dpi);
-        int height = (int)Math.Round(24 * dpi);
         float zoom = DraftEditor.ZoomFactor;
+        float dpi = DraftEditor.DeviceDpi / 96f * zoom;
+        int target = (int)Math.Round(26 * dpi);
         float lineHeight = DraftEditor.Font.GetHeight(DraftEditor.DeviceDpi) * zoom;
         int rowHeight = Math.Max(1, (int)Math.Ceiling(lineHeight));
-        int center = (int)Math.Round((lineHeight - height) / 2 + 4 * dpi);
-        int taskGap = (int)Math.Round(dpi);
+        int taskGap = (int)Math.Round(4 * dpi);
         int numberGap = (int)Math.Round(8 * dpi);
         int numberTop = (int)Math.Round(3 * dpi);
         int tasks = 0, numbers = 0;
@@ -70,10 +68,11 @@ public sealed partial class TypingWindow
                 }
                 else
                 {
-                    Rectangle bounds = new(Math.Max(0, point.X - width - taskGap), point.Y + center, width, height);
+                    int center = DraftEditor.WritingParagraphCenter(marker.StateIndex, point.Y);
+                    Rectangle bounds = new(point.X - target - taskGap, center - target / 2, target, target);
                     if (!bounds.IntersectsWith(clip)) continue;
                     if (graphics == null) PlaceDraftTask(tasks++, bounds, marker.StateIndex, marker.Completed);
-                    else DrawDraftTask(graphics, bounds, dpi, marker.Completed, false);
+                    else DrawDraftTask(graphics, bounds, marker.Completed, false);
                 }
             }
         }
@@ -87,7 +86,7 @@ public sealed partial class TypingWindow
     {
         if (index == draftTaskBoxes.Count)
         {
-            var created = new DraftTaskBox();
+            var created = new DraftTaskBox(draftChrome);
             created.Click += (_, _) => ToggleDraftTask(created);
             draftTaskBoxes.Add(created);
             draftChrome.EditorHost.Controls.Add(created);
@@ -102,18 +101,18 @@ public sealed partial class TypingWindow
     {
         bounds.Offset(DraftEditor.Location);
         if (control.Bounds != bounds) control.Bounds = bounds;
-        if (control.Visible) return;
-        // HostDocument brings the selected RichEdit in front of pooled
-        // controls. Restore the hit target as well as its Visible flag.
-        control.BringToFront();
-        control.Show();
+        // Adding a visible child puts it behind an existing RichEdit. Visibility
+        // alone says nothing about which window gets the click.
+        var siblings = draftChrome.EditorHost.Controls;
+        if (siblings.GetChildIndex(control) > siblings.GetChildIndex(DraftEditor)) control.BringToFront();
+        if (!control.Visible) control.Show();
     }
 
     private void PlaceDraftNumber(int index, Rectangle bounds, string number, float zoom)
     {
         if (index == draftListNumbers.Count)
         {
-            var created = new DraftListNumber { Font = DraftEditor.Font };
+            var created = new DraftListNumber { Font = DraftEditor.Font, Visible = false };
             draftListNumbers.Add(created);
             draftChrome.EditorHost.Controls.Add(created);
         }
@@ -157,62 +156,106 @@ public sealed partial class TypingWindow
     private void ToggleDraftTask(DraftTaskBox box)
     {
         int index = box.StateIndex;
-        var (start, length) = DraftEditor.TaskPrefixForState(index);
-        if (length == 0) return;
-        bool completed = draft.Text[index] != ' ';
-        // RichEdit snaps selections inside hidden text to the edges of the run.
-        string prefix = draft.Text[start..index] + (completed ? " " : "x") + draft.Text[(index + 1)..(start + length)];
-        Point viewport = DraftEditor.GetViewport();
-        ReplaceDraftFormatting(start, length, prefix, DraftEditor.SourceSelectionStart, DraftEditor.SourceSelectionLength);
-        DraftEditor.RestoreViewport(viewport);
-        box.Checked = !completed;
+        bool previous = writingEditor;
+        writingEditor = true;
+        try
+        {
+            DraftEditor.EditKeepingViewport(() =>
+            {
+                if (!DraftEditor.TryToggleTask(index, out bool completed)) return;
+                UpdateDraftDocument(index, 1);
+                box.Checked = completed;
+            });
+        }
+        finally { writingEditor = previous; }
     }
 
     private sealed class DraftTaskBox : CheckBox
     {
         public int StateIndex { get; set; }
+        private readonly TrialParagraphChrome chrome;
+        private int pressedIndex = -1;
+        private bool hovered;
 
-        public DraftTaskBox()
+        public DraftTaskBox(TrialParagraphChrome chrome)
         {
+            this.chrome = chrome;
             AccessibleName = "待办事项";
+            Visible = false;
             AutoCheck = false;
             TabStop = false;
             Cursor = Cursors.Hand;
             BackColor = TrialDocumentEditor.Paper;
             SetStyle(ControlStyles.Selectable, false);
-            SetStyle(ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
         }
 
-        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); Invalidate(); }
-        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Invalidate(); }
+        protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
         protected override void OnCheckedChanged(EventArgs e) { base.OnCheckedChanged(e); Invalidate(); }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            if (!Visible)
+            {
+                hovered = false;
+                pressedIndex = -1;
+                if (Capture) Capture = false;
+            }
+            base.OnVisibleChanged(e);
+        }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (chrome.HandleStylePointer(this, ref message, StateIndex)) return;
+            // Keep focus and the text caret in the editor. Confirm against the
+            // same row and local hit area even if the document scrolled.
+            const int down = 0x0201, up = 0x0202, doubleClick = 0x0203, captureChanged = 0x0215;
+            if (message.Msg == captureChanged) pressedIndex = -1;
+            if (message.Msg is down or doubleClick)
+            {
+                Capture = true;
+                pressedIndex = Capture ? StateIndex : -1;
+                return;
+            }
+            if (message.Msg == up && pressedIndex >= 0)
+            {
+                bool toggle = Visible && Capture && pressedIndex == StateIndex &&
+                    ClientRectangle.Contains(new Point(unchecked((int)message.LParam.ToInt64())));
+                pressedIndex = -1;
+                Capture = false;
+                if (toggle) OnClick(EventArgs.Empty);
+                return;
+            }
+            base.WndProc(ref message);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.Clear(TrialDocumentEditor.Paper);
-            DrawDraftTask(e.Graphics, ClientRectangle, DeviceDpi / 96f * DraftControlUiScale(this),
-                Checked, ClientRectangle.Contains(PointToClient(MousePosition)));
+            DrawDraftTask(e.Graphics, ClientRectangle, Checked, hovered);
         }
     }
 
-    private static void DrawDraftTask(Graphics graphics, Rectangle bounds, float dpi, bool completed, bool hover)
+    private static void DrawDraftTask(Graphics graphics, Rectangle bounds, bool completed, bool hover)
     {
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        float side = 14 * dpi;
+        float dpi = bounds.Width / 26f;
+        float side = 16 * dpi;
         var rect = new RectangleF(bounds.Left + (bounds.Width - side) / 2, bounds.Top + (bounds.Height - side) / 2, side, side);
-        using var shape = DraftChromeShape(rect, 3 * dpi);
-        if (completed || hover)
-        {
-            using var fill = new SolidBrush(completed ? DraftPalette.Current.LocalSignal : TrialDocumentEditor.Hover);
-            graphics.FillPath(fill, shape);
-        }
-        using var border = new Pen(hover || completed ? TrialDocumentEditor.Accent : TrialDocumentEditor.SecondaryInk, 1.25f * dpi);
+        using var shape = DraftChromeShape(rect, 4 * dpi);
+        using var fill = new SolidBrush(completed ? DraftPalette.Current.LocalSignal :
+            hover ? DraftPalette.Current.Selected : TrialDocumentEditor.Hover);
+        graphics.FillPath(fill, shape);
+        using var border = new Pen(hover ? TrialDocumentEditor.Accent :
+            completed ? DraftPalette.Current.LocalSignal : Color.FromArgb(164, TrialDocumentEditor.Accent), 1.15f * dpi);
         graphics.DrawPath(border, shape);
         if (!completed) return;
 
         using var mark = new Pen(DraftPalette.Current.OnLocalSignal, 1.6f * dpi)
             { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-        graphics.DrawLines(mark, new[] { new PointF(rect.Left + 3.3f * dpi, rect.Top + 7.2f * dpi),
-            new PointF(rect.Left + 6 * dpi, rect.Top + 10 * dpi), new PointF(rect.Left + 11 * dpi, rect.Top + 4.3f * dpi) });
+        graphics.DrawLines(mark, new[] { new PointF(rect.Left + 3.8f * dpi, rect.Top + 8.2f * dpi),
+            new PointF(rect.Left + 6.8f * dpi, rect.Top + 11.2f * dpi), new PointF(rect.Left + 12.4f * dpi, rect.Top + 5.2f * dpi) });
     }
 }

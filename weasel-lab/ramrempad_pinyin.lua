@@ -45,6 +45,7 @@ local function double_slot(input, caret)
 end
 
 local function process_input(key, env)
+    if learning.partial_key(key, env) then return 1 end
     local code = key.keycode
     if code < 0x21 or code > 0x7e or (code >= 0x41 and code <= 0x5a) or
         (code >= 0x61 and code <= 0x7a) or (code >= 0x31 and code <= 0x36) or

@@ -99,6 +99,7 @@ public sealed partial class TrialParagraphChrome : UserControl
     internal Control NavigationDividerControl => navigationDivider;
     public event Action<long> CopyParagraph;
     public event Action<long, Point> ShowParagraphMenu;
+    internal Func<long, bool> TryQuickParagraphStyle { get; set; }
     public event Action<long, bool> SelectParagraphs;
     internal Func<long, Action> CaptureParagraphSelection { get; set; }
     internal event Action<long> UncheckOrClearParagraphs;
@@ -194,6 +195,7 @@ public sealed partial class TrialParagraphChrome : UserControl
         }
         documentEditor = editor;
         editor.NativeTextClientWidthChanged += PositionRightRail;
+        documentEditor.TextChanged += CancelDragOnEdit;
         editor.WritingFramePresented += PresentWritingRails;
         editor.WritingMotionChanged += left.OnWritingMotionChanged;
         EditorHost.Controls.Add(editor);
@@ -204,6 +206,8 @@ public sealed partial class TrialParagraphChrome : UserControl
     private void DetachDocument()
     {
         if (documentEditor == null) return;
+        CancelParagraphDrag();
+        documentEditor.TextChanged -= CancelDragOnEdit;
         documentEditor.NativeTextClientWidthChanged -= PositionRightRail;
         documentEditor.WritingFramePresented -= PresentWritingRails;
         documentEditor.WritingMotionChanged -= left.OnWritingMotionChanged;
@@ -320,6 +324,7 @@ public sealed partial class TrialParagraphChrome : UserControl
         {
             DetachDocument();
             copyFlash.Dispose();
+            paragraphDragScroll?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -395,6 +400,7 @@ public sealed partial class TrialParagraphChrome : UserControl
             }
         }
         if (selectionChanged) selected = new HashSet<long>(selectedIds);
+        if (metadataChanged || selectionChanged) documentEditor?.SetCheckedParagraphs(paragraphs, selected);
         active = activeId;
         if (activeChanged || resumeEditing)
         {
@@ -799,7 +805,16 @@ public sealed partial class TrialParagraphChrome : UserControl
             editor.GetPositionFromSourceIndex(position).Y + editor.WritingLineHeight / 2).ToArgb();
         var range = paragraphs[index].SourceRange;
         int next = paragraphs[index + 1].SourceRange.Start;
-        int blue = AccentWash.ToArgb();
+        int blue = editor.ParagraphHoverPaper.ToArgb();
+        Color ChipPaper()
+        {
+            using var image = new Bitmap(top.Width, top.Height);
+            using var graphics = Graphics.FromImage(image);
+            PaintTop(graphics, top);
+            Point point = TopChipAt(index + 1).Center;
+            return image.GetPixel(point.X, point.Y - Px(8));
+        }
+        Color checkedFill = ChipPaper();
         using var before = editor.CaptureWritingFrame();
         try
         {
@@ -811,9 +826,16 @@ public sealed partial class TrialParagraphChrome : UserControl
             using var moved = editor.CaptureWritingFrame();
             require(Sample(moved, range.Start) == Sample(before, range.Start) && Sample(moved, next) == blue,
                 "划过相邻段号时正文提示没有同步移动");
+            if (marked.Contains(paragraphs[index + 1].Id))
+                require(ChipPaper() != checkedFill, "已选段号没有独立的悬停反馈");
         }
         finally { top.ClearHover(); }
         using var after = editor.CaptureWritingFrame();
+        if (marked.Contains(paragraphs[index + 1].Id))
+            require(Sample(before, next) == editor.CheckedParagraphPaper.ToArgb() &&
+                ChipPaper() == checkedFill && editor.ParagraphHoverPaper != AccentWash && Sample(before, next) != blue &&
+                Sample(after, next) == Sample(before, next),
+                "多选段落在正文中未保留浅色底，或悬停覆盖后未恢复");
         require(Sample(after, next) == Sample(before, next) && editor.GetViewport() == viewport &&
             editor.SourceSelectionStart == start && editor.SourceSelectionLength == length && selected.SetEquals(marked),
             "移开段号后残留底色，或悬停改变了选区、标记或滚动位置");
@@ -1257,11 +1279,14 @@ public sealed partial class TrialParagraphChrome : UserControl
             bool current = item.Id == active;
             bool viewed = item.Id == topJump;
             bool checkedItem = selected.Contains(item.Id);
-            Color background = checkedItem ? DraftPalette.Current.LocalSignal : viewed ? DraftPalette.Current.Selected :
-                hovered ? AccentWash : Color.Transparent;
-            Color border = current ? Accent : viewed && checkedItem ? Ink : checkedItem ? Color.Transparent : Border;
+            Color background = checkedItem
+                ? hovered ? DraftPalette.Blend(palette.LocalSignal, DraftPalette.Opposite(palette.Paper), palette.IsDark ? 0.33 : 0.18) : palette.LocalSignal
+                : viewed || (hovered && selected.Count > 0) ? palette.Selected :
+                    hovered ? AccentWash : Color.Transparent;
+            Color border = current || (checkedItem && hovered) ? Accent :
+                viewed && checkedItem ? Ink : checkedItem ? Color.Transparent : Border;
             DrawRounded(graphics, bounds, background, border, Px(7), current ? Px(1) + 0.45f : Px(1));
-            if (checkedItem) DrawCenteredCheck(graphics, bounds, DraftPalette.Current.OnLocalSignal);
+            if (checkedItem) DrawCenteredCheck(graphics, bounds, hovered ? palette.InkOnSignal(background) : palette.OnLocalSignal);
             else TextRenderer.DrawText(graphics, (index + 1).ToString(), rail.Font, bounds, current || viewed ? Ink : QuietInk,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
                 TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
@@ -1638,7 +1663,7 @@ public sealed partial class TrialParagraphChrome : UserControl
         private double idleMilliseconds;
         private bool scrolling;
         private float scrollProgress;
-        internal bool ShowScrollCue => !trackingPointer;
+        internal bool ShowScrollCue => !trackingPointer && owner.styleSweep == null;
         internal (long Id, int Y)? TransitionPage { get; private set; }
         internal float ScrollAmount => scrollProgress * scrollProgress * (3 - 2 * scrollProgress);
         internal float ScrollSpeed { get; private set; }
@@ -1851,6 +1876,11 @@ public sealed partial class TrialParagraphChrome : UserControl
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            if (Kind == RailKind.Left && owner.TrackParagraphDrag(e.Location))
+            {
+                pressedTarget = default;
+                return;
+            }
             UpdatePointer(e.Location);
             if (sweepIndex >= 0 && Capture) ContinueSweep(e.Location, tick: false);
         }
@@ -1889,6 +1919,8 @@ public sealed partial class TrialParagraphChrome : UserControl
             {
                 // Never treat a press on the direction cue as a copy action.
                 pressedTarget = ShowScrollCue && ScrollAmount > 0 ? default : owner.FindTarget(Kind, e.Location);
+                if (e.Button == MouseButtons.Left && clickModifiers == Keys.None && pressedTarget.Action == ActionKind.ParagraphMenu)
+                    owner.ArmParagraphDrag(pressedTarget.Id, e.Location);
                 UpdatePointer(e.Location);
             }
             base.OnMouseDown(e);
@@ -1938,11 +1970,13 @@ public sealed partial class TrialParagraphChrome : UserControl
         protected override void OnMouseCaptureChanged(EventArgs e)
         {
             if (!Capture) EndSweep();
+            if (!Capture && Kind == RailKind.Left) owner.CancelParagraphDrag();
             base.OnMouseCaptureChanged(e);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
+            if (Kind == RailKind.Left && e.Button == MouseButtons.Left) owner.FinishParagraphDrag(e.Location);
             if (e.Button is MouseButtons.Left or MouseButtons.Right) EndSweep();
             base.OnMouseUp(e);
         }
@@ -1955,6 +1989,7 @@ public sealed partial class TrialParagraphChrome : UserControl
 
         protected override void WndProc(ref Message message)
         {
+            if (Kind == RailKind.Left && owner.HandleStylePointer(this, ref message)) return;
             // Keep the same wheel trajectory when the pointer crosses the copy column.
             if (message.Msg == 0x020A && Kind == RailKind.Left &&
                 owner.documentEditor?.ScrollWritingWheel(message) == true) return;
@@ -1985,6 +2020,7 @@ public sealed partial class TrialParagraphChrome : UserControl
 
         private void HandleClick(MouseEventArgs e)
         {
+            if (Kind == RailKind.Left && owner.paragraphDragging) return;
             if (sweeping || (sweepIndex >= 0 && owner.FindTarget(Kind, e.Location).Action != ActionKind.Toggle)) return;
             if (e.Button != MouseButtons.Left && e.Button != MouseButtons.Right) return;
             Target target = owner.FindTarget(Kind, e.Location);
@@ -2014,7 +2050,9 @@ public sealed partial class TrialParagraphChrome : UserControl
             }
             else if (target.Action != ActionKind.Toggle) ClearHover();
             if (e.Button == MouseButtons.Left) owner.Activate(target, clickModifiers, Kind == RailKind.Right);
-            else if (target.Action is ActionKind.Copy or ActionKind.ParagraphMenu) owner.OpenParagraphMenu(target.Id);
+            else if (target.Action == ActionKind.ParagraphMenu ||
+                target.Action == ActionKind.Copy && owner.TryQuickParagraphStyle?.Invoke(target.Id) != true)
+                owner.OpenParagraphMenu(target.Id);
         }
 
         private void SetHover(Target target)

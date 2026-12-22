@@ -1,6 +1,7 @@
 #pragma once
 #include "protocol.h"
 #include "wake.h"
+#include "search.h"
 
 namespace rrp {
 // Each TIP instance owns one short-lived connection. An inactive or blocked
@@ -10,6 +11,8 @@ class Client {
     HANDLE event = nullptr;
     DWORD serial = 0;
     ULONGLONG retryAfter = 0;
+    uint64_t permittedContext = 0;
+    const bool boxed = search::inContainer();
     bool transfer(bool write, void* bytes, DWORD size, ULONGLONG deadline) {
         auto cursor = static_cast<BYTE*>(bytes);
         while (size) {
@@ -50,6 +53,14 @@ class Client {
 #else
         DWORD session;
         if (!ProcessIdToSessionId(GetCurrentProcessId(), &session)) return false;
+        if (boxed) {
+            if (!event) event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!event) return false;
+            file = search::connect(session);
+            if (file == INVALID_HANDLE_VALUE) return false;
+            retryAfter = 0;
+            return true;
+        }
         wchar_t slot[48];
         StringCchPrintfW(slot, ARRAYSIZE(slot), L"Active.%lu", session);
         DWORD bytes = sizeof(endpoint);
@@ -82,45 +93,77 @@ class Client {
         return true;
     }
 
-    // Only a real settings click can transfer activation. The active text
-    // service is allowed to do this on behalf of the application. Grant it
-    // solely to the connected RAMREM host, never to an editor or ASFW_ANY.
-    void allowPanelFocus() const {
+    DWORD verifiedHost() const {
+        if (boxed) return 0;
         ULONG server = 0;
-        if (!GetNamedPipeServerProcessId(file, &server) || !server || server == ASFW_ANY) return;
+        if (!GetNamedPipeServerProcessId(file, &server) || !server || server == ASFW_ANY) return 0;
+#ifndef RRP_TEST_CLIENT
         wake::Handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, server)};
-        if (!process.value) return;
+        if (!process.value) return 0;
         wchar_t actual[4096]{}, expected[4096]{};
         DWORD n = ARRAYSIZE(actual), bytes = sizeof(expected);
         if (RegGetValueW(HKEY_CURRENT_USER,settings,L"Host",RRF_RT_REG_SZ,nullptr,expected,&bytes) != ERROR_SUCCESS ||
             bytes != (wcslen(expected)+1)*sizeof(wchar_t) || !wake::program(expected,ARRAYSIZE(expected)) ||
-            !QueryFullProcessImageNameW(process.value,0,actual,&n) || _wcsicmp(actual,expected)) return;
-        AllowSetForegroundWindow(server);
+            !QueryFullProcessImageNameW(process.value,0,actual,&n) || _wcsicmp(actual,expected)) return 0;
+#endif
+        return server;
     }
 public:
     Client() = default;
+    bool inContainer() const { return boxed; }
     Client(const Client&) = delete;
     ~Client() { close(); if (event) CloseHandle(event); }
     void close() {
+        permittedContext = 0;
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
         file = INVALID_HANDLE_VALUE;
     }
     bool ready() {
         if (connect()) return true;
-        wake::request();
+        if (!boxed) wake::request();
         return false;
     }
-    bool send(Packet p, Response& reply) {
+    bool mayRead(const Packet& p) const {
+        return permittedContext && p.context == permittedContext && p.command == Command::Key &&
+            !p.modifiers && p.key >= 'a' && p.key <= 'z' &&
+            PeekNamedPipe(file, nullptr, 0, nullptr, nullptr, nullptr) && verifiedHost();
+    }
+    bool send(Packet p, Response& reply, Surroundings* nearby = nullptr) {
         if (!ready()) return false;
-        if (p.command == Command::Settings) allowPanelFocus();
+        if (p.command == Command::Settings) {
+            if (DWORD server = verifiedHost()) AllowSetForegroundWindow(server);
+        }
+        // ready() can reconnect. Never carry text or a grant across a reconnect.
+        if (nearby && permittedContext && permittedContext == p.context) p.modifiers |= withSurroundings;
+        if (p.command != Command::Check && p.command != Command::Poll) permittedContext = 0;
         p.tick = GetTickCount();
         p.sequence = ++serial;
         auto deadline = GetTickCount64() + (p.command == Command::Cancel ? 45 :
             p.command == Command::Poll || p.command == Command::Check ? 180 : 550);
         if (transfer(true, &p, sizeof(p), deadline) &&
+            (!(p.modifiers & withSurroundings) || transfer(true, nearby, sizeof(*nearby), deadline)) &&
             transfer(false, &reply, offsetof(Response, text), deadline) &&
             reply.signature == magic && reply.sequence == p.sequence && reply.length <= ARRAYSIZE(reply.text) &&
-            (!reply.length || transfer(false, reply.text, reply.length * sizeof(wchar_t), deadline))) return true;
+            (!reply.length || transfer(false, reply.text, reply.length * sizeof(wchar_t), deadline))) {
+            if (reply.flags & 16) {
+                auto& view = reply.view;
+                if (!(p.modifiers & withPopup) || !reply.composing() ||
+                    !transfer(false, &view.header, sizeof(view.header), deadline) || !view.header.bytes()) {
+                    close();
+                    return false;
+                }
+                view.pixels.reset(new(std::nothrow) BYTE[view.header.bytes()]);
+                if (!view.pixels || !transfer(false, view.pixels.get(), view.header.bytes(), deadline)) {
+                    close();
+                    return false;
+                }
+            }
+            // Idle checks can revoke an outstanding grant if the editor
+            // closes between the first and second letter.
+            if (!reply.composing() || reply.length || !reply.wantsSurroundings()) permittedContext = 0;
+            else if (p.command == Command::Key) permittedContext = p.context;
+            return true;
+        }
         // Never replay a submitted key.
         close();
         return false;

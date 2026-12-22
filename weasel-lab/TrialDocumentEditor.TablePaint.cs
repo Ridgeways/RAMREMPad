@@ -11,7 +11,7 @@ public sealed partial class TrialDocumentEditor
     private bool PreviewBlock(int start, int end, int selected, int length) =>
         editingBlock != start && (length == 0 || selected >= end || selected + length <= start);
 
-    private int AfterBlockLine(int end)
+    internal int AfterBlockLine(int end)
     {
         if (end < lastDocument.Length) return GetPositionFromSourceIndex(end + 1).Y;
         return TryGetDocumentLineBottom(end, out int bottom)

@@ -10,6 +10,7 @@ public sealed partial class TypingWindow
     {
         DraftTab original = activeDraftTab;
         bool enabled = Enabled;
+        int originalZoom = draftZoomPercent;
         string text = string.Concat(Enumerable.Repeat("- [ ] 任务一\n- [x] 任务二\n1. 步骤一\n1. 步骤二\n\n", 64));
         DraftTab sample = OpenDraftTab(null, new DraftTextFile(text, DraftUtf8, "\n", null));
         try
@@ -18,13 +19,15 @@ public sealed partial class TypingWindow
             await wait(() => !draftChromePending && draftListNumbers.Any(n => n.Visible));
             DraftTaskBox box = draftTaskBoxes.First(b => b.Visible);
             DraftListNumber number = draftListNumbers.First(n => n.Visible);
+            require(draftTaskBoxes.Where(b => b.Visible).All(OnTop) && OnTop(number),
+                "首次显示待办或列表时正文挡住了可点击区域");
             ActivateDraftTab(original);
             await wait(() => !draftChromePending);
             ActivateDraftTab(sample);
             await wait(() => !draftChromePending);
             require(OnTop(box) && OnTop(number) && number.Text == "1." && box.StateIndex == 3 && !box.Checked,
                 "切回标签后正文遮挡了待办框或列表序号");
-            ToggleDraftTask(box);
+            ClickTask(box, releaseInside: true);
             string marked = "- [x]" + text[5..];
             require(draft.Text == marked, "切回标签后勾选待办改变了错误的行");
             await wait(() => !draftChromePending);
@@ -93,9 +96,64 @@ public sealed partial class TypingWindow
                     $"滚动缓存与完整绘制的待办和编号不一致 · 方向 {direction} · 差异 {differences}/{ink}");
             }
             DraftEditor.StopWritingMotion();
+
+            const string styled = "- [ ] **甲乙** 丙\n\n另一段 *丁戊*";
+            DraftEditor.DocumentText = styled;
+            DraftEditor.ClearUndo();
+            int selected = styled.IndexOf('丁');
+            DraftEditor.SetSourceSelection(selected, 1);
+            await wait(() => !draftChromePending && box.Visible && box.StateIndex == 3);
+            var viewport = DraftEditor.GetViewport();
+            int selectionChanges = 0;
+            void SelectionChanged(object sender, EventArgs e) => selectionChanges++;
+            DraftEditor.SelectionChanged += SelectionChanged;
+            try
+            {
+                ClickTask(box, releaseInside: true);
+                await wait(() => !draftChromePending);
+                require(box.Checked && draft.Text == "- [x]" + styled[5..] && selectionChanges == 0 &&
+                    DraftEditor.SourceSelectionStart == selected && DraftEditor.SourceSelectionLength == 1 &&
+                    DraftEditor.GetViewport() == viewport, "勾选待办时移动了正文选区、视口或破坏了相邻的加粗标记");
+                ClickTask(box, releaseInside: true);
+                await wait(() => !draftChromePending);
+                require(!box.Checked && draft.Text == styled && selectionChanges == 0, "取消待办时正文或选区未原样保留");
+            }
+            finally { DraftEditor.SelectionChanged -= SelectionChanged; }
+            DraftEditor.Undo();
+            require(draft.Text == "- [x]" + styled[5..], "取消待办没有独立撤销");
+            DraftEditor.Redo();
+            require(draft.Text == styled, "待办重做改变了正文");
+
+            foreach (int percent in new[] { DraftZoomMinimum, DraftZoomDefault, DraftZoomMaximum })
+            {
+                SetDraftUiZoom(percent, persist: false);
+                string tail = percent == DraftZoomDefault ? "- [ ] 单行" : "- [ ] 第一行\n- [ ] 末行";
+                DraftEditor.DocumentText = tail;
+                DraftEditor.SetSourceSelection(tail.Length, 0);
+                int last = tail.LastIndexOf('[') + 1;
+                await wait(() => !draftChromePending && draftTaskBoxes.Any(b => b.Visible && b.StateIndex == last));
+                var target = draftTaskBoxes.Single(b => b.Visible && b.StateIndex == last);
+                var bounds = target.Bounds;
+                var body = DraftEditor.GetPositionFromSourceIndex(last + 3);
+                require(OnTop(target) && bounds.Left >= DraftEditor.Left && bounds.Right < DraftEditor.Left + body.X,
+                    "缩放后末行的待办框被遮挡、裁切或侵入正文");
+                for (int i = 0; i < 5; i++)
+                {
+                    SendDraftSmokeMessage(target.Handle, 0x0200, IntPtr.Zero, Center(target));
+                    QueueDraftChrome();
+                    await wait(() => !draftChromePending);
+                    require(OnTop(target) && target.Bounds == bounds, "悬停刷新时待办框移动或被遮挡");
+                }
+                ClickTask(target, releaseInside: false);
+                require(draft.Text == tail, "拖出待办框再松开仍然勾选了任务");
+                ClickTask(target, releaseInside: true);
+                require(draft.Text == tail[..last] + "x" + tail[(last + 1)..], "单行或末行的待办无法原位勾选");
+                VerifyListSelectionGaps(require);
+            }
         }
         finally
         {
+            SetDraftUiZoom(originalZoom, persist: false);
             Enabled = enabled;
             ActivateDraftTab(original);
             sample.SavedText = sample.Document.DocumentText;
@@ -105,5 +163,55 @@ public sealed partial class TypingWindow
         bool OnTop(Control marker) => marker.Visible && draftChrome.EditorHost.GetChildAtPoint(
             new Point(marker.Left + marker.Width / 2, marker.Top + marker.Height / 2),
             GetChildAtPointSkip.Invisible) == marker;
+
+        static IntPtr Center(Control marker) => (IntPtr)(((marker.Height / 2) << 16) | (marker.Width / 2));
+        void ClickTask(DraftTaskBox task, bool releaseInside)
+        {
+            SendDraftSmokeMessage(task.Handle, 0x0201, (IntPtr)1, Center(task));
+            require(task.Capture, "鼠标按下时待办框没有捕获鼠标");
+            SendDraftSmokeMessage(task.Handle, 0x0202, IntPtr.Zero, releaseInside ? Center(task) : (IntPtr)task.Width);
+            require(!task.Capture, "鼠标松开后待办框仍占用鼠标");
+        }
+    }
+
+    private void VerifyListSelectionGaps(Action<bool, string> require)
+    {
+        var document = DraftEditor;
+        const string first = "- [ ] 第一项";
+        const string last = "- [x] 第二项";
+        const string sample = first + "\n\n" + last;
+        document.DocumentText = sample;
+        document.SetSourceSelection(0, sample.Length);
+        document.RestoreViewport(Point.Empty);
+        int gap = first.Length + 1;
+        Point marker = document.GetPositionFromSourceIndex(gap);
+        Point next = document.GetPositionFromSourceIndex(gap + 1 + 6);
+        require(marker.X == document.GetPositionFromSourceIndex(6).X && marker.X == next.X,
+            "两行待办之间的选区没有与正文对齐");
+        using (var frame = document.CaptureWritingFrame())
+        {
+            int y = (marker.Y + next.Y) / 2;
+            int paper = document.BackColor.ToArgb();
+            require(frame.GetPixel(marker.X + 1, y).ToArgb() != paper &&
+                frame.GetPixel(marker.X - 2, y).ToArgb() == paper, "空行选区未从待办正文左侧开始绘制");
+        }
+
+        document.ReplaceSourceRange(gap + 1, 6, "");
+        require(X(gap) == X(gap + 1) && X(gap) < marker.X, "取消下一段的缩进后分隔行仍保留缩进");
+        document.Undo();
+        require(document.DocumentText == sample && X(gap) == marker.X, "撤销待办格式后分隔行未还原");
+        foreach (string prefix in new[] { "1. ", "1234. ", "> ", "- " })
+        {
+            string pair = prefix + "甲\n\n\n" + prefix + "乙";
+            document.DocumentText = pair;
+            document.SetSourceSelection(0, pair.Length);
+            int x = X(prefix.Length);
+            require(X(prefix.Length + 2) == x && X(prefix.Length + 3) == x && X(pair.Length - 1) == x,
+                "列表或引用之间连续空行的选区未与正文对齐");
+        }
+        document.DocumentText = "1. 甲\n    \n乙";
+        require(X(5) == X(document.TextLength - 1), "包含空格的分隔行误用上方编号的缩进");
+
+        int X(int index) => document.GetPositionFromSourceIndex(index).X;
     }
 }

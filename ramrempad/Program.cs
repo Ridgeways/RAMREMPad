@@ -281,6 +281,11 @@ internal static class RAMREMPadProgram
             using var system = windows.CreateSystemHost();
             var first = windows.Create();
             if (initialPath != null) first.Shown += (_, _) => windows.Open(initialPath);
+            first.Shown += async (_, _) =>
+            {
+                string notice = await system.UpgradeAfterLaunchAsync();
+                if (notice != null && !first.IsDisposed && !first.Disposing) first.ShowInputUpdateNotice(notice);
+            };
             _ = ListenForOpenRequests(openPipe, path =>
                 ui.Post(_ => windows.Open(path), null), stopForwarding.Token);
             try { Application.Run(windows); }

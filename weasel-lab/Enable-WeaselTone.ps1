@@ -1,9 +1,17 @@
 function Add-WeaselLearningFilter([string] $Schema) {
-    $filter = '    - lua_filter@*ramrempad_learning*filter'
-    if ($Schema.Contains($filter)) { return $Schema }
-    $emoji = [regex] '(?m)^(    - simplifier@emoji_suggestion[ \t]*(?:#[^\r\n]*)?\r?)$'
+    $learning = 'lua_filter@*ramrempad_learning*filter'
+    $shapes = 'lua_filter@*ramrempad_learning*shape_choices'
+    $emoji = [regex] '(?m)^(    - ("?)simplifier@emoji_suggestion\2[ \t]*(?:#[^\r\n]*)?)(\r?)$'
     if ($emoji.Matches($Schema).Count -ne 1) { throw '找不到小鹤方案的候选过滤器。' }
-    return $emoji.Replace($Schema, ($filter + "`n" + '$1'))
+    return $emoji.Replace($Schema, {
+        param($match)
+        $quote = $match.Groups[2].Value
+        $line = $match.Groups[1].Value
+        $eol = $match.Groups[3].Value + "`n"
+        if (!$Schema.Contains($learning)) { $line = "    - $quote$learning$quote$eol$line" }
+        if (!$Schema.Contains($shapes)) { $line += "$eol    - $quote$shapes$quote" }
+        $line + $match.Groups[3].Value
+    })
 }
 
 function Remove-WeaselChaifenFilter([string] $Schema) {

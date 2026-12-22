@@ -7,13 +7,55 @@ public sealed partial class TrialDocumentEditor
 
     // The input can be either one line or the remaining document. Consume at
     // most one separator, leaving any further indentation inside the quote.
-    internal static int QuotePrefixLength(ReadOnlySpan<char> line)
+    internal static int QuotePrefixLength(ReadOnlySpan<char> line, bool allowEmpty = false)
     {
         int i = 0;
         while (i < 3 && i < line.Length && line[i] == ' ') i++;
         if (i == line.Length || line[i] != '>') return 0;
         i++;
-        return i < line.Length && line[i] is ' ' or '\t' ? i + 1 : i;
+        // Keep a lone '>' editable. Both "> text" and ">text" start quotes.
+        if (i == line.Length || line[i] is '\r' or '\n') return allowEmpty ? i : 0;
+        return line[i] is ' ' or '\t' ? i + 1 : i;
+    }
+
+    // A bare marker inside a quote separates its paragraphs. Outside a
+    // quoted passage it stays visible until space or content follows.
+    internal static int QuotePrefixAt(string source, int start, string maskedLine = null)
+    {
+        var line = maskedLine == null ? source.AsSpan(start) : maskedLine.AsSpan();
+        int length = QuotePrefixLength(line, true);
+        if (!BareMarker(line, length)) return length;
+        int end = start + length;
+        return start > 0 && end < source.Length && QuotePrefixLength(source.AsSpan(end + 1), true) > 0 &&
+            QuotePrefixLength(source.AsSpan(LineStart(source, start - 1)), true) > 0 ? length : 0;
+    }
+
+    private static bool BareMarker(ReadOnlySpan<char> line) => BareMarker(line, QuotePrefixLength(line, true));
+
+    private static bool BareMarker(ReadOnlySpan<char> line, int length) =>
+        length > 0 && line[length - 1] == '>' && (line.Length == length || line[length] is '\r' or '\n');
+
+    internal (int Start, int Length, string Text, int Caret)? QuoteBackspace()
+    {
+        if (!IsRendered || SelectionLength != 0) return null;
+        string source = lastDocument;
+        int caret = SelectionStart;
+        if (caret > 0 && source[caret - 1] is not ('\n' or ' ' or '\t') &&
+            Array.IndexOf(MarkdownMarkers, source[caret - 1]) < 0) return null;
+        int start = LineStart(source, caret);
+        int prefix = QuotePrefixAt(source, start);
+        if (prefix == 0 || IsLiteralPosition(start)) return null;
+
+        int body = start + prefix;
+        int visible = FirstBodyCharacter(start, prefix);
+        if (caret > visible) return null;
+
+        int marker = source.IndexOf('>', start, prefix);
+        // Typing '>' immediately before an existing space leaves it on
+        // the right of the caret. Keep it as well as the original indent.
+        int end = caret == marker + 1 ? caret : body;
+        string keep = source[start..visible].Remove(marker - start, end - marker);
+        return (start, visible - start, keep, marker + Math.Max(0, caret - body));
     }
 
     private void PaintQuotes(IntPtr dc, Rectangle dirty)
@@ -26,7 +68,7 @@ public sealed partial class TrialDocumentEditor
         int first = GetCharIndexFromPosition(new Point(x, clip.Top));
         int last = GetCharIndexFromPosition(new Point(x, clip.Bottom - 1));
         int start = LineStart(source, first);
-        bool Quoted(int line) => QuotePrefixLength(source.AsSpan(line)) > 0 && !IsLiteralPosition(line);
+        bool Quoted(int line) => QuotePrefixAt(source, line) > 0 && !IsLiteralPosition(line);
         Graphics graphics = null;
         var palette = DraftPalette.Current;
         using var brush = new SolidBrush(DraftPalette.Blend(palette.Paper, palette.Accent, 0.46));

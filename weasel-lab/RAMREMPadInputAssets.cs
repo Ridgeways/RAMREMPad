@@ -172,6 +172,7 @@ internal static class RAMREMPadInputAssets
               filters:{{doublePreedit}}
                 - lua_filter@*ramrempad_learning*filter
                 - simplifier@emoji_suggestion
+                - lua_filter@*ramrempad_learning*shape_choices
                 - simplifier@transcription_cc
                 - lua_filter@*auxCode_filter@flypy_full
                 - uniquifier

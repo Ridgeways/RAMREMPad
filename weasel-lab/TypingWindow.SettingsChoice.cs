@@ -78,14 +78,14 @@ public sealed partial class TypingWindow
         protected override void OnClick(EventArgs e)
         {
             base.OnClick(e);
-            ShowOptions();
+            ToggleOptions();
         }
 
         protected override bool ProcessCmdKey(ref Message message, Keys keyData)
         {
             if (keyData is Keys.F4 or (Keys.Alt | Keys.Down))
             {
-                ShowOptions();
+                ToggleOptions();
                 return true;
             }
             return base.ProcessCmdKey(ref message, keyData);
@@ -126,6 +126,12 @@ public sealed partial class TypingWindow
         {
             SelectedIndex = index;
             SelectionChangeCommitted?.Invoke(this, EventArgs.Empty);
+        }
+
+        private void ToggleOptions()
+        {
+            if (choices.Visible) choices.Close();
+            else ShowOptions();
         }
 
         private void ShowOptions()

@@ -88,15 +88,8 @@ public sealed partial class TrialDocumentEditor
 
     private bool HandleLinkMouse(ref Message message)
     {
-        const int setCursor = 0x0020, move = 0x0200, down = 0x0201, up = 0x0202, captureChanged = 0x0215;
+        const int move = 0x0200, down = 0x0201, up = 0x0202, captureChanged = 0x0215;
         if (message.Msg == captureChanged) pressedLink = null;
-        if (message.Msg == setCursor && (message.LParam.ToInt64() & 0xffff) == 1 &&
-            ModifierKeys is Keys.None or Keys.Control && LinkAt(PointToClient(Cursor.Position)) != null)
-        {
-            Cursor.Current = Cursors.Hand;
-            message.Result = new IntPtr(1);
-            return true;
-        }
         if (message.Msg is not (down or move or up)) return false;
         Point point = new Point(unchecked((int)message.LParam.ToInt64()));
         if (message.Msg == down && ModifierKeys is Keys.None or Keys.Control && LinkAt(point) is TextLink link)

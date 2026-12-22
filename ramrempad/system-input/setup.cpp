@@ -9,7 +9,11 @@
 using namespace rrp;
 namespace {
 constexpr GUID trayCategory = {0x25504fb4,0x7bab,0x4bc1,{0x9c,0x69,0xcf,0x81,0x89,0x0f,0x0e,0xf5}};
-const GUID categories[] = {GUID_TFCAT_TIP_KEYBOARD, trayCategory};
+// GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT is missing from older MinGW SDKs.
+// A desktop-only profile is filtered out by Windows Search and Settings.
+constexpr GUID immersiveCategory = {0x13a016df,0x560b,0x46cd,{0x94,0x7a,0x4c,0x3a,0xf1,0xe0,0xe3,0x5d}};
+constexpr DWORD immersiveSupport = 0x00010000; // TF_IPP_CAPS_IMMERSIVESUPPORT
+const GUID categories[] = {GUID_TFCAT_TIP_KEYBOARD, trayCategory, immersiveCategory};
 
 std::wstring guid(REFGUID g) {
     wchar_t s[40]{};
@@ -227,11 +231,12 @@ int perform(const std::wstring& action) {
         if (!exists || versions[0].previous.empty() || versions[1].previous.empty()) return 12;
         for (auto& module : versions)
             if (module.target != module.previous || !module.matches()) return 11;
+        if (!(details.dwCaps & immersiveSupport)) return 11;
         return userState(details);
     }
     if (action == L"--disable") return exists ? userControl(false) : 0;
     if (action == L"--enable") {
-        if (!exists || details.catid != GUID_TFCAT_TIP_KEYBOARD ||
+        if (!exists || details.catid != GUID_TFCAT_TIP_KEYBOARD || !(details.dwCaps & immersiveSupport) ||
             versions[0].previous.empty() || versions[1].previous.empty()) return profilePending;
         return userControl(true);
     }
@@ -253,11 +258,12 @@ int perform(const std::wstring& action) {
         return 0;
     }
 
+    bool addedImmersive = false;
     auto restore = [&](HRESULT error) {
         if (!exists) {
             profiles->UnregisterProfile(service, language, profile, 0);
             for (auto& id : categories) categoriesManager->UnregisterCategory(service,id,service);
-        }
+        } else if (addedImmersive) categoriesManager->UnregisterCategory(service,immersiveCategory,service);
         for (auto& module : versions) {
             module.set(module.previous);
             if (module.previous != module.target) Module::erase(module.target);
@@ -273,6 +279,7 @@ int perform(const std::wstring& action) {
     for (auto& id : categories) {
         hr = categoriesManager->RegisterCategory(service,id,service);
         if (FAILED(hr)) return restore(hr);
+        if (id == immersiveCategory && !(details.dwCaps & immersiveSupport)) addedImmersive = true;
     }
     const auto& icon = versions[0].target;
     hr = profiles->RegisterProfile(service, language, profile, name, ARRAYSIZE(name)-1,

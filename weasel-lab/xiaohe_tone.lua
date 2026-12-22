@@ -17,7 +17,7 @@ local function phonetic_slot(input, caret, widths)
             local width = tonumber(widths:sub(index, index)) or 2
             last = tone_end + 1 + math.min(width, #input:match('^[a-z]?[a-z]?', tone_end + 2))
         end
-        if caret <= last then return pair_end, tone_end, slash end
+        if caret <= last then return pair_end, tone_end, slash, last end
         start = last + 1
         while input:sub(start, start):match('[ `]') do start = start + 1 end
     end
@@ -29,6 +29,11 @@ local function insert_shape(ctx, input, caret)
     local _, before = input:sub(1, caret):gsub('/', '')
     local _, after = input:sub(caret + 1):gsub('/', '')
     local widths = ctx:get_property('ramrempad_inline_widths') or ''
+    if before + after == 0 then
+        ctx:set_property('ramrempad_inline_pins', '')
+    else
+        require('xiaohe_inline_aux').edit_pin(ctx, before + 1, 'insert')
+    end
     widths = (widths .. string.rep('2', before + after)):sub(1, before + after)
     local width = input:sub(caret + 1, caret + 1):match('[a-z]') and '0' or '2'
     ctx:set_property('ramrempad_inline_widths', widths:sub(1, before) .. width .. widths:sub(before + 1))
@@ -42,10 +47,10 @@ local function edit_shape(ctx, key)
     local widths = ctx:get_property('ramrempad_inline_widths')
     if not widths or widths == '' then return end
     local deleting = key == 0xff08 or key == 0xffff
-    if not deleting and not widths:find('[01]') then return end
     local input = ctx.input
     if not input:find('/', 1, true) then
         ctx:set_property('ramrempad_inline_widths', '')
+        ctx:set_property('ramrempad_inline_pins', '')
         return
     end
     local pos = ctx.caret_pos + (key == 0xff08 and 0 or 1)
@@ -53,11 +58,21 @@ local function edit_shape(ctx, key)
     local prefix = input:sub(1, pos - 1)
     local _, index = prefix:gsub('/', '')
     if deleting and input:sub(pos, pos) == '/' then
+        require('xiaohe_inline_aux').edit_pin(ctx, index + 1, 'remove')
         ctx:set_property('ramrempad_inline_widths', widths:sub(1, index) .. widths:sub(index + 2))
         return
     end
+    -- Changing the pinned syllable itself releases that choice. Editing an
+    -- earlier pair or continuing after a complete shape leaves it intact.
+    if input:sub(pos):match('^[a-z]?[a-z]?[7890]?/') and
+        (deleting or not input:sub(pos):match('^[a-z][a-z][7890]?/')) then
+        require('xiaohe_inline_aux').edit_pin(ctx, index + 1)
+    end
     local code = prefix:match('/([a-z]?)$')
     if not code then return end
+    -- A deleted suffix can leave an already resolved short shape at the end.
+    -- The next letters start a new syllable, not another shape filter.
+    if not deleting and pos > #input and require('xiaohe_inline_aux').pinned(ctx, index) then return end
     local width = tonumber(widths:sub(index, index)) or 2
     if deleting and input:sub(pos, pos):match('[a-z]') and #code < width then
         width = width - 1
@@ -66,6 +81,7 @@ local function edit_shape(ctx, key)
     else
         return
     end
+    require('xiaohe_inline_aux').edit_pin(ctx, index)
     ctx:set_property('ramrempad_inline_widths', widths:sub(1, index - 1) .. width .. widths:sub(index + 1))
 end
 
@@ -101,6 +117,7 @@ local function learned_phrases(candidate)
     return table.concat(spans, ',')
 end
 
+local learning
 local function process(key, env)
     if key.keycode == 0xffdf and not key:release() then
         local ctx = env.engine.context
@@ -123,6 +140,19 @@ local function process(key, env)
         return 1
     end
     local code = key.keycode
+    local pin = env.last_inline_pin
+    if pin and not key:release() then
+        local ctx = env.engine.context
+        local plain = not key:ctrl() and not key:alt() and not key:super() and not key:shift()
+        -- Keep the tail choice reachable when a newly typed suffix is erased.
+        -- An interior choice has its own suffix, so only undo it immediately.
+        local extending = plain and pin.caret == #pin.input and ctx.caret_pos == #ctx.input and
+            ctx.input:sub(1, pin.caret) == pin.input and
+            ((code >= 0x61 and code <= 0x7a) or (code == 0xff08 and #ctx.input > pin.caret))
+        if not extending then env.last_inline_pin = nil end
+        if plain and code == 0xff08 and not extending and
+            require('xiaohe_inline_aux').undo_pin(ctx, pin) then return 1 end
+    end
     -- A tone typed after an inline shape is stored *before* the slash.
     -- Only an immediate Backspace at that same caret should undo that tone.
     local tone = env.last_inline_tone
@@ -139,6 +169,7 @@ local function process(key, env)
             end
         end
     end
+    if code == 0xff08 and learning and learning.partial_key(key, env) then return 1 end
     if ((code >= 0x61 and code <= 0x7a) or code == 0xff08 or code == 0xffff) and
         not key:release() and not key:ctrl() and not key:alt() and not key:super() then
         edit_shape(env.engine.context, code)
@@ -151,6 +182,7 @@ local function process(key, env)
             local raw = ctx.input
             local inline = raw:find('/', 2, true) and not ctx:get_option('ramrempad_no_inline_aux')
             local rear = raw:find(';', 2, true) and not ctx:get_option('ramrempad_no_shape_codes')
+            if not inline and not rear and learning and learning.partial_key(key, env) then return 1 end
             if (inline or rear) and require('xiaohe_inline_aux').move_caret(ctx, key:shift() or code == 0xfe20) then
                 return 1
             end
@@ -168,7 +200,19 @@ local function process(key, env)
     local limit = env.engine.schema.config:get_int('codeLengthLimit_processor')
     local inline_enabled = not ctx:get_option('ramrempad_no_inline_aux')
     if inline_enabled and character == binding(ctx, 'ramrempad_inline_aux_trigger', '/') then
-        local _, tone_end, slash = phonetic_slot(input, caret, ctx:get_property('ramrempad_inline_widths') or '')
+        local widths = ctx:get_property('ramrempad_inline_widths') or ''
+        local _, tone_end, slash, last = phonetic_slot(input, caret, widths)
+        if slash and caret >= tone_end then
+            -- Reopen the same in-place picker. A second slash must never
+            -- become punctuation or consume the next syllable as a filter.
+            local _, before = input:sub(1, tone_end):gsub('/', '')
+            require('xiaohe_inline_aux').edit_pin(ctx, before + 1)
+            ctx:set_property('ramrempad_inline_widths', widths:sub(1, before) .. '0' .. widths:sub(before + 2))
+            ctx.input = input:sub(1, tone_end + 1) .. input:sub(last + 1)
+            ctx.caret_pos = tone_end + 1
+            ctx:confirm_previous_selection()
+            return 1
+        end
         if tone_end == caret and not slash and (not limit or #input < limit) then
             insert_shape(ctx, input, caret)
             return 1
@@ -200,6 +244,10 @@ local function process(key, env)
         if pair_end then
             local extra = pair_end + 1 - tone_end
             if limit and #input + extra > limit then return 0 end
+            if slash then
+                local _, before = input:sub(1, pair_end):gsub('/', '')
+                require('xiaohe_inline_aux').edit_pin(ctx, before + 1)
+            end
             ctx.input = input:sub(1, pair_end) .. tones:sub(tone_index, tone_index) .. input:sub(tone_end + 1)
             ctx.caret_pos = caret + extra
             ctx:confirm_previous_selection()
@@ -226,7 +274,7 @@ end
 
 -- The standalone tone experiment loads this processor without the editor's learning policy.
 if package.searchpath('ramrempad_learning', package.path) then
-    local learning = require('ramrempad_learning')
+    learning = require('ramrempad_learning')
     return { init = learning.init, fini = learning.fini, func = process }
 end
 

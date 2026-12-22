@@ -115,8 +115,13 @@ public sealed partial class TypingWindow
                 ApplyDraftReplies();
                 require(calls == Math.Min(2, pass + 1) && draft.Text == (pass == 0 ? "旧前文。优化。" : "旧前文。油画。"),
                     "沿用本地预测后的同音检查或手选保护失效");
-                if (pass == 0) require(TryDraftShortcut(DefaultCloudUndoShortcut) && draft.Text == "旧前文。油画。",
-                    "本地自动校对无法撤回");
+                if (pass == 0)
+                {
+                    require(draft.Reviews.Any(item => item.Automatic && item.Highlights.Count > 0 &&
+                        AppliedHighlight(item) == DraftReviewHighlight.Local), "沿用本地预测的自动校对应保留本地预测的蓝色");
+                    require(TryDraftShortcut(DefaultCloudUndoShortcut) && draft.Text == "旧前文。油画。",
+                        "本地自动校对无法撤回");
+                }
             }
             DraftEditor.DocumentText = "";
             DraftEditor.DocumentText = "油画。";

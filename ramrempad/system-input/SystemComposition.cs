@@ -10,7 +10,7 @@ using System.Windows.Forms;
 // Sent only while an editor lends an already running loopback endpoint. This
 // contains no launcher, document text, remote settings, or plain-text secret.
 internal sealed record InputModel(string Endpoint, string Name, int Limit, string ProtectedKey,
-    string Effort, string Provider);
+    string Effort, string Provider, int RemPid = 0);
 
 public sealed partial class TypingWindow
 {
@@ -27,7 +27,7 @@ public sealed partial class TypingWindow
         if (!Uri.TryCreate(prefs.Endpoint, UriKind.Absolute, out var endpoint) || endpoint != decoder.Endpoint ||
             string.IsNullOrWhiteSpace(prefs.Model)) return null;
         return new(address, prefs.Model, DraftWholeSyllables, string.IsNullOrEmpty(draftCandidateKey) ? null :
-            ProtectDraftCloudKey(address, draftCandidateKey), prefs.ReasoningEffort, prefs.ReasoningProvider);
+            ProtectDraftCloudKey(address, draftCandidateKey), prefs.ReasoningEffort, prefs.ReasoningProvider, InputRemPid);
     }
 
     // Bind the existing input methods to an external commit sink. No document,
@@ -37,7 +37,7 @@ public sealed partial class TypingWindow
         lab = session;
         externalCommit = commit;
         optionalDraftModel = true;
-        popup = new CandidatePopup(window, null, ToneModeNumberedChoices, quietStyle: true);
+        popup = new CandidatePopup(window, null, ToneModeNumberedChoices, quietStyle: true) { TurnPage = TurnCandidatePage };
     }
 
     internal sealed partial class SystemComposition : IDisposable
@@ -57,6 +57,8 @@ public sealed partial class TypingWindow
         private long lastContact;
         private TrialCloudDecoder borrowedDecoder;
         private int? borrowedLimit;
+        private int borrowedRemPid, activeRemPid;
+        private LocalRemChannel rem, requestedRem;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
@@ -90,7 +92,7 @@ public sealed partial class TypingWindow
                 modeNotice.Tick += (_, _) =>
                 {
                     modeNotice.Stop();
-                    if (input.lab.Input().Length == 0) input.popup.Hide();
+                    if (!input.HasComposition) input.popup.Hide();
                 };
                 tick.Tick += (_, _) =>
                 {
@@ -138,6 +140,7 @@ public sealed partial class TypingWindow
         {
             borrowedDecoder = null;
             borrowedLimit = null;
+            borrowedRemPid = 0;
             if (model != null && Uri.TryCreate(model.Endpoint, UriKind.Absolute, out var endpoint) &&
                 endpoint.IsLoopback && model.Limit is >= MinimumWholeSyllables and <= MaximumWholeSyllables)
             {
@@ -148,6 +151,7 @@ public sealed partial class TypingWindow
                     borrowedDecoder = CreateDraftCandidateDecoder(prefs, model.ProtectedKey == null ? "" :
                         UnprotectDraftCloudKey(model.Endpoint, model.ProtectedKey));
                     borrowedLimit = model.Limit;
+                    borrowedRemPid = model.RemPid;
                 }
                 catch (Exception e) when (e is System.Security.Cryptography.CryptographicException or
                     FormatException or ArgumentException or InvalidOperationException) { }
@@ -161,8 +165,14 @@ public sealed partial class TypingWindow
             var editor = activeEditor();
             var decoder = editor == null ? borrowedDecoder : editor.AvailableInputModel;
             int? limit = decoder == null ? null : editor?.DraftWholeSyllables ?? borrowedLimit;
-            if (decoder == input.draftCandidateDecoder && limit == input.draftCandidatePreferences.WholeSyllables) return;
+            int pid = decoder == null ? 0 : editor?.InputRemPid ?? borrowedRemPid;
+            if (decoder == input.draftCandidateDecoder && limit == input.draftCandidatePreferences.WholeSyllables &&
+                pid == activeRemPid && rem is not { Alive: false }) return;
             input.CancelDraftCandidateRequest();
+            ClearSurroundings();
+            rem?.Dispose();
+            activeRemPid = pid;
+            rem = pid > 0 ? LocalRemChannel.Open(decoder.Endpoint, pid) : null;
             input.InvalidateRanking();
             input.draftCandidateDecoder = decoder;
             input.draftCandidatePreferences = new("", "", UseEnvironmentKey: false, WholeSyllables: limit);
@@ -171,11 +181,17 @@ public sealed partial class TypingWindow
             input.draftCandidateEvaluated = null;
             input.draftCompositionId = null;
             input.draftSubmittedSyllables = 0;
-            if (input.lab.Input().Length != 0)
+            if (input.HasComposition)
             {
                 input.RefreshComposition();
                 input.EnqueueRefinement();
             }
+        }
+
+        private void ClearSurroundings()
+        {
+            requestedRem = null;
+            input.systemContextPrediction = null;
         }
 
         internal void Reset()
@@ -187,8 +203,10 @@ public sealed partial class TypingWindow
             context = 0;
             generation++;
             output.Clear();
+            ClearSurroundings();
             input.CancelDraftCandidateRequest();
             input.CancelComposition();
+            surface.ClientPainted = false;
             input.modelSuspended = false;
         }
 
@@ -208,6 +226,7 @@ public sealed partial class TypingWindow
             lab.SetOption("ascii_punct", punct);
             lab.SetOption("ascii_mode", false);
             input.ApplyDraftInputOptions(input.draftInputOptions);
+            surface.ClientPainted = e.ClientPopup;
             owner = e.Client;
             context = e.Context;
         }
@@ -221,24 +240,55 @@ public sealed partial class TypingWindow
                 if (same) Reset();
                 return default;
             }
-            if (!same && e.Command is SystemInputCommand.Poll or SystemInputCommand.Check) return default;
+            if (!same && e.Command is SystemInputCommand.Poll or SystemInputCommand.Check or SystemInputCommand.Pick) return default;
             if (!same) Attach(e);
+            else if (surface.ClientPainted != e.ClientPopup)
+            {
+                surface.ClientPainted = e.ClientPopup;
+                if (e.ClientPopup) surface.Hide();
+                input.popup.RefreshScale();
+            }
             lastContact = Environment.TickCount64;
             if (e.Command == SystemInputCommand.Check)
-                return new(output.Length > 0, input.lab.Input().Length > 0, false, "");
+            {
+                if (e.ClientPopup && !e.Caret.IsEmpty && surface.Caret != e.Caret)
+                    surface.Caret = e.Caret;
+                return new(output.Length > 0, input.HasComposition, false, "", requestedRem is { Alive: true },
+                    e.ClientPopup && output.Length == 0 ? input.popup.RenderSearch(e.Key) : null);
+            }
             if (modeNotice.Enabled)
             {
                 modeNotice.Stop();
                 input.popup.Hide();
             }
             RefreshModel();
-            if (e.Caret != surface.Caret)
+            bool letter = e.Command == SystemInputCommand.Key && e.Modifiers == 0 && e.Key is >= 'a' and <= 'z';
+            bool first = letter && input.lab.Input().Length == 0;
+            if (e.Command != SystemInputCommand.Poll)
+            {
+                var channel = requestedRem;
+                requestedRem = null;
+                if (first) ClearSurroundings();
+                if (letter && same && channel != null && channel == rem && channel.Alive &&
+                    input.lab.Input().Length == 1 && input.DraftUsesXiaohe && !input.modelSuspended &&
+                    e.Nearby is { } nearby && e.IsCurrent())
+                {
+                    input.draftCompositionId = null;
+                    input.systemContextPrediction = (request, token) => channel.PredictAsync(nearby, request, token);
+                }
+            }
+            if (e.Command != SystemInputCommand.Pick && e.Caret != surface.Caret)
             {
                 surface.Caret = e.Caret;
                 if (surface.Visible && e.Command == SystemInputCommand.Poll) input.popup.RefreshScale();
             }
             bool handled = false, english = false;
-            if (e.Command == SystemInputCommand.Toggle)
+            if (e.Command == SystemInputCommand.Pick)
+            {
+                input.popup.PickSearch(e.Key, e.Caret.Location);
+                handled = true;
+            }
+            else if (e.Command == SystemInputCommand.Toggle)
             {
                 input.FinishDraftComposition();
                 english = (e.Modifiers & 8) == 0;
@@ -251,18 +301,23 @@ public sealed partial class TypingWindow
             else if (e.Command == SystemInputCommand.Key)
             {
                 int key = e.Key;
-                if (key == DeleteKey && (e.Modifiers & 4) != 0)
+                if (e.ClientPopup && e.Modifiers == 0 && key is PageUpKey or PageDownKey && input.HasComposition)
+                {
+                    input.popup.ScrollCandidatePage(key == PageDownKey);
+                    handled = true;
+                }
+                else if (key == DeleteKey && (e.Modifiers & 4) != 0)
                     handled = input.TryForgetDraftCandidate(Keys.Control | Keys.Delete);
                 else if (key >= 0xff00 || (e.Modifiers & 4) != 0)
                 {
-                    if (input.lab.Input().Length != 0 || (e.Modifiers & 4) != 0)
+                    if (input.HasComposition || (e.Modifiers & 4) != 0)
                         handled = input.SendNavigation(key, e.Modifiers);
                 }
                 else
                 {
                     // Let an already warm REM finish the final prediction. Never
                     // block the editor's STA or let a late reply change a commit.
-                    if (IsConfirmationKey((char)key) && input.ShouldWaitForReview())
+                    if (input.PrepareConfirmation((char)key))
                     {
                         long version = generation;
                         int revision = input.draftCandidateRevision;
@@ -282,12 +337,17 @@ public sealed partial class TypingWindow
                     }
                     handled = input.HandleCharacter((char)key);
                 }
-                if (!handled && output.Length == 0 && input.lab.Input().Length != 0) input.CancelComposition();
+                if (!handled && output.Length == 0 && input.HasComposition) input.CancelComposition();
             }
-            bool composing = input.lab.Input().Length != 0;
+            bool composing = input.HasComposition;
             if (composing && e.Command == SystemInputCommand.Key) PinCandidate();
             tick.Enabled = composing;
-            var result = new SystemInputReply(handled, composing, english, output.ToString());
+            if (!composing || output.Length != 0) ClearSurroundings();
+            else if (first && handled && input.lab.Input().Length == 1 && input.DraftUsesXiaohe &&
+                !input.modelSuspended && rem is { Alive: true }) requestedRem = rem;
+            var result = new SystemInputReply(handled, composing, english, output.ToString(), requestedRem != null,
+                e.ClientPopup && composing && e.IsCurrent()
+                    ? input.popup.RenderSearch(e.Command == SystemInputCommand.Poll ? e.Key : 0) : null);
             output.Clear();
             return result;
         }
@@ -299,6 +359,8 @@ public sealed partial class TypingWindow
             tick.Dispose();
             modeNotice.Dispose();
             input.CancelDraftCandidateRequest();
+            ClearSurroundings();
+            rem?.Dispose();
             input.popup.Dispose();
             input.lab.Dispose();
             input.Dispose();

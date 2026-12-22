@@ -31,6 +31,64 @@ public sealed partial class TypingWindow
         }
     }
 
+    // Exercise the upgrade decisions without running setup, changing Windows
+    // input preferences, or asking for elevation on the test machine.
+    private static async Task VerifyRegisteredInputUpgrade(Action<bool, string> require)
+    {
+        bool owner = false, cancel = false, disableDuringQuery = false;
+        int status = SystemInputHost.Outdated, account = 0, checks = 0, installs = 0, recorded = 0;
+        Task<int> Component(string action)
+        {
+            switch (action)
+            {
+                case "--status": checks++; return Task.FromResult(status);
+                case "--user-status":
+                    if (disableDuringQuery) owner = false;
+                    return Task.FromResult(account);
+                case "--install":
+                    installs++;
+                    if (cancel) throw new System.ComponentModel.Win32Exception(1223);
+                    status = 0;
+                    return Task.FromResult(0);
+                default: throw new InvalidOperationException("升级不得改动用户的输入法开关");
+            }
+        }
+
+        Task<string> Run() => SystemInputHost.UpgradeRegisteredAsync(() => owner, Component, () => recorded++);
+        await Run();
+        require(checks == 0 && recorded == 0, "未启用或属于其他副本时仍检查了输入组件");
+        owner = true;
+        foreach (int initial in new[] { 0, SystemInputHost.Missing, SystemInputHost.UserDisabled })
+        {
+            status = initial;
+            await Run();
+        }
+        status = SystemInputHost.Outdated;
+        account = SystemInputHost.UserDisabled;
+        await Run();
+        require(installs == 0 && recorded == 4, "组件已匹配、未安装或账户停用时仍请求安装");
+        account = 0;
+        disableDuringQuery = true;
+        await Run();
+        require(installs == 0 && recorded == 4, "检查过程中停用输入法后仍请求安装");
+        disableDuringQuery = false;
+        owner = true;
+        cancel = true;
+        string notice = await Run();
+        require(notice?.Contains("已取消") == true && installs == 1 && recorded == 5,
+            "取消授权后没有停止本次组件升级");
+        cancel = false;
+        foreach (int initial in new[] { SystemInputHost.Outdated, SystemInputHost.Incomplete })
+        {
+            status = initial;
+            int before = checks;
+            notice = await Run();
+            require(status == 0 && checks == before + 2 && notice?.Contains("已更新") == true,
+                "已启用的旧组件未随升级更新并复核");
+        }
+        require(installs == 3 && recorded == 7, "同次组件升级重复执行");
+    }
+
     private void VerifyDraftUpdates(Action<bool, string> require)
     {
         using var prompt = CreateDraftMessage("更新", "检查更新", DraftMessageKind.Update);
@@ -64,8 +122,11 @@ public sealed partial class TypingWindow
         require(DraftUpdate.ParseRelease(json, mode, version) == null &&
             DraftUpdate.ParseRelease(json, mode, new Version(version.Major + 1, 0, 0)) == null &&
             DraftUpdate.ParseRelease(json, DraftUpdateMode.Installer, DraftUpdate.Current).Package == msi &&
-            DraftUpdate.ParseRelease(json, DraftUpdateMode.Development, DraftUpdate.Current).Package == msi &&
             release.Package == archive && DraftUpdate.ReadChecksum(manifest, release) == sha, "安装渠道或版本比较错误");
+        var local = DraftUpdate.ParseRelease(json, DraftUpdateMode.Development, DraftUpdate.Current);
+        require(local.Version == version && local.Package == null && local.Size == 0 &&
+            DraftUpdate.LocalBuildVersion(AppContext.BaseDirectory) == DraftUpdate.Current,
+            "源码构建应只提示版本，不提供额外安装包");
         require(DraftUpdate.AllowedRedirect(new Uri("https://release-assets.githubusercontent.com/")) &&
             !DraftUpdate.AllowedRedirect(new Uri("https://release-assets.githubusercontent.com.example.org/")) &&
             !DraftUpdate.AllowedRedirect(new Uri("http://release-assets.githubusercontent.com/")), "更新重定向限制异常");
@@ -84,6 +145,8 @@ public sealed partial class TypingWindow
         string sandbox = Path.Combine(UpdateProfile, "update-smoke");
         string Attempt() => Directory.CreateDirectory(Path.Combine(sandbox, Guid.NewGuid().ToString("N"))).FullName;
         using var client = new HttpClient(new UpdateFixture(json, manifest, data));
+        Reject(() => DraftUpdate.DownloadAsync(local, sandbox, null, CancellationToken.None, client)
+            .GetAwaiter().GetResult());
         var checkedRelease = DraftUpdate.CheckAsync(mode, CancellationToken.None, client).GetAwaiter().GetResult();
         string Fetch(string dir) => DraftUpdate.DownloadAsync(checkedRelease, dir, null, CancellationToken.None, client)
             .GetAwaiter().GetResult();

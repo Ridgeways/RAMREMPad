@@ -10,7 +10,7 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 /// <summary>A candidate surface owned by the current text field.</summary>
-public sealed class CandidatePopup : IDisposable
+public sealed partial class CandidatePopup : IDisposable
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct CaretPoint { public int X, Y; }
@@ -22,7 +22,18 @@ public sealed class CandidatePopup : IDisposable
     [DllImport("user32.dll")]
     private static extern int GetSystemMetricsForDpi(int index, uint dpi);
 
-    private sealed class Surface : Panel
+    private class PopupPanel : Panel
+    {
+        internal Func<Message, bool> Wheel { get; init; }
+
+        protected override void WndProc(ref Message message)
+        {
+            if (message.Msg == 0x020A && Wheel?.Invoke(message) == true) return;
+            base.WndProc(ref message);
+        }
+    }
+
+    private sealed class Surface : PopupPanel
     {
         internal bool Tray { get; init; }
         internal int Radius { get; set; }
@@ -50,6 +61,12 @@ public sealed class CandidatePopup : IDisposable
             Region = new Region(shape);
             previous?.Dispose();
         }
+
+        internal void PaintFrame(Graphics graphics)
+        {
+            using var paint = new PaintEventArgs(graphics, ClientRectangle);
+            OnPaint(paint);
+        }
     }
 
     private sealed class TrayCell : Label
@@ -59,6 +76,13 @@ public sealed class CandidatePopup : IDisposable
         internal (string Text, Font Font, int Offset, int Height) ShapeHint { get; set; }
         internal bool Active { get; set; }
         internal bool Wrap { get; set; }
+        internal int PreeditCaret { get; set; } = -1;
+        internal bool CaretVisible { get; set; } = true;
+        private Rectangle caretBounds;
+        internal void InvalidateCaret()
+        {
+            if (!caretBounds.IsEmpty) Invalidate(caretBounds);
+        }
         internal bool Divider { get; set; }
         internal int Inset { get; set; }
         internal int VerticalInset { get; set; }
@@ -72,6 +96,12 @@ public sealed class CandidatePopup : IDisposable
 
         protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
         protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+
+        internal void PaintFrame(Graphics graphics)
+        {
+            using var paint = new PaintEventArgs(graphics, ClientRectangle);
+            OnPaint(paint);
+        }
 
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -123,15 +153,45 @@ public sealed class CandidatePopup : IDisposable
                 using var textBrush = new SolidBrush(color);
                 e.Graphics.DrawString(Text, Font, textBrush, bounds, format);
             }
+            if (CaretVisible && PreeditCaret >= 0 && Text.Length > 0)
+            {
+                caretBounds = CaretBounds(e.Graphics, bounds, format);
+                using var brush = new SolidBrush(DraftPalette.Blend(DraftPalette.Current.LocalSignal, TrialDocumentEditor.Accent, 0.3));
+                e.Graphics.FillRectangle(brush, caretBounds);
+            }
             if (Divider)
             {
                 using var divider = new Pen(DraftPalette.Current.Rule);
                 e.Graphics.DrawLine(divider, 2, Height - 1, Width - 2, Height - 1);
             }
         }
+
+        // Use the actual glyph run (including fallback fonts and soft wraps).
+        // This is a painted marker, not a second Windows input caret.
+        internal Rectangle CaretBounds(Graphics graphics, Rectangle bounds, StringFormat format)
+        {
+            int at = Math.Min(PreeditCaret, Text.Length);
+            bool before = at == 0 || at < Text.Length && char.IsWhiteSpace(Text[at - 1]);
+            int start = before ? at : at - 1;
+            if (start > 0 && char.IsLowSurrogate(Text[start])) start--;
+            int length = System.Globalization.StringInfo.GetNextTextElementLength(Text, start);
+            format.FormatFlags |= StringFormatFlags.MeasureTrailingSpaces;
+            format.SetMeasurableCharacterRanges(new[] { new CharacterRange(start, length) });
+            using var region = graphics.MeasureCharacterRanges(Text, Font, bounds, format)[0];
+            RectangleF glyph = region.GetBounds(graphics);
+            if (glyph.IsEmpty) return Rectangle.Empty;
+            int width = Math.Max(1, (int)Math.Round(Font.Size / 11f));
+            int height = Math.Min(bounds.Height, (int)Math.Ceiling(Font.Size));
+            int x = (int)Math.Round(before ? glyph.Left : glyph.Right);
+            if (before) x -= width;
+            else if (at == Text.Length || char.IsWhiteSpace(Text[at])) x += width;
+            else x -= width / 2;
+            int y = (int)Math.Round(glyph.Top + (glyph.Height - height) / 2);
+            return new Rectangle(x, y, width, height);
+        }
     }
 
-    private sealed class TrayViewport : Panel
+    private sealed class TrayViewport : PopupPanel
     {
         public TrayViewport()
         {
@@ -171,14 +231,16 @@ public sealed class CandidatePopup : IDisposable
     private sealed class Menu
     {
         public string Preedit { get; }
+        public int PreeditCaret { get; }
         public string[] Candidates { get; }
         public string[] ShapeHints { get; }
         public int Highlight { get; }
         public Action<int> Choose { get; }
 
-        public Menu(string preedit, string[] candidates, int highlight, Action<int> choose, string[] shapeHints)
+        public Menu(string preedit, int caret, string[] candidates, int highlight, Action<int> choose, string[] shapeHints)
         {
             Preedit = preedit;
+            PreeditCaret = caret;
             Candidates = candidates;
             ShapeHints = shapeHints;
             Highlight = highlight;
@@ -199,6 +261,7 @@ public sealed class CandidatePopup : IDisposable
     internal sealed class Floating : Form
     {
         internal Rectangle Caret { get; set; }
+        internal bool ClientPainted { get; set; }
         internal Floating()
         {
             FormBorderStyle = FormBorderStyle.None;
@@ -261,6 +324,80 @@ public sealed class CandidatePopup : IDisposable
     private bool placementPending;
     private bool disposed;
 
+    internal Func<bool, bool> TurnPage { get; set; }
+    private int wheelRemainder;
+    private long lastWheel;
+
+    // Some wheel messages target the focused text field, others a child of
+    // the non-activating candidate window. Always hit test in screen space.
+    internal bool FilterWheel(Message message)
+    {
+        if (message.Msg != 0x020A || disposed || current == null || !quietStyle ||
+            !surface.Visible || owner is Floating { ClientPainted: true } || TurnPage == null) return false;
+        var point = surface.PointToClient(new Point(unchecked((int)message.LParam.ToInt64())));
+        if (!surface.ClientRectangle.Contains(point) || surface.Region?.IsVisible(point) == false)
+        {
+            wheelRemainder = 0;
+            return false;
+        }
+        int delta = unchecked((short)(message.WParam.ToInt64() >> 16));
+        if (delta == 0) return true;
+        if (pressed != null) CancelPress();
+        if (current?.Choose == null) return true;
+
+        long now = Environment.TickCount64;
+        if (now - lastWheel > 500 || Math.Sign(delta) != Math.Sign(wheelRemainder)) wheelRemainder = 0;
+        lastWheel = now;
+        int unit = SystemInformation.MouseWheelScrollDelta;
+        wheelRemainder += delta;
+        int steps = Math.Abs(wheelRemainder / unit);
+        wheelRemainder %= unit;
+        bool forward = delta < 0;
+        for (int i = 0; i < steps; i++)
+            if (!ScrollCandidatePage(forward)) break;
+        return true;
+    }
+
+    internal bool ScrollCandidatePage(bool forward)
+    {
+        if (current?.Choose == null || TurnPage == null) return false;
+        // Visit clipped rows before asking the engine for another page.
+        int top = -trayRows.AutoScrollPosition.Y;
+        int height = trayViewport.Height;
+        int limit = Math.Max(0, trayRows.AutoScrollMinSize.Height - height);
+        int stride = Math.Max(1, height - choiceFont.Height);
+        int next = Math.Clamp(top + (forward ? stride : -stride), 0, limit);
+        if (next == top) return TurnPage(forward);
+        trayRows.AutoScrollPosition = new Point(0, next);
+        if (owner is Floating { ClientPainted: true }) AdvanceFrameRevision();
+        return true;
+    }
+
+    private readonly Timer caretBlink = new();
+
+    private void ResetPreeditCaret()
+    {
+        caretBlink.Stop();
+        trayHeader.CaretVisible = true;
+        if (current == null || current.PreeditCaret < 0 || current.Preedit.Length == 0) return;
+        int interval = SystemInformation.CaretBlinkTime;
+        if (interval <= 0) return; // Respect the system's steady-caret preference.
+        caretBlink.Interval = interval;
+        caretBlink.Start();
+    }
+
+    private void BlinkPreeditCaret(object sender, EventArgs e)
+    {
+        bool clientPainted = owner is Floating { ClientPainted: true };
+        if (!IsShowing || (!clientPainted && !trayHeader.Visible))
+        {
+            caretBlink.Stop();
+            return;
+        }
+        trayHeader.CaretVisible = !trayHeader.CaretVisible;
+        if (!clientPainted) trayHeader.InvalidateCaret();
+    }
+
     public CandidatePopup(Form owner, TextBoxBase editor, int numberedRows, bool quietStyle = false)
     {
         this.owner = owner ?? throw new ArgumentNullException(nameof(owner));
@@ -268,6 +405,7 @@ public sealed class CandidatePopup : IDisposable
         this.quietStyle = quietStyle;
         surface = new Surface
         {
+            Wheel = FilterWheel,
             Tray = quietStyle,
             TabStop = false,
             AutoScroll = !quietStyle,
@@ -285,8 +423,9 @@ public sealed class CandidatePopup : IDisposable
         if (owner is not Floating) owner.ClientSizeChanged += PlacementChanged;
         if (quietStyle)
         {
-            trayRows = new TrayViewport { AccessibleName = "候选词列表" };
+            trayRows = new TrayViewport { Wheel = FilterWheel, AccessibleName = "候选词列表" };
             trayHeader = new TrayCell { ForeColor = TrialDocumentEditor.SecondaryInk };
+            caretBlink.Tick += BlinkPreeditCaret;
             trayRows.Controls.Add(trayHeader);
             trayViewport = new DraftScrollFrame(trayRows);
             surface.Controls.Add(trayViewport);
@@ -340,11 +479,16 @@ public sealed class CandidatePopup : IDisposable
         }
     }
 
-    public bool IsShowing => !disposed && popupHost.Visible;
+    public bool IsShowing => !disposed && (popupHost.Visible ||
+        owner is Floating { ClientPainted: true } && current != null);
+    private int frameRevision;
+    partial void ClearSearchFrame();
+    private void AdvanceFrameRevision() => frameRevision = frameRevision == int.MaxValue ? 1 : frameRevision + 1;
     internal event Action VisibleBoundsChanged;
     internal Rectangle VisibleBounds => IsShowing ? popupHost.Bounds : Rectangle.Empty;
 
     internal string ShapeHintAt(int index) => current?.ShapeHintAt(index);
+    internal (string Text, int Caret) DisplayedPreedit => (current?.Preedit, current?.PreeditCaret ?? -1);
 
     internal void ApplyCurrentTheme()
     {
@@ -379,13 +523,31 @@ public sealed class CandidatePopup : IDisposable
 
     internal static string FormatPreedit(string preedit)
     {
+        int caret = -1;
+        return FormatPreedit(preedit, ref caret);
+    }
+
+    private static string FormatPreedit(string preedit, ref int caret)
+    {
         if (string.IsNullOrEmpty(preedit)) return preedit;
         int start = 0;
         while (start < preedit.Length && Rune.TryGetRuneAt(preedit, start, out var rune) && HanText.IsHan(rune.Value))
             start += rune.Utf16SequenceLength;
         if (start > 0 && start < preedit.Length && char.IsLower(preedit[start]))
+        {
             preedit = preedit.Insert(start, " ");
-        return preedit.AsSpan().IndexOfAny("7890") < 0 ? preedit : TonedToken.Replace(preedit, MarkTone);
+            if (caret > start) caret++;
+        }
+        if (preedit.AsSpan().IndexOfAny("7890") < 0) return preedit;
+        int position = caret, shift = 0;
+        string display = TonedToken.Replace(preedit, match =>
+        {
+            string converted = MarkTone(match);
+            if (position >= match.Index + match.Length) shift += converted.Length - match.Length;
+            return converted;
+        });
+        caret += shift;
+        return display;
     }
 
     private static string MarkTone(Match token)
@@ -416,7 +578,8 @@ public sealed class CandidatePopup : IDisposable
         foreach (var row in rows) row.Dispose();
     }
 
-    public void Present(string preedit, string[] candidates, int highlight, Action<int> choose, string[] shapeHints = null)
+    public void Present(string preedit, string[] candidates, int highlight, Action<int> choose,
+        string[] shapeHints = null, int preeditCaret = -1)
     {
         if (disposed) return;
         preedit ??= "";
@@ -427,7 +590,8 @@ public sealed class CandidatePopup : IDisposable
             return;
         }
         // Only the view gets accents. Measurement, wrapping and accessibility all use the same text.
-        var menu = new Menu(FormatPreedit(preedit), (string[])candidates.Clone(), highlight, choose,
+        string display = FormatPreedit(preedit, ref preeditCaret);
+        var menu = new Menu(display, preeditCaret, (string[])candidates.Clone(), highlight, choose,
             shapeHints == null ? Array.Empty<string>() : (string[])shapeHints.Clone());
         if (pressed != null)
         {
@@ -444,6 +608,8 @@ public sealed class CandidatePopup : IDisposable
         pressed = null;
         queued = null;
         current = null;
+        caretBlink.Stop();
+        ClearSearchFrame();
         ResetTrayLayout();
         popupHost.Hide();
         if (owner is Floating) owner.Hide();
@@ -451,6 +617,7 @@ public sealed class CandidatePopup : IDisposable
 
     private void ResetTrayLayout()
     {
+        wheelRemainder = 0;
         reservedTrayWidth = 0;
         Array.Clear(reservedChoiceWidths);
         trayAbove = false;
@@ -608,14 +775,22 @@ public sealed class CandidatePopup : IDisposable
     {
         if (!TryGetTrayPlacement(out var visible, out var caret))
         {
+            caretBlink.Stop();
             surface.Hide();
             if (owner is Floating) owner.Hide();
             return;
         }
+        // A search flyout may replace a bottom field with an upper one
+        // without ending composition. Remember the side only on the same row.
+        if (owner is Floating { ClientPainted: true } &&
+            (caret.Top >= lastTrayCaret.Bottom || caret.Bottom <= lastTrayCaret.Top))
+            trayAbove = false;
         lastTrayCaret = caret;
         lastTrayViewport = visible;
         int edge = Pixels(6);
-        bool sameContent = previous != null && previous.Preedit == menu.Preedit && previous.Highlight == menu.Highlight
+        bool sameSpelling = previous != null && previous.Preedit == menu.Preedit && previous.PreeditCaret == menu.PreeditCaret;
+        if (!sameSpelling) wheelRemainder = 0;
+        bool sameContent = sameSpelling && previous.Highlight == menu.Highlight
             && previous.Candidates.SequenceEqual(menu.Candidates) && previous.ShapeHints.SequenceEqual(menu.ShapeHints);
         int scrollOffset = -trayRows.AutoScrollPosition.Y;
         Size previousViewport = trayViewport.Size;
@@ -723,6 +898,7 @@ public sealed class CandidatePopup : IDisposable
             if (!header.IsEmpty)
             {
                 trayHeader.Text = menu.Preedit;
+                trayHeader.PreeditCaret = menu.PreeditCaret;
                 trayHeader.Wrap = headerWrap;
                 trayHeader.Divider = length > 0;
                 trayHeader.AccessibleName = "正在输入的拼读 " + menu.Preedit;
@@ -770,7 +946,8 @@ public sealed class CandidatePopup : IDisposable
         }
         surface.Show();
         surface.BringToFront();
-        if (owner is Floating && !owner.Visible) owner.Show();
+        if (owner is Floating { ClientPainted: false } && !owner.Visible) owner.Show();
+        if (!sameSpelling || !caretBlink.Enabled) ResetPreeditCaret();
         if (bodyHeight > viewportHeight)
         {
             if (!sameContent || previousViewport != trayViewport.Size)
@@ -784,9 +961,21 @@ public sealed class CandidatePopup : IDisposable
                     int choiceHeight = Math.Min(active.Height, Math.Max(rowHeight, viewportHeight - contextHeight));
                     scrollOffset = Math.Max(0, active.Top + choiceHeight - viewportHeight);
                 }
+                // Tab can jump several wrapped lines above the candidate.
+                // Follow the spelling only when it changes, so paging through
+                // a tall menu still keeps the highlighted candidate visible.
+                if (!sameSpelling && headerWrap && menu.PreeditCaret >= 0 && scrollOffset > header.Top)
+                {
+                    using var caretFormat = TrayTextFormat(wrap: true);
+                    var caretBox = trayHeader.CaretBounds(graphics,
+                        Rectangle.Inflate(trayHeader.ClientRectangle, -cellInset, -lineInset), caretFormat);
+                    if (!caretBox.IsEmpty)
+                        scrollOffset = Math.Min(scrollOffset, Math.Max(0, header.Top + caretBox.Top - lineInset));
+                }
             }
             trayRows.AutoScrollPosition = new Point(0, Math.Min(scrollOffset, bodyHeight - viewportHeight));
         }
+        if (owner is Floating { ClientPainted: true }) AdvanceFrameRevision();
         surface.Invalidate(true);
 
         int NaturalWidth(string text, Font font) => (int)Math.Ceiling(
@@ -919,6 +1108,7 @@ public sealed class CandidatePopup : IDisposable
         if (disposed) return;
         Hide();
         disposed = true;
+        caretBlink.Dispose();
         owner.ClientSizeChanged -= PlacementChanged;
         if (quietStyle) owner.LocationChanged -= PlacementChanged;
         if (editor != null) BindEditorPlacement(attach: false);

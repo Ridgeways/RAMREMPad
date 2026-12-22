@@ -9,12 +9,47 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
-// Keep in sync with protocol.h. Never send document text, file paths, window
-// titles, keyboard state snapshots or selected text through this channel.
-internal enum SystemInputCommand { Key = 1, Poll, Cancel, Toggle, Finish, Check, Settings }
+// Keep in sync with protocol.h. A single negotiated extension can carry the
+// text next to a collapsed caret. No selection, window title or file path.
+internal enum SystemInputCommand { Key = 1, Poll, Cancel, Toggle, Finish, Check, Settings, Pick }
 internal readonly record struct SystemInputEvent(long Client, ulong Context, SystemInputCommand Command,
-    int Key, int Modifiers, Rectangle Caret, Func<bool> IsCurrent);
-internal readonly record struct SystemInputReply(bool Handled, bool Composing, bool English, string Commit);
+    int Key, int Modifiers, Rectangle Caret, Func<bool> IsCurrent, InputSurroundings Nearby = null,
+    bool ClientPopup = false);
+internal readonly record struct SystemInputReply(bool Handled, bool Composing, bool English, string Commit,
+    bool RequestSurroundings = false, CandidatePopup.SearchFrame Frame = null);
+
+internal sealed class InputSurroundings
+{
+    internal const int BeforeLimit = 64, AfterLimit = 16;
+    internal const int WireSize = 4 + 2 * (BeforeLimit + AfterLimit);
+    internal const int Modifier = 0x100;
+    private static readonly Encoding Utf16 = new UnicodeEncoding(false, false, true);
+    internal readonly string Before, After;
+
+    private InputSurroundings(string before, string after) => (Before, After) = (before, after);
+
+    internal static InputSurroundings Decode(ReadOnlySpan<byte> data)
+    {
+        if (data.Length != WireSize) return null;
+        int left = BinaryPrimitives.ReadUInt16LittleEndian(data);
+        int right = BinaryPrimitives.ReadUInt16LittleEndian(data[2..]);
+        if (left > BeforeLimit || right > AfterLimit || left + right == 0) return null;
+        try
+        {
+            string before = Utf16.GetString(data.Slice(4, left * 2));
+            string after = Utf16.GetString(data.Slice(4 + BeforeLimit * 2, right * 2));
+            return Valid(before) && Valid(after) ? new(before, after) : null;
+        }
+        catch (DecoderFallbackException) { return null; }
+
+        static bool Valid(string part)
+        {
+            foreach (char c in part)
+                if (char.IsControl(c) || c is '\u2028' or '\u2029' or '\ufffc') return false;
+            return true;
+        }
+    }
+}
 
 internal sealed class SystemInputPipe : IDisposable
 {
@@ -23,6 +58,7 @@ internal sealed class SystemInputPipe : IDisposable
     private readonly SynchronizationContext ui;
     private readonly TypingWindow.SystemComposition engine;
     private readonly Func<uint, nint, bool> focused;
+    private readonly bool isolatedProbe;
     private readonly Action<Point> openSettings;
     private long next;
     private long lastInput;
@@ -58,6 +94,7 @@ internal sealed class SystemInputPipe : IDisposable
     {
         this.engine = engine;
         focused = validate ?? InForeground;
+        isolatedProbe = validate != null;
         openSettings = settings;
         ui = SynchronizationContext.Current ?? throw new InvalidOperationException("缺少输入线程。");
         var first = CreateServer();
@@ -68,7 +105,22 @@ internal sealed class SystemInputPipe : IDisposable
         NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
         PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 4096, 8192);
 
-    private async Task AcceptAsync(NamedPipeServerStream listener, CancellationToken stop)
+    internal void StartSearch()
+    {
+        try
+        {
+            var search = new SearchInputPipe();
+            _ = AcceptAsync(search.Listen(true), shutdown.Token, search);
+        }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or UnauthorizedAccessException
+            or IOException or System.Security.SecurityException or EntryPointNotFoundException)
+        {
+            // An unavailable shell endpoint must not disable regular desktop typing.
+            System.Diagnostics.Trace.WriteLine("RAMREM Search: " + e.HResult);
+        }
+    }
+
+    private async Task AcceptAsync(NamedPipeServerStream listener, CancellationToken stop, SearchInputPipe search = null)
     {
         try
         {
@@ -76,22 +128,26 @@ internal sealed class SystemInputPipe : IDisposable
             {
                 await listener.WaitForConnectionAsync(stop).ConfigureAwait(false);
                 var connected = listener;
-                listener = CreateServer();
-                _ = ServeAsync(connected, Interlocked.Increment(ref next), stop);
+                listener = search?.Listen(false) ?? CreateServer();
+                _ = ServeAsync(connected, Interlocked.Increment(ref next), stop, search);
             }
         }
-        catch (Exception e) when (e is OperationCanceledException or IOException or ObjectDisposedException) { }
+        catch (Exception e) when (e is OperationCanceledException or IOException or ObjectDisposedException or
+            System.ComponentModel.Win32Exception or UnauthorizedAccessException) { }
         finally { listener.Dispose(); }
     }
 
-    private async Task ServeAsync(NamedPipeServerStream pipe, long id, CancellationToken stop)
+    private async Task ServeAsync(NamedPipeServerStream pipe, long id, CancellationToken stop, SearchInputPipe search)
     {
         using var connection = pipe;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
         try
         {
             if (!GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint process)) return;
+            if (search != null && !search.Accepts(pipe.SafePipeHandle, process)) return;
             var buffer = new byte[56];
+            (nint Window, ulong Context) grant = default;
+            (nint Window, ulong Context, Rectangle Caret) searchAnchor = default;
             while (!stop.IsCancellationRequested)
             {
                 timeout.CancelAfter(TimeSpan.FromSeconds(10));
@@ -107,6 +163,21 @@ internal sealed class SystemInputPipe : IDisposable
                 var caret = new Rectangle(Read(24), Read(28), Read(32), Read(36));
                 nint hwnd = (nint)BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(40));
                 ulong context = BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(48));
+                const int clientPopupFlag = 0x200;
+                bool clientPopup = (mods & clientPopupFlag) != 0;
+                if (clientPopup && search == null && !isolatedProbe) break;
+                mods &= ~clientPopupFlag;
+                bool withText = (mods & InputSurroundings.Modifier) != 0;
+                // Search can compose and commit, but never send surrounding text
+                // or invoke the focus-independent settings control operation.
+                if ((search != null || clientPopup) && (withText || command == SystemInputCommand.Settings)) break;
+                if (withText)
+                {
+                    if (grant == default || grant != (hwnd, context) || command != SystemInputCommand.Key ||
+                        mods != InputSurroundings.Modifier || key is < 'a' or > 'z') break;
+                    mods = 0;
+                }
+                if (command is not (SystemInputCommand.Check or SystemInputCommand.Poll)) grant = default;
                 // The Windows language indicator can own focus on right click.
                 // This control request carries no text, key, or document handle.
                 if (command == SystemInputCommand.Settings && key == 0 && mods == 0 && hwnd == 0 && context == 0 &&
@@ -123,7 +194,9 @@ internal sealed class SystemInputPipe : IDisposable
                     ui.Post(_ => { if (!stop.IsCancellationRequested) openSettings(anchor); }, null);
                     continue;
                 }
-                if (command is < SystemInputCommand.Key or > SystemInputCommand.Check ||
+                if (command == SystemInputCommand.Pick && (!clientPopup || key <= 0 || mods != 0 ||
+                    caret.X is < 0 or >= 4096 || caret.Y is < 0 or >= 4096)) break;
+                if (command != SystemInputCommand.Pick && (command is < SystemInputCommand.Key or > SystemInputCommand.Check) ||
                     (mods & ~(command == SystemInputCommand.Toggle ? 8 : 5)) != 0 || context == 0 || caret.Width is < 0 or > 32768 ||
                     caret.Height is < 0 or > 32768 || Math.Abs((long)caret.X) > 1000000 || Math.Abs((long)caret.Y) > 1000000 ||
                     command == SystemInputCommand.Key && key is not (>= 32 and <= 126 or 0xff08 or 0xff09 or 0xff0d or
@@ -131,7 +204,17 @@ internal sealed class SystemInputPipe : IDisposable
 
                 bool Current() => !timeout.IsCancellationRequested &&
                     unchecked((uint)Environment.TickCount - stamp) < 420 && focused(process, hwnd);
-                var message = new SystemInputEvent(id, context, command, key, mods, caret, Current);
+                InputSurroundings nearby = null;
+                if (withText)
+                {
+                    var block = new byte[InputSurroundings.WireSize];
+                    try
+                    {
+                        await pipe.ReadExactlyAsync(block, timeout.Token).ConfigureAwait(false);
+                        if (Current()) nearby = InputSurroundings.Decode(block);
+                    }
+                    finally { Array.Clear(block); }
+                }
                 var done = new TaskCompletionSource<SystemInputReply>(TaskCreationOptions.RunContinuationsAsynchronously);
                 ui.Post(async _ =>
                 {
@@ -143,22 +226,47 @@ internal sealed class SystemInputPipe : IDisposable
                             done.TrySetResult(default);
                             return;
                         }
+                        var position = caret;
+                        if (clientPopup && command is (SystemInputCommand.Key or SystemInputCommand.Poll))
+                        {
+                            searchAnchor = (hwnd, context, caret);
+                            position = SearchInputPipe.SearchCaret(caret, hwnd);
+                        }
+                        else if (clientPopup && command == SystemInputCommand.Check)
+                        {
+                            // The panel can finish moving after the last key.
+                            // Check carries no caret. Never reuse Pick's local coordinates.
+                            position = searchAnchor.Window == hwnd && searchAnchor.Context == context
+                                ? SearchInputPipe.SearchCaret(searchAnchor.Caret, hwnd) : Rectangle.Empty;
+                        }
+                        else if (command == SystemInputCommand.Cancel) searchAnchor = default;
+                        var message = new SystemInputEvent(id, context, command, key, mods, position, Current, nearby, clientPopup);
                         var result = await engine.HandleAsync(message);
                         done.TrySetResult(result);
                     }
                     catch (Exception e) { done.TrySetException(e); }
                 }, null);
                 var reply = await done.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
+                using var frame = reply.Frame;
                 string text = reply.Commit ?? "";
                 if (text.Length > 4096) break;
                 var response = new byte[16 + text.Length * 2];
                 int flags = (reply.Handled ? 1 : 0) | (reply.Composing ? 2 : 0) | (reply.English ? 4 : 0);
+                if (frame != null) flags |= 16;
+                if (search != null || clientPopup || !reply.Composing || text.Length != 0 || !reply.RequestSurroundings) grant = default;
+                else if (command == SystemInputCommand.Key || grant == (hwnd, context))
+                {
+                    flags |= 8;
+                    grant = (hwnd, context);
+                }
                 BinaryPrimitives.WriteInt32LittleEndian(response, Magic);
                 BinaryPrimitives.WriteInt32LittleEndian(response.AsSpan(4), seq);
                 BinaryPrimitives.WriteInt32LittleEndian(response.AsSpan(8), flags);
                 BinaryPrimitives.WriteInt32LittleEndian(response.AsSpan(12), text.Length);
                 Encoding.Unicode.GetBytes(text.AsSpan(), response.AsSpan(16));
                 await pipe.WriteAsync(response, timeout.Token).ConfigureAwait(false);
+                if (frame != null)
+                    await pipe.WriteAsync(frame.Buffer.AsMemory(0, frame.Length), timeout.Token).ConfigureAwait(false);
                 int Read(int offset) => BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(offset));
             }
         }

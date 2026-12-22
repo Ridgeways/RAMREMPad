@@ -15,23 +15,56 @@ static void check(bool pass, const char* desc, HRESULT hr = S_OK) {
 }
 #define VERIFY(e) do { HRESULT hr_ = (e); check(SUCCEEDED(hr_), #e, hr_); } while(0)
 
-class Store final : public ITextStoreACP {
+class Store final : public ITextStoreACP, public ITfInputScope {
     ULONG refs = 1;
     Ptr<ITextStoreACPSink> sink;
     TS_SELECTION_ACP select{0, 0, {TS_AE_END, FALSE}};
+    bool requestScope = false;
 public:
     HWND hwnd;
+    RECT caret{240, 140, 241, 164};
+    void moveCaret(RECT next) {
+        caret = next;
+        VERIFY(sink->OnLayoutChange(TS_LC_CHANGE, 1));
+    }
     std::wstring text;
-    unsigned locks = 0, inserts = 0;
+    unsigned locks = 0, inserts = 0, reads = 0;
+    bool exposeScope = false, rejectRead = false, transitory = false;
+    InputScope scope = IS_DEFAULT;
     bool readOnly = false;
     explicit Store(HWND w) : hwnd(w) {}
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override { auto n = --refs; if (!n) delete this; return n; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         *out = nullptr;
-        if (iid != IID_IUnknown && iid != __uuidof(ITextStoreACP)) return E_NOINTERFACE;
-        *out = static_cast<ITextStoreACP*>(this);
+        if (iid == __uuidof(ITfInputScope)) *out = static_cast<ITfInputScope*>(this);
+        else if (iid == IID_IUnknown || iid == __uuidof(ITextStoreACP)) *out = static_cast<ITextStoreACP*>(this);
+        else return E_NOINTERFACE;
         AddRef(); return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetInputScopes(InputScope** values, UINT* count) override {
+        *values = static_cast<InputScope*>(CoTaskMemAlloc(sizeof(InputScope)));
+        if (!*values) return E_OUTOFMEMORY;
+        *count = 1;
+        **values = scope;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPhrase(BSTR**,UINT*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetRegularExpression(BSTR*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetSRGS(BSTR*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetXML(BSTR*) override { return E_NOTIMPL; }
+    void setField(std::wstring left, std::wstring right, InputScope value = IS_DEFAULT, LONG selected = 0) {
+        LONG old = (LONG)text.size();
+        text = left + right;
+        scope = value;
+        select.acpStart = (LONG)left.size();
+        select.acpEnd = select.acpStart + selected;
+        TS_TEXTCHANGE change{0,old,(LONG)text.size()};
+        sink->OnTextChange(0, &change);
+        sink->OnAttrsChange(0, (LONG)text.size(), 1, &scopeId);
+        sink->OnSelectionChange();
+        reads = 0;
+        contextReadAttempts = 0;
     }
     HRESULT STDMETHODCALLTYPE AdviseSink(REFIID iid, IUnknown *p, DWORD) override {
         return iid == __uuidof(ITextStoreACPSink) && sink.query(p) ? S_OK : E_NOINTERFACE;
@@ -44,7 +77,8 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetStatus(TS_STATUS* s) override {
-        *s = {readOnly ? TS_SD_READONLY : 0ul, TS_SS_NOHIDDENTEXT}; return S_OK;
+        *s = {readOnly ? TS_SD_READONLY : 0ul, TS_SS_NOHIDDENTEXT | (transitory ? TS_SS_TRANSITORY : 0ul)};
+        return S_OK;
     }
     HRESULT STDMETHODCALLTYPE QueryInsert(LONG start,LONG end,ULONG,LONG* a,LONG* b) override {
         *a = start; *b = end; return S_OK;
@@ -60,6 +94,10 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetText(LONG start,LONG end,WCHAR* out,ULONG max,ULONG* got,TS_RUNINFO* runs,
                                       ULONG maxRuns,ULONG* returned,LONG* next) override {
+        if (out && max) {
+            ++reads;
+            if (rejectRead) return E_FAIL;
+        }
         if (end == -1) end = (LONG)text.size();
         if (start < 0 || end < start || (size_t)end > text.size()) return TS_E_INVALIDPOS;
         ULONG n = end-start;
@@ -91,18 +129,37 @@ public:
         return SetText(0,l,r,value,size,change);
     }
     HRESULT STDMETHODCALLTYPE InsertEmbeddedAtSelection(DWORD,IDataObject*,LONG*,LONG*,TS_TEXTCHANGE*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE RequestSupportedAttrs(DWORD,ULONG,const TS_ATTRID*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE RequestAttrsAtPosition(LONG,ULONG,const TS_ATTRID*,DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE RequestSupportedAttrs(DWORD,ULONG n,const TS_ATTRID* ids) override {
+        requestScope = !n;
+        for (ULONG i=0; i<n; ++i) if (ids[i] == scopeId) requestScope = true;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE RequestAttrsAtPosition(LONG,ULONG n,const TS_ATTRID* ids,DWORD flags) override {
+        if (transitory) { requestScope = false; return S_OK; }
+        return RequestSupportedAttrs(flags,n,ids);
+    }
     HRESULT STDMETHODCALLTYPE RequestAttrsTransitioningAtPosition(LONG,ULONG,const TS_ATTRID*,DWORD) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE FindNextAttrTransition(LONG,LONG end,ULONG,const TS_ATTRID*,DWORD,LONG* next,BOOL* found,LONG* offset) override {
         *next = end; *found = FALSE; *offset = 0; return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE RetrieveRequestedAttrs(ULONG, TS_ATTRVAL*,ULONG* fetched) override { *fetched = 0; return S_OK; }
+    HRESULT STDMETHODCALLTYPE RetrieveRequestedAttrs(ULONG n, TS_ATTRVAL* values,ULONG* fetched) override {
+        *fetched = 0;
+        if (exposeScope && requestScope && n) {
+            *values = {};
+            values->idAttr = scopeId;
+            values->varValue.vt = VT_UNKNOWN;
+            values->varValue.punkVal = static_cast<ITfInputScope*>(this);
+            AddRef();
+            *fetched = 1;
+        }
+        requestScope = false;
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE GetEndACP(LONG* length) override { *length = (LONG)text.size(); return S_OK; }
     HRESULT STDMETHODCALLTYPE GetActiveView(TsViewCookie* view) override { *view = 1; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetACPFromPoint(TsViewCookie,const POINT*,DWORD,LONG* pos) override { *pos=0; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetTextExt(TsViewCookie,LONG,LONG,RECT* bounds,BOOL* clipped) override {
-        *bounds = {240, 140, 241, 164}; *clipped=FALSE; return S_OK;
+        *bounds = caret; *clipped=FALSE; return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetScreenExt(TsViewCookie,RECT* bounds) override { *bounds={100,100,800,500}; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetWnd(TsViewCookie,HWND* out) override { *out = hwnd; return S_OK; }
@@ -168,7 +225,7 @@ static void run(bool withModel) {
     Store* store = new Store(hwnd);
     Ptr<ITfContext> ctx;
     TfEditCookie owner;
-    VERIFY(document->CreateContext(app,0,store,ctx.put(),&owner));
+    VERIFY(document->CreateContext(app,0,static_cast<ITextStoreACP*>(store),ctx.put(),&owner));
     VERIFY(document->Push(ctx.get()));
     VERIFY(mgr->SetFocus(document.get()));
     VERIFY(profiles->ActivateProfile(1,language,localService,localProfile,nullptr,forProcessOnly|anyLanguage));
@@ -195,7 +252,8 @@ static void run(bool withModel) {
             VERIFY(testKeys->OnTestKeyDown(ctx.get(),vk,flags,&take));
             if (take) VERIFY(testKeys->OnKeyDown(ctx.get(),vk,flags,&take));
         }
-        if (!!take != expected) std::fprintf(stderr, "VK %u take=%d expected=%d locks=%u\n",(unsigned)vk,take,expected,store->locks);
+        if (!!take != expected) std::fprintf(stderr, "VK %u take=%d expected=%d locks=%u scope=%d reads=%u\n",
+            (unsigned)vk,take,expected,store->locks,(int)store->scope,store->reads);
         check(!!take == expected, "key handling");
     };
     auto type = [&](const char* raw) {
@@ -209,7 +267,11 @@ static void run(bool withModel) {
     };
 
     key(VK_TAB,false); key(VK_RETURN,false); key(VK_SPACE,false); key(VK_LEFT,false);
-    type("wh9/qblowfti;qb");
+    // Compose all syllables before locking the first. A unique single
+    // syllable commits immediately and would make this two compositions.
+    type("wh9lowfti");
+    key(VK_TAB);
+    type("/qb;qb");
     check(store->text.empty(), "preedit must not write into the document");
     key(VK_SPACE);
     check(store->text==L"网络问题", "mixed-shape commit");
@@ -374,7 +436,164 @@ static void run(bool withModel) {
     pump(170);
     check(store->inserts == before+1 && store->text.ends_with(L"逐一世界"), "pointer commit lost or repeated");
     check(GetFocus()==hwnd,"candidate click took focus");
+    store->setField(L"请检查",L"里还剩多少汽油");
+    type("yzxl");
+    check(!contextReadAttempts && !store->reads, "missing input scope exposed text");
+    key(VK_ESCAPE);
+    store->exposeScope = true;
+    for (auto scope : {IS_PASSWORD,IS_PRIVATE,IS_NUMERIC_PIN,IS_ALPHANUMERIC_PIN}) {
+        store->setField(L"左",L"右",scope);
+        key('Y',false);
+        check(!contextReadAttempts && !store->reads, "protected scope exposed text");
+        pump(80);
+    }
+    for (auto scope : {IS_URL,IS_EMAIL_SMTPEMAILADDRESS,IS_NUMBER}) {
+        store->setField(L"左",L"右",scope);
+        type("yzxl");
+        check(!contextReadAttempts && !store->reads, "non-prose scope exposed text");
+        key(VK_ESCAPE);
+    }
+    testSearch = true;
+    constexpr UINT keepField = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    check(SetWindowPos(hwnd, HWND_TOPMOST, 0,0,0,0,keepField), "make search field topmost");
+    const RECT originalCaret = store->caret;
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    check(GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST), &monitor), "monitor");
+    const int fieldDpi = GetDpiForWindow(hwnd);
+    const RECT menuEdit = {monitor.rcWork.left+220,100+MulDiv(28,fieldDpi,96),
+                           monitor.rcWork.left+221,100+MulDiv(46,fieldDpi,96)};
+    const RECT lowerEdit = {monitor.rcWork.left+135,monitor.rcWork.bottom-32,
+                            monitor.rcWork.left+136,monitor.rcWork.bottom-6};
+    for (auto scope : {IS_SEARCH,IS_SEARCH_INCREMENTAL}) {
+        store->setField(L"左",L"右",scope);
+        store->caret = scope == IS_SEARCH ? lowerEdit : menuEdit;
+        type("uijp");
+        check(!contextReadAttempts && !store->reads && store->text==L"左右",
+              "search exposed surrounding text or committed early");
+        pump(150);
+        HWND view = testView ? testView->testWindow() : nullptr;
+        RECT bounds{};
+        check(view && IsWindowVisible(view) && GetWindow(view, GW_OWNER) == hwnd && testView->revision() &&
+            GetClientRect(view,&bounds) && bounds.right >= 90 && bounds.bottom >= 45 && GetFocus() == hwnd,
+            "no visible owned search candidate");
+        POINT center{bounds.right/2, bounds.bottom/2};
+        check(ClientToScreen(view,&center) && WindowFromPoint(center)==view, "search field covered candidate");
+        auto revision = testView->revision();
+        pump(165);
+        check(IsWindowVisible(view) && testView->revision() >= revision && WindowFromPoint(center)==view,
+            "search candidate lost z-order or content while idle");
+        // The same TSF view can reflow while composing, without a key or a
+        // focus change. Check the real owned window, not just the wire frame.
+        auto checkAnchor = [&]() {
+            RECT actual{};
+            check(GetWindowRect(view,&actual) && GetFocus()==hwnd, "search popup position");
+            const auto& c=store->caret;
+            bool upper = c.top == menuEdit.top;
+            LONG gap = upper ? actual.top-c.bottom : c.top-actual.bottom;
+            std::printf("Search caret (%ld,%ld) popup (%ld,%ld)-(%ld,%ld)\n",
+                c.left,c.top,actual.left,actual.top,actual.right,actual.bottom);
+            check(gap>=0 && gap<40 && actual.left<=c.left && c.left-actual.left<40 &&
+                actual.bottom<=monitor.rcWork.bottom, "search candidate did not follow the active edit");
+        };
+        checkAnchor();
+        store->moveCaret(scope == IS_SEARCH ? menuEdit : lowerEdit);
+        pump(240);
+        checkAnchor();
+        store->moveCaret(scope == IS_SEARCH ? lowerEdit : menuEdit);
+        pump(240);
+        checkAnchor();
+        // Reuse one focused HWND. Change only its bottom edge with no new
+        // key and no TSF layout notification. The supplied caret stays stale.
+        if (monitor.rcWork.bottom < monitor.rcMonitor.bottom) {
+            RECT original{};
+            check(GetWindowRect(hwnd,&original)!=FALSE, "search field bounds");
+            const LONG width = original.right-original.left;
+            const int dpi = GetDpiForWindow(hwnd);
+            for (bool start : {true,false,true,false,true}) {
+                const LONG edge = start ? monitor.rcWork.bottom : monitor.rcMonitor.bottom;
+                check(SetWindowPos(hwnd,nullptr,0,0,width,edge-original.top,
+                    SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE), "resize focused search window");
+                pump(235);
+                RECT actual{};
+                check(GetWindowRect(view,&actual) && IsWindowVisible(view) && GetFocus()==hwnd, "lost search view");
+                std::printf("Search %s focus bottom %ld, stale caret %ld, candidate %ld..%ld\n",
+                    start?"Start":"taskbar",edge,store->caret.top,actual.top,actual.bottom);
+                check(start ?
+                    actual.top >= original.top + MulDiv(48,dpi,96) && actual.top <= original.top + MulDiv(75,dpi,96) :
+                    actual.bottom <= monitor.rcWork.bottom && actual.bottom >= monitor.rcWork.bottom-MulDiv(16,dpi,96),
+                    "stale caret overrode active search window");
+            }
+            check(SetWindowPos(hwnd,nullptr,0,0,width,original.bottom-original.top,
+                SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE), "restore search window");
+            pump(220);
+            checkAnchor();
+        }
+        check(store->text==L"左右" && !contextReadAttempts && !store->reads, "search movement touched content");
+        check(SendMessageW(view,WM_MOUSEACTIVATE,(WPARAM)hwnd,0)==MA_NOACTIVATE, "search popup took focus");
+        if (scope == IS_SEARCH) key(VK_SPACE);
+        else {
+            int dpi = GetDpiForWindow(view);
+            LPARAM xy = MAKELPARAM(MulDiv(37,dpi,96),MulDiv(52,dpi,96));
+            SendMessageW(view,WM_LBUTTONDOWN,MK_LBUTTON,xy);
+            SendMessageW(view,WM_LBUTTONUP,0,xy);
+            pump(220);
+        }
+        check(store->text == L"左世界右", scope == IS_SEARCH ?
+            "search keyboard commit" : "search pointer commit");
+        check(!IsWindowVisible(view) && GetFocus()==hwnd, "search click left popup or lost focus");
+    }
+    type("uijp");
+    check(testView && testView->revision(), "search popup missing before cancellation");
+    VERIFY(testKeys->OnSetFocus(FALSE));
+    check(!testView->testWindow() && store->text == L"左世界右", "search popup remained after focus loss");
+    VERIFY(testKeys->OnSetFocus(TRUE));
+    testSearch = false;
+    store->caret = originalCaret;
+    check(SetWindowPos(hwnd, HWND_NOTOPMOST, 0,0,0,0,keepField), "restore search field");
+    std::puts("Search + incremental search: owned view, moving caret, keyboard/click commit, focus loss, no context reads");
+    store->setField(L"左", L"选中右", IS_TEXT, 2);
+    type("yzxl");
+    check(store->text == L"左选中右", "selected text changed");
+    // Windows itself may request runs inside GetSelection even with REM off.
+    // The TIP must never ask for surrounding ranges for a selection.
+    check(!contextReadAttempts, "selection triggered context access");
+    key(VK_ESCAPE);
+    store->setField(L"请检查",L"里还剩多少汽油",IS_TEXT);
+    store->rejectRead = true;
+    type("yzxl");
+    check(contextReadAttempts == (withModel ? 1u : 0u), "context negotiation without matching model");
+    if (!withModel) check(!store->reads, "read context without a local model");
+    store->rejectRead = false;
+    key(VK_RETURN);
+    check(store->text == L"请检查yzxl里还剩多少汽油", "failed context read blocked ordinary typing");
     if (withModel) {
+        auto predict = [&](const wchar_t* left, const wchar_t* right, const char* spelling,
+                           const char* prompt, const wchar_t* expected) {
+            store->setField(left, right, IS_DEFAULT);
+            key(spelling[0]-'a'+'A');
+            check(!contextReadAttempts && !store->reads, "first key read text before negotiation");
+            pump(90); // exercise the idle Check between the two letters
+            key(spelling[1]-'a'+'A');
+            auto reads = store->reads;
+            check(contextReadAttempts == 1 && reads, "missing TSF reads around caret");
+            type(spelling + 2);
+            check(contextReadAttempts == 1 && store->reads == reads, "read surroundings repeatedly");
+            std::puts(prompt); std::fflush(stdout);
+            char line[16]{};
+            check(std::fgets(line,sizeof(line),stdin) && line[0]=='1',"unexpected surrounding-text prediction");
+            check(store->text == std::wstring(left)+right,"context read disturbed document");
+            if (expected) {
+                key(VK_SPACE);
+                check(store->text == std::wstring(left)+expected+right, "commit replaced or duplicated context");
+            } else key(VK_ESCAPE);
+        };
+        predict(L"不相关的文字\n请检查", L"里还剩多少汽油\n另一段", "yzxl", "@oil", nullptr);
+        store->transitory = true;
+        predict(L"请检查", L"里有没有新邮件", "yzxl", "@mail", L"邮箱");
+        predict(L"产品的外观", L"", "ueji", "@design", nullptr);
+        predict(L"这个问题可能", L"", "ueji", "@involve", nullptr);
+        store->setField(L"已有文字。", L"");
         std::wstring original = store->text;
         type("vegewftikengueji");
         std::puts("@model"); std::fflush(stdout);
@@ -393,7 +612,7 @@ static void run(bool withModel) {
         }
         check(!suffix.empty() && hex==expected,"VimeML output differs from TSF commit");
     }
-    std::printf("TSF %u-bit (%s): %u locks, %u inserts, shape/tone/pointer/focus/Shift/direct/shortcut/raw/langbar/private fields OK\n",
+    std::printf("TSF %u-bit (%s): %u locks, %u inserts, shape/tone/pointer/focus/Shift/direct/shortcut/raw/langbar/private fields/context OK\n",
         unsigned(sizeof(void*)*8),has ? "foreground" : "isolated sink",store->locks,store->inserts);
     testKeys.reset();
     VERIFY(profiles->DeactivateProfile(1,language,localService,localProfile,nullptr,forProcessOnly));
@@ -415,6 +634,7 @@ int wmain(int argc,wchar_t** args) {
     check((argc == 2 || (argc == 3 && !wcscmp(args[2],L"--rem"))) &&
         GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
         desktop, sizeof(desktop), &size) && wcsncmp(desktop,L"RAMREMPad.Smoke.",16) == 0, "isolated desktop");
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     VERIFY(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
     verifyDll(args[1]);
     run(argc==3);

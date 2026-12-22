@@ -7,6 +7,8 @@ using System.Runtime.InteropServices;
 
 internal sealed class DraftReviewMotion
 {
+    internal const int CloudWidth = 48;
+    internal const int LocalWidth = 62;
     private const int Tail = 48;
     private readonly PointF[] ribbon = new PointF[2 * (Tail + 1)];
     private static readonly PointF[] Local = Trace(new(-27, 3),
@@ -35,8 +37,10 @@ internal sealed class DraftReviewMotion
 
     internal void Draw(Graphics g, Rectangle bounds, Color paper, bool compact, bool local, double phase)
     {
-        float width = compact ? (local ? 29f : 42f) : 62f;
-        float unit = Math.Min(bounds.Width / width, bounds.Height / (local ? 24f : 26f));
+        // The gutter can be just eight physical pixels wide. Reserve a pixel on each side.
+        float fit = local ? bounds.Width / (compact ? 29f : LocalWidth)
+            : compact ? (bounds.Width - 3) / 45f : bounds.Width / (float)CloudWidth;
+        float unit = Math.Min(fit, bounds.Height / 24f);
         if (unit <= 0) return;
         if (!local)
         {
@@ -51,18 +55,10 @@ internal sealed class DraftReviewMotion
         g.Restore(state);
     }
 
-    private readonly record struct WindSample(PointF Point, float Arrival, float Radius, float Opacity);
+    private readonly record struct WindSample(PointF Point, float Draw, float Crest, float Fade,
+        float Taper, float FrontDuration, float TailDuration);
 
-    // One stroke enters along the base, curls over the crown and sweeps out.
-    // The same position can be visited twice, at different times.
-    private static readonly WindSample[] Wind = SampleWind(Trace(new(-27, -2),
-        (72, new(-19, 5), new(-5, 6), new(7.5f, 6)),
-        (20, new(11, 6), new(13.3f, 3.6f), new(12, 0.5f)),
-        (13, new(11.4f, -1.1f), new(10, -3), new(8, -3)),
-        (46, new(6, -11), new(-4, -11.5f), new(-6, -3.5f)),
-        (16, new(-9, -4), new(-10.2f, -2.7f), new(-11.6f, 0)),
-        (20, new(-13, 2.2f), new(-12.4f, 6), new(-7, 6)),
-        (72, new(6, 6), new(18, 6), new(27, -4.5f))));
+    private static readonly WindSample[] Wind = SampleWind();
     private int[] coverage = Array.Empty<int>();
 
     private static float Ease(float t)
@@ -71,8 +67,28 @@ internal sealed class DraftReviewMotion
         return t * t * (3 - 2 * t);
     }
 
-    private static WindSample[] SampleWind(PointF[] path)
+    // The narrow gust crosses the space between the outgoing and incoming traces.
+    private static readonly PointF[] Gust = Trace(new(0f, 0.52f),
+        (111, new(0.165f, 0.52f), new(0.285f, 2.22f), new(0.47f, 2.22f)),
+        (141, new(0.722f, 2.22f), new(0.776f, -2.75f), new(1f, -2.75f)));
+
+    private static WindSample[] SampleWind()
     {
+        // One fixed trajectory. Follow the base, trace the cloud, return along
+        // the same base and sweep out to the right. Nothing reverses or pivots.
+        var left = new PointF(-8.6f, 6.5f);
+        var bend = (22, new PointF(-14.3f, 4.6f), new PointF(-12, 6.32f), left);
+        var bottom = (32, new PointF(-3, 6.8f), new PointF(3, 6.8f), new PointF(8.8f, 6.5f));
+        var path = Trace(new(-22f, 5.5f),
+            (36, new(-15.5f, 4.5f), new(-14.7f, 6.17f), left),
+            bottom,
+            (22, new(12, 6.33f), new(14.2f, 4.4f), new(14.2f, 1.6f)),
+            (22, new(14.2f, -1.4f), new(11.7f, -3.9f), new(8.1f, -3.3f)),
+            (46, new(5.6f, -10.9f), new(-5.5f, -9.9f), new(-7.2f, -2.9f)),
+            (24, new(-11.3f, -3.7f), new(-14.3f, -1.2f), new(-14.3f, 1.9f)),
+            bend, bottom,
+            (36, new(15.1f, 6.16f), new(17.68f, 0.9f), new(22.25f, 0.8f)));
+
         // Measure distance once so neither speed nor fading changes at a Bézier join.
         var distances = new float[path.Length];
         for (int i = 1; i < path.Length; i++)
@@ -80,19 +96,42 @@ internal sealed class DraftReviewMotion
             float dx = path[i].X - path[i - 1].X, dy = path[i].Y - path[i - 1].Y;
             distances[i] = distances[i - 1] + MathF.Sqrt(dx * dx + dy * dy);
         }
+        var root = new PointF(8.8f, 6.5f);
+        float offset = distances[Array.IndexOf(path, root)];
+        float perimeter = distances[Array.LastIndexOf(path, root)] - offset;
         int steps = (int)MathF.Ceiling(distances[^1] / 0.16f);
         var samples = new WindSample[steps + 1];
+        // s = 0 at the right foot, s = 1 back at the same point after a full
+        // turn. Times outside [0,1] continue across the animation boundary.
+        static float DrawAt(float s)
+        {
+            if (s < 0) return s * 0.481f - 0.033f - 0.447f * Math.Min(0, s + 0.239f);
+            if (s >= 1) return 0.567f + (s - 1) * 0.608f + 0.117f * Ease((s - 1) / 0.086f);
+            return -0.033f + 0.267f * s + 0.055f * Ease(s / 0.108f) + 0.278f * Ease((s - 0.76f) / 0.24f);
+        }
+
         int segment = 1;
         for (int i = 0; i <= steps; i++)
         {
-            float u = (float)i / steps, distance = u * distances[^1];
+            float distance = ((float)i / steps) * distances[^1];
+            float s = (distance - offset) / perimeter;
             while (distances[segment] < distance) segment++;
             float t = (distance - distances[segment - 1]) / (distances[segment] - distances[segment - 1]);
             PointF a = path[segment - 1], b = path[segment];
             var point = new PointF(a.X + t * (b.X - a.X), a.Y + t * (b.Y - a.Y));
-            float edge = Math.Min(u, 1 - u);
-            float arrival = 0.94f * u - 0.056f * MathF.Sin(u * MathF.Tau);
-            samples[i] = new WindSample(point, arrival, 0.98f + 0.95f * (1 - Ease(edge / 0.19f)), Ease(edge / 0.098f));
+
+            // Fade the first pass only when the second has reached it. Keep
+            // the crest separate from both fades so it never cuts a white gap.
+            float draw = DrawAt(s);
+            float crest = 0.050f + (s < 0 ? 0.56f : 0.754f) * s;
+            float fade = s < 0 ? DrawAt(s + 1) + 0.066f :
+                0.633f + 0.281f * s - 0.035f * Ease((s - 0.36f) / 0.26f) * Ease((0.86f - s) / 0.215f);
+            fade += 0.044f * Ease((s - 0.65f) / 0.089f) * Ease((1.087f - s) / 0.124f);
+            fade -= 0.195f * Ease((-s - 0.226f) / 0.061f);
+            float taper = Ease(distance / 8.5f) * Ease((distances[^1] - distance) / 9f);
+            float frontDuration = 0.057f + 0.058f * Ease((s - 0.752f) / 0.151f) * Ease((1.145f - s) / 0.094f);
+            float tailDuration = 0.103f - 0.040f * Ease((s - 1) / 0.17f);
+            samples[i] = new WindSample(point, draw, crest, fade, taper, frontDuration, tailDuration);
         }
         return samples;
     }
@@ -103,9 +142,8 @@ internal sealed class DraftReviewMotion
         if (coverage.Length < count) coverage = new int[count];
         else Array.Clear(coverage, 0, count);
 
-        float time = (float)((phase / Math.Tau + 0.373) % 1);
-        // Let the previous trail dissipate across the loop boundary.
-        PaintWind(time + 1, width, height, unit, compact);
+        // Start with a recognizable cloud, even for very short requests.
+        float time = (float)((phase / Math.Tau + 0.29) % 1);
         PaintWind(time, width, height, unit, compact);
 
         int pink = DraftPalette.Current.CloudSignal.ToArgb() & 0xffffff;
@@ -119,29 +157,38 @@ internal sealed class DraftReviewMotion
 
     private void PaintWind(float time, int width, int height, float unit, bool compact)
     {
-        const float lifetime = 0.79f;
-        float exit = Math.Max(0, time - 0.83f);
-        float dispersed = 2.45f * exit * exit;
-        if (time - Wind[^1].Arrival + dispersed >= lifetime) return;
-        float x0 = (width - 1) * 0.5f + (time - 0.52f) * (compact ? 2.3f : 3.7f) * unit;
-        // The crown rises farther above the path origin than the base falls below it.
-        float y0 = (height - 1) * 0.5f + (1.6f + MathF.Cos(time * MathF.Tau) * 0.55f) * unit;
-        float angle = -0.05f * MathF.Sin(time * MathF.Tau - 0.9f);
-        float cos = MathF.Cos(angle) * unit, sin = MathF.Sin(angle) * unit;
-        foreach (var sample in Wind)
+        float x0 = (width - 1) * 0.5f;
+        float y0 = (height - 1) * 0.5f + 0.72f * unit;
+        float stretch = compact ? 1.36f : 1;
+        foreach (ref readonly var sample in Wind.AsSpan())
         {
-            float age = time - sample.Arrival;
-            if (age < 0) break;
-            if (age + dispersed >= lifetime) continue;
-            float opacity = sample.Opacity * Ease(age / 0.043f) * Ease((lifetime - age - dispersed) / 0.60f)
-                * (1 - 0.16f * Ease(age / 0.20f));
-            // Bring the outer ends inside a narrow gutter without clipping them.
-            float along = sample.Point.X;
-            if (compact) along /= MathF.Sqrt(1 + along * along / (20 * 20));
-            float x = x0 + along * cos - sample.Point.Y * sin;
-            float y = y0 + along * sin + sample.Point.Y * cos;
-            float radius = (sample.Radius + (compact ? 0.30f : 0)) * unit;
+            float now = time + MathF.Ceiling(sample.Draw - time);
+            float front = Ease((now - sample.Draw) / sample.FrontDuration);
+            float tail = 1 - Ease((now - sample.Fade) / sample.TailDuration);
+            float shine = Ease(1 - Math.Abs(now - sample.Crest) / 0.181f);
+            float opacity = sample.Taper * front * tail * (0.6f + 0.40f * shine);
+            if (opacity <= 0) continue;
+            float radius = (0.27f + 0.78f * sample.Taper + (compact ? 0.30f : 0)) * unit;
+            float x = x0 + sample.Point.X * unit;
+            float y = y0 + sample.Point.Y * unit * stretch;
+            if (compact) radius = Math.Max(0.49f, radius);
             CoverWind(x, y, radius, opacity * 255, width, height);
+        }
+
+        // The small gutter has room for the main stroke only.
+        if (compact) return;
+        float clock = time < 0.47f ? time + 1 : time;
+        if (clock < 0.88f || clock >= 1.088f) return;
+        foreach (var wave in Gust)
+        {
+            float u = wave.X;
+            float t = clock - 0.880f - 0.121f * u;
+            float pressure = Ease(t / 0.026f) * (1 - Ease((t - 0.004f) / 0.083f));
+            float rim = Ease(u / 0.154f) * Ease((1 - u) / 0.128f);
+            float alpha = pressure * rim;
+            if (alpha <= 0) continue;
+            float x = x0 + (u - 0.5f) * 43f * unit;
+            CoverWind(x, y0 + wave.Y * unit, (0.28f + 0.47f * alpha) * unit, 236f * alpha, width, height);
         }
     }
 

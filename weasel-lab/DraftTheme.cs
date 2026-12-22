@@ -6,6 +6,11 @@ internal sealed record DraftThemeSettings(string Preset = "default", string Back
     string Text = "#292E36", string Accent = "#8EBCF6")
 {
     internal static readonly Color RemBlue = Color.FromArgb(142, 188, 246);
+    // Keep the two intermediate hues independent of the selected paper preset.
+    internal static readonly Color DefaultSentenceSignal = Color.FromArgb(241, 156, 235);
+    internal static readonly Color DefaultBatchSignal = Color.FromArgb(172, 153, 246);
+    public string AutoSentenceColor { get; init; }
+    public string AutoBatchColor { get; init; }
     internal static readonly DraftThemeSettings Default = new();
     internal static readonly (string Id, string Name)[] Presets =
         { ("default", "素白"), ("warm", "暖纸"), ("dark", "深色"), ("custom", "自定义") };
@@ -38,12 +43,14 @@ internal sealed record DraftThemeSettings(string Preset = "default", string Back
     }
 }
 
+internal enum DraftReviewHighlight { Local, Cloud, AutoSentence, AutoBatch }
+
 internal sealed class DraftPalette
 {
     internal static DraftPalette Current { get; set; } = FromSettings(DraftThemeSettings.Default);
     private DraftPalette footer;
     internal DraftPalette Footer => LocalSignal == DraftThemeSettings.RemBlue ? this :
-        (footer ??= new DraftPalette(Paper, Ink, DraftThemeSettings.RemBlue, standard: false));
+        (footer ??= new DraftPalette(Paper, Ink, DraftThemeSettings.RemBlue, AutoSentenceSignal, AutoBatchSignal, standard: false));
 
     internal Color Paper { get; }
     internal Color Ink { get; }
@@ -75,6 +82,10 @@ internal sealed class DraftPalette
     internal Color Highlight { get; }
     internal Color CloudPaper { get; }
     internal Color CloudSelected { get; }
+    internal Color AutoSentenceSignal { get; }
+    internal Color AutoBatchSignal { get; }
+    internal Color AutoSentenceSelected { get; }
+    internal Color AutoBatchSelected { get; }
     internal Color LocalReviewPaper { get; }
     internal Color LocalReviewSelected { get; }
     internal Color LocalReviewEmphasis { get; }
@@ -91,7 +102,15 @@ internal sealed class DraftPalette
     internal Color DestructiveInk { get; }
     internal bool IsDark { get; }
 
-    private DraftPalette(Color paper, Color ink, Color accent, bool standard)
+    internal Color ReviewBackground(DraftReviewHighlight kind) => kind switch
+    {
+        DraftReviewHighlight.Local => LocalReviewSelected,
+        DraftReviewHighlight.AutoSentence => AutoSentenceSelected,
+        DraftReviewHighlight.AutoBatch => AutoBatchSelected,
+        _ => CloudSelected
+    };
+
+    private DraftPalette(Color paper, Color ink, Color accent, Color sentence, Color batch, bool standard)
     {
         Paper = paper;
         Ink = ink;
@@ -127,6 +146,10 @@ internal sealed class DraftPalette
         Color cloudBase = IsDark ? Paper : Neutral(Paper);
         CloudPaper = Blend(IsDark ? PopupPaper : Neutral(PopupPaper), CloudSignal, IsDark ? 0.10 : 0.13);
         CloudSelected = Blend(cloudBase, CloudSignal, IsDark ? 0.24 : 0.30);
+        AutoSentenceSignal = sentence;
+        AutoBatchSignal = batch;
+        AutoSentenceSelected = Blend(cloudBase, sentence, IsDark ? 0.28 : 0.34);
+        AutoBatchSelected = Blend(cloudBase, batch, IsDark ? 0.28 : 0.34);
         LocalReviewPaper = Blend(IsDark ? PopupPaper : Neutral(PopupPaper), DraftThemeSettings.RemBlue, IsDark ? 0.10 : 0.13);
         LocalReviewSelected = Blend(cloudBase, DraftThemeSettings.RemBlue, IsDark ? 0.24 : 0.30);
         LocalReviewEmphasis = Blend(cloudBase, DraftThemeSettings.RemBlue, IsDark ? 0.34 : 0.52);
@@ -149,7 +172,11 @@ internal sealed class DraftPalette
             settings = DraftThemeSettings.Default;
             settings.TryGetColors(out paper, out ink, out accent);
         }
-        return new DraftPalette(paper, ink, accent, settings.Preset == "default");
+        if (!DraftThemeSettings.TryParseColor(settings.AutoSentenceColor, out Color sentence))
+            sentence = DraftThemeSettings.DefaultSentenceSignal;
+        if (!DraftThemeSettings.TryParseColor(settings.AutoBatchColor, out Color batch))
+            batch = DraftThemeSettings.DefaultBatchSignal;
+        return new DraftPalette(paper, ink, accent, sentence, batch, settings.Preset == "default");
     }
 
     private static Color Rgb(int r, int g, int b) => Color.FromArgb(r, g, b);

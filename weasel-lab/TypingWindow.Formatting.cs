@@ -13,7 +13,7 @@ public sealed partial class TypingWindow
     private static Color DraftPopupEdge => DraftPalette.Current.PopupEdge;
     private static Color DraftStylePaper => DraftPalette.Current.StylePaper;
     private const string DraftCodeMarker = "```";
-    private static readonly Regex DraftBlockPrefix = new(@"^\s*(?:#{1,6}[ \t]+|>[ \t]*|[-+*][ \t]+(?:\[(?: |x|X)\][ \t]+)?|\d+[.)][ \t]+)");
+    private static readonly Regex DraftBlockPrefix = new(@"^\s*(?:#{1,6}[ \t]+|[-+*][ \t]+(?:\[(?: |x|X)\][ \t]+)?|\d+[.)][ \t]+)");
     private ToolStripDropDown draftParagraphMenu;
     private ToolStrip draftInlineBar;
     private (int Start, string Text) draftInlineSelection;
@@ -180,10 +180,35 @@ public sealed partial class TypingWindow
     private static bool HasDraftMenuShortcut(ToolStripMenuItem item) =>
         item.ShowShortcutKeys && !string.IsNullOrEmpty(item.ShortcutKeyDisplayString);
 
+    // WinForms dismisses a drop-down before dispatching the same mouse-down
+    // to its button. Consume that press only, so mouse-up cannot reopen it.
+    private class DraftPopupButton : Button
+    {
+        internal int? DismissedOnPress { get; set; }
+
+        protected override void WndProc(ref Message message)
+        {
+            const int LeftDown = 0x0201, LeftDoubleClick = 0x0203;
+            if (message.Msg is LeftDown or LeftDoubleClick && DismissedOnPress is int time)
+            {
+                DismissedOnPress = null;
+                if (time == GetMessageTime()) return;
+            }
+            base.WndProc(ref message);
+        }
+    }
+
     private sealed class DraftContextMenu : ContextMenuStrip
     {
         public int ShortcutWidth { get; set; }
         public int RowWidth { get; set; }
+
+        protected override void OnClosed(ToolStripDropDownClosedEventArgs e)
+        {
+            if (e.CloseReason == ToolStripDropDownCloseReason.AppClicked && SourceControl is DraftPopupButton button)
+                button.DismissedOnPress = GetMessageTime();
+            base.OnClosed(e);
+        }
 
         public override Size GetPreferredSize(Size proposedSize)
         {
@@ -542,7 +567,7 @@ public sealed partial class TypingWindow
             }
             int start = DraftEditor.SourceSelectionStart;
             int length = DraftEditor.SourceSelectionLength;
-            if (length == 0 || start > draft.Text.Length - length || lab.Input().Length != 0 || activeDraftTab.Proofread != null ||
+            if (length == 0 || start > draft.Text.Length - length || HasComposition || activeDraftTab.Proofread != null ||
                 draft.Reviews.Exists(item => item.Start == start && item.RequestedSelectionLength == length &&
                     !item.Stale && (ReviewIsWaiting(item) || !item.PreviewHidden && CanApplyDraftProposal(item))) ||
                 !PrepareDraftInlineBar(start, length))
@@ -683,14 +708,14 @@ public sealed partial class TypingWindow
         if (DraftCodeBlock.Find(draft.CodeBlocks, span.Start) >= 0) return DraftCodeMarker;
         int end = draft.Text.IndexOf('\n', span.Start, span.Length);
         if (DraftEditor.IsLiteralPosition(span.Start)) return "";
-        return DraftLineStyle(draft.Text[span.Start..(end < 0 ? span.End : end)]).Marker;
+        return DraftLineStyle(draft.Text[span.Start..(end < 0 ? span.End : end)],
+            TrialDocumentEditor.QuotePrefixAt(draft.Text, span.Start)).Marker;
     }
 
     // Menu highlighting and the second click must agree even when the file
     // uses another bullet, a checked task or a non-default list number.
-    private static (string Marker, int Length) DraftLineStyle(string line)
+    private static (string Marker, int Length) DraftLineStyle(string line, int quote)
     {
-        int quote = TrialDocumentEditor.QuotePrefixLength(line);
         if (quote > 0) return ("> ", quote);
         int task = TrialDocumentEditor.TaskPrefixLength(line);
         if (task > 0) return ("- [ ] ", task);
@@ -703,11 +728,10 @@ public sealed partial class TypingWindow
             ? ("- ", prefix.Length) : ("", 0);
     }
 
-    private void ApplyDraftBlock(long id, string marker)
+    private (StringBuilder Text, List<(int Start, int End, int Destination)> Copied, int BodyEnd, bool PrefixOnly)
+        BuildDraftBlock(TrialDraftSession.Paragraph span, string current, string marker, bool singleTask)
     {
-        if (draft.Paragraphs.Find(item => item.Id == id) is not { } span) return;
-        string current = DraftParagraphStyle(span);
-        if (current == marker) marker = "";
+        singleTask = singleTask && !HasFollowingListItem(span);
         int first = span.Start, last = span.End;
         if (current == DraftCodeMarker)
         {
@@ -733,6 +757,7 @@ public sealed partial class TypingWindow
             changed.Append(fence).Append('\n');
         }
 
+        bool prefixOnly = current != DraftCodeMarker && fence == null;
         int number = 0;
         for (int source = first; source <= last;)
         {
@@ -740,24 +765,87 @@ public sealed partial class TypingWindow
             if (end < 0) end = last;
             string line = draft.Text[source..end];
             if (source > first) changed.Append('\n');
+            if (singleTask && source > first)
+            {
+                copied.Add((source, end, changed.Length));
+                changed.Append(line);
+                source = end + 1;
+                continue;
+            }
+            int markerStart = changed.Length;
             // Fenced text is literal. Removing a style or wrapping prose in
             // a fence must not strip other styles from a mixed paragraph.
             bool literal = DraftEditor.InTable(source) || DraftEditor.InMath(source);
-            var (oldMarker, prefix) = current == DraftCodeMarker || literal ? ("", 0) : DraftLineStyle(line);
+            var (oldMarker, prefix) = current == DraftCodeMarker || literal ? ("", 0) :
+                DraftLineStyle(line, TrialDocumentEditor.QuotePrefixAt(draft.Text, source));
             if ((marker.Length == 0 || fence != null) && current != oldMarker) prefix = 0;
             if (marker == "- [ ] " && oldMarker == marker) prefix = 0;
             else if (!literal && fence == null && line.Length > prefix && (!marker.StartsWith('#') || source == first))
                 changed.Append(marker == "1. " ? $"{++number}. " : marker);
+            if (source > first && (prefix != 0 || changed.Length != markerStart)) prefixOnly = false;
             copied.Add((source + prefix, end, changed.Length));
             changed.Append(line.AsSpan(prefix));
             source = end + 1;
         }
         int bodyEnd = changed.Length;
         if (fence != null) changed.Append('\n').Append(fence);
+        return (changed, copied, bodyEnd, prefixOnly);
+    }
+
+    private void PlanDraftBlock(TrialDraftSession.Paragraph span, string current, string marker, bool singleTask,
+        List<TrialDraftSession.StyleEdit> edits)
+    {
+        var (changed, copied, _, _) = BuildDraftBlock(span, current, marker, singleTask);
+        int source = span.Start, destination = 0;
+        foreach (var part in copied)
+        {
+            AddMarker(part.Start, part.Destination);
+            source = part.End;
+            destination = part.Destination + part.End - part.Start;
+        }
+        AddMarker(span.End, changed.Length);
+
+        void AddMarker(int stop, int target)
+        {
+            // Only the delimiters between the original body ranges can differ.
+            // Leave the native line breaks and the rich text itself in place.
+            if (source < stop && destination < target && draft.Text[source] == '\n' && changed[destination] == '\n')
+            {
+                source++;
+                destination++;
+            }
+            if (source == stop && destination == target) return;
+            string before = draft.Text[source..stop], after = changed.ToString(destination, target - destination);
+            if (before != after) edits.Add(new(source, before, after));
+        }
+    }
+
+    private void ApplyDraftBlock(long id, string marker, bool singleTask = false, bool keepViewport = false)
+    {
+        if (draft.Paragraphs.Find(item => item.Id == id) is not { } span) return;
+        string current = DraftParagraphStyle(span);
+        if (current == marker) marker = "";
+        var (changed, copied, bodyEnd, prefixOnly) = BuildDraftBlock(span, current, marker, singleTask);
 
         int start = DraftEditor.SourceSelectionStart;
         int finish = start + DraftEditor.SourceSelectionLength;
-        FinishDraftSourceEdit(span.Start, span.End, changed, copied, Move(start), Move(finish));
+        if (keepViewport) DraftEditor.EditKeepingViewport(Apply, Move);
+        else Apply();
+
+        void Apply()
+        {
+            int selection = Move(start), end = Move(finish);
+            // Replacing an unchanged body can copy the first hidden delimiter's
+            // formatting onto the entire range. Preserve its codes and reviews too.
+            if (prefixOnly && DraftEditor.IsRendered)
+            {
+                var part = copied[0];
+                ReplaceDraftFormatting(span.Start, part.Start - span.Start, changed.ToString(0, part.Destination),
+                    selection, end - selection, paragraphPositions: new Dictionary<long, int> { [id] = span.Start });
+                return;
+            }
+            FinishDraftSourceEdit(span.Start, span.End, changed, copied, selection, end);
+        }
 
         int Move(int position)
         {
@@ -815,7 +903,8 @@ public sealed partial class TypingWindow
 
     private static (int Start, int End) DraftInlineBody(string line)
     {
-        int start = Math.Max(TrialDocumentEditor.GetOrderedPrefix(line).Length,
+        int start = TrialDocumentEditor.QuotePrefixLength(line);
+        if (start == 0) start = Math.Max(TrialDocumentEditor.GetOrderedPrefix(line).Length,
             Math.Max(TrialDocumentEditor.TaskPrefixLength(line), DraftBlockPrefix.Match(line).Length));
         ReadOnlySpan<char> prefix = line.AsSpan(0, start).Trim();
         // Keep an incomplete task marker at the start of a list item editable as a block prefix.
@@ -1229,7 +1318,8 @@ public sealed partial class TypingWindow
         writingEditor = true;
         try
         {
-            DraftEditor.ReplaceSourceRange(start, length, text);
+            if (paragraphPositions == null || !DraftEditor.TryReplaceRenderedRange(start, length, text))
+                DraftEditor.ReplaceSourceRange(start, length, text);
             UpdateDraftDocument(start, length, paragraphPositions);
             if (preserved != null) draft.RestoreCodes(start, preserved);
             DraftEditor.SetSourceSelection(selection, selectionLength);

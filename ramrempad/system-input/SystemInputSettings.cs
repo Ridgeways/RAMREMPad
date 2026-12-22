@@ -9,6 +9,7 @@ using System.Windows.Forms;
 public sealed partial class TypingWindow
 {
     internal bool ClosingForUpdate => updateCloseApproved;
+    internal void ShowInputUpdateNotice(string notice) => SetDraftStatus(notice);
 
     private int inputRefreshRevision;
 
@@ -21,7 +22,7 @@ public sealed partial class TypingWindow
         {
             while (!IsDisposed && !Disposing && revision == inputRefreshRevision)
             {
-                if (showingDraftSettings || lab.Input().Length != 0)
+                if (showingDraftSettings || HasComposition)
                 {
                     await Task.Delay(140);
                     continue;
@@ -137,7 +138,8 @@ public sealed partial class TypingWindow
         }
     }
 
-    // System input uses the same Save/Cancel boundary as the rest of Input.
+    // Switches and uninstall follow Save/Cancel. Maintenance of an already
+    // enabled input method is independent of the rest of the settings draft.
     private (Control Surface, Func<Task> Apply) CreateSystemInputSettings(Form dialog, Func<int, int> px,
         Action<string> feedback)
     {
@@ -165,26 +167,29 @@ public sealed partial class TypingWindow
             ColumnCount = 3, RowCount = 1, Dock = DockStyle.Top, AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = Padding.Empty
         };
+        // Reserve this space even while the component query is pending, so
+        // the login switch doesn't jump after the first frame.
+        int actionWidth = px(82);
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
         row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
-        row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, actionWidth));
         DraftModelSwitch Switch(string name, string label, bool value) => new()
         {
             Name = name, Text = label, AutoSize = true, Cursor = Cursors.Hand, Checked = value,
             AccessibleName = label, Enabled = canEdit, Margin = Padding.Empty, Anchor = AnchorStyles.Left
         };
         var toggle = Switch("systemInputEnabled", "系统输入法", configured);
-        var startup = Switch("systemInputLogin", "开机自启", !configured || host.AtLogin);
+        var startup = Switch("systemInputLogin", "开机自启", !configured || loginAtOpen);
         var action = new DraftSettingsButton
         {
             Name = "systemInputAction", VisualStyle = DraftSettingsButtonStyle.Subtle, Visible = false,
-            Size = new Size(px(82), px(27)), Margin = Padding.Empty, Anchor = AnchorStyles.Right
+            Size = new Size(actionWidth, px(27)), Margin = Padding.Empty, Anchor = AnchorStyles.Right
         };
         row.Controls.Add(toggle, 0, 0);
         row.Controls.Add(startup, 1, 0);
         row.Controls.Add(action, 2, 0);
         int? installed = null;
-        bool repair = false, remove = false;
+        bool maintaining = false, remove = false;
 
         void RefreshRow()
         {
@@ -193,25 +198,74 @@ public sealed partial class TypingWindow
             action.Visible = canEdit && (toggle.Checked ? needsRepair :
                 installed.HasValue && installed != SystemInputHost.Missing);
             action.Text = toggle.Checked
-                ? repair ? "撤销" : installed == 0 ? "重新启动" :
+                ? installed == 0 ? "重新启动" :
                     installed == SystemInputHost.UserDisabled ? "重新启用" : "更新组件"
                 : remove ? "撤销卸载" : "卸载组件";
-            action.AccessibleName = action.Text;
+            action.AccessibleName = action.Text == "更新组件" ? "更新系统输入法组件" : action.Text;
         }
 
         toggle.CheckedChanged += (_, _) =>
         {
-            repair = remove = false;
+            remove = false;
             RefreshRow();
         };
-        action.Click += (_, _) =>
+        dialog.FormClosing += (_, e) =>
         {
-            if (toggle.Checked) repair = !repair;
-            else remove = !remove;
-            RefreshRow();
+            if (maintaining && e.CloseReason == CloseReason.UserClosing) e.Cancel = true;
+        };
+        action.Click += async (_, _) =>
+        {
+            if (maintaining || !installed.HasValue) return;
+            if (!toggle.Checked)
+            {
+                remove = !remove;
+                RefreshRow();
+                return;
+            }
+
+            // Windows asks for elevation if necessary. Cancelling that prompt
+            // must leave this dialog and any edits in it intact.
+            if (!configured || !canEdit) return;
+            maintaining = true;
+            var save = dialog.AcceptButton as Control;
+            try
+            {
+                feedback("");
+                if (save != null) save.Enabled = false;
+                row.Enabled = false;
+                action.Text = installed == 0 ? "启动中…" :
+                    installed == SystemInputHost.UserDisabled ? "启用中…" : "更新中…";
+                await host.RepairAsync(installed.Value);
+                installed = await host.SettingsStatusAsync();
+                if (!row.IsDisposed && installed != 0) feedback("系统输入法组件仍需处理，请重试。");
+            }
+            catch (InvalidOperationException error) when (error.InnerException is Win32Exception { NativeErrorCode: 1223 })
+            {
+                // The user declined elevation. Restore the button in place;
+                // adding a feedback row here would resize the scroll viewport.
+            }
+            catch (InvalidOperationException error)
+            {
+                if (!row.IsDisposed) feedback(error.Message);
+            }
+            catch (Exception error) when (error is IOException or Win32Exception or UnauthorizedAccessException or
+                System.Security.SecurityException)
+            {
+                if (!row.IsDisposed) feedback("无法处理系统输入法组件，请重试。");
+            }
+            finally
+            {
+                maintaining = false;
+                if (!row.IsDisposed)
+                {
+                    RefreshRow();
+                    row.Enabled = true;
+                    if (save != null) save.Enabled = true;
+                }
+            }
         };
         RefreshRow();
-        dialog.Shown += async (_, _) =>
+        dialog.Load += async (_, _) =>
         {
             if (host == null) return;
             if (!canEdit)
@@ -225,7 +279,7 @@ public sealed partial class TypingWindow
                 Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "RAMREMPad Input"))) return;
             try
             {
-                installed = await host.StatusAsync();
+                installed = await host.SettingsStatusAsync();
                 if (row.IsDisposed) return;
                 RefreshRow();
                 if (host.StartupError != null) feedback(host.StartupError);
@@ -240,6 +294,7 @@ public sealed partial class TypingWindow
         async Task ApplyAsync()
         {
             if (!canEdit) return;
+            if (maintaining) throw new InvalidOperationException("正在处理系统输入法组件。");
             CheckCurrentInput();
             bool enable = toggle.Checked;
             if (remove && MessageBox.Show(dialog, "从这台电脑卸载输入组件？其他账户也会停用，个人词库保留。",
@@ -248,11 +303,11 @@ public sealed partial class TypingWindow
                 throw new InvalidOperationException("已取消卸载");
             try
             {
-                if (enable != configured || repair || remove)
+                if (enable != configured || remove)
                 {
                     await host.ChangeAsync(enable, startup.Checked, remove);
                     configured = host.Enabled;
-                    repair = remove = false;
+                    remove = false;
                 }
                 else if (enable && startup.Checked != host.AtLogin) host.SetLogin(startup.Checked);
             }

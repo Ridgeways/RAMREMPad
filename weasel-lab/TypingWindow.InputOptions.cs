@@ -9,7 +9,9 @@ public sealed partial class TypingWindow
 {
     private sealed record DraftInputOptions(bool ToneKeys = true, bool ShapeCodes = true, bool InlineShapeCodes = true,
         string ToneTriggers = RimeLab.DefaultToneTriggers, string RearShapeTrigger = null,
-        string InlineShapeTrigger = RimeLab.DefaultInlineAuxiliaryTrigger);
+        string InlineShapeTrigger = RimeLab.DefaultInlineAuxiliaryTrigger,
+        bool? EnglishSegments = null, string EnglishTrigger = null);
+    private char? englishSeparator;
     private Dictionary<string, DraftInputOptions> draftInputOptions = new(StringComparer.Ordinal);
 
     private static DraftInputOptions InputOptionsFor(Dictionary<string, DraftInputOptions> options, string scheme)
@@ -19,7 +21,9 @@ public sealed partial class TypingWindow
         {
             ShapeCodes = selected.ShapeCodes && RimeLab.SupportsAuxiliaryShape(scheme),
             InlineShapeCodes = selected.InlineShapeCodes && scheme == RimeLab.XiaoheSchema,
-            RearShapeTrigger = selected.RearShapeTrigger ?? RimeLab.AuxiliaryShapeTrigger(scheme).ToString()
+            RearShapeTrigger = selected.RearShapeTrigger ?? RimeLab.AuxiliaryShapeTrigger(scheme).ToString(),
+            EnglishSegments = selected.EnglishSegments ?? (scheme == RimeLab.XiaoheSchema),
+            EnglishTrigger = selected.EnglishTrigger ?? (scheme == RimeLab.XiaoheSchema ? "'" : "=")
         };
     }
 
@@ -34,10 +38,20 @@ public sealed partial class TypingWindow
         if (scheme == RimeLab.XiaoheSchema &&
             (options.InlineShapeTrigger is not { Length: 1 } || !CanUseSymbol(options.InlineShapeTrigger[0])))
             return "间接辅入口须为一个可用标点键。";
+        if (options.EnglishSegments == true)
+        {
+            if (scheme != RimeLab.XiaoheSchema && options.EnglishTrigger == "'")
+                return "单引号用于分隔拼音，请为英文分隔换一个键。";
+            if (options.EnglishTrigger is not { Length: 1 } ||
+                options.EnglishTrigger != "'" && (!CanUseSymbol(options.EnglishTrigger[0]) ||
+                    scheme == RimeLab.XiaoheSchema && options.EnglishTrigger == "`"))
+                return "英文分隔须为一个可用的标点键。";
+        }
 
         string active = (options.ToneKeys ? options.ToneTriggers : "") +
             (hasShapeTable && options.ShapeCodes ? options.RearShapeTrigger : "") +
-            (hasShapeTable && options.InlineShapeCodes ? options.InlineShapeTrigger : "");
+            (hasShapeTable && options.InlineShapeCodes ? options.InlineShapeTrigger : "") +
+            (options.EnglishSegments == true ? options.EnglishTrigger : "");
         return active.Distinct().Count() == active.Length ? null : "已启用的输入功能不能共用按键。";
 
         bool CanUseSymbol(char key) => key is >= '!' and <= '~' && !char.IsAsciiLetterOrDigit(key) &&
@@ -70,10 +84,12 @@ public sealed partial class TypingWindow
             {
                 ToneTriggers = RimeLab.DefaultToneTriggers,
                 RearShapeTrigger = RimeLab.AuxiliaryShapeTrigger(scheme).ToString(),
-                InlineShapeTrigger = RimeLab.DefaultInlineAuxiliaryTrigger
+                InlineShapeTrigger = RimeLab.DefaultInlineAuxiliaryTrigger,
+                EnglishSegments = null, EnglishTrigger = null
             };
         }
         var selected = InputOptionsFor(draftInputOptions, lab.CurrentInputScheme);
+        englishSeparator = selected.EnglishSegments == true ? selected.EnglishTrigger[0] : null;
         lab.SetDraftInputOptions(selected.ToneKeys, selected.ShapeCodes, selected.InlineShapeCodes,
             selected.ToneTriggers, selected.RearShapeTrigger, selected.InlineShapeTrigger);
     }
@@ -169,13 +185,14 @@ public sealed partial class TypingWindow
         var settings = new TableLayoutPanel
         {
             Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            ColumnCount = 2, RowCount = 3, Margin = Padding.Empty
+            ColumnCount = 2, RowCount = 4, Margin = Padding.Empty
         };
         settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
         settings.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
         var tone = AddOption("声调键", "声调键，按一至四声填写", 0, 4);
         var shape = AddOption("后辅筛", "后辅筛入口键", 1, 1);
         var inline = AddOption("间接辅", "间接辅入口键", 2, 1);
+        var english = AddOption("英文分隔", "英文分隔键", 3, 1);
 
         string scheme = null;
         void ChangeScheme()
@@ -187,6 +204,7 @@ public sealed partial class TypingWindow
             SetOption(tone, options.ToneKeys, options.ToneTriggers, supported: true);
             SetOption(shape, options.ShapeCodes, options.RearShapeTrigger, table.HasTable && RimeLab.SupportsAuxiliaryShape(next));
             SetOption(inline, options.InlineShapeCodes, options.InlineShapeTrigger, table.HasTable && next == RimeLab.XiaoheSchema);
+            SetOption(english, options.EnglishSegments == true, options.EnglishTrigger, supported: true);
             scheme = next;
         }
 
@@ -197,12 +215,12 @@ public sealed partial class TypingWindow
             values[scheme] = new DraftInputOptions(tone.Switch.Checked,
                 shape.Switch.Enabled ? shape.Switch.Checked : previous.ShapeCodes,
                 inline.Switch.Enabled ? inline.Switch.Checked : previous.InlineShapeCodes,
-                tone.Keys.Text, shape.Keys.Text, inline.Keys.Text);
+                tone.Keys.Text, shape.Keys.Text, inline.Keys.Text, english.Switch.Checked, english.Keys.Text);
         }
 
         schemeChoice.SelectedIndexChanged += (_, _) => ChangeScheme();
         table.AvailabilityChanged += ChangeScheme;
-        foreach (var option in new[] { tone, shape, inline })
+        foreach (var option in new[] { tone, shape, inline, english })
         {
             option.Switch.CheckedChanged += (_, _) =>
             {
@@ -224,7 +242,7 @@ public sealed partial class TypingWindow
             };
             var triggers = new TextBox
             {
-                Name = row switch { 0 => "toneKeys", 1 => "rearShapeKey", _ => "inlineShapeKey" },
+                Name = row switch { 0 => "toneKeys", 1 => "rearShapeKey", 2 => "inlineShapeKey", _ => "englishSeparatorKey" },
                 AccessibleName = keyLabel, MaxLength = length, TextAlign = HorizontalAlignment.Center,
                 ImeMode = ImeMode.Disable
             };
@@ -298,7 +316,9 @@ public sealed partial class TypingWindow
                 DraftInputOptionsError(remapped with { ToneTriggers = "7891" }, RimeLab.XiaoheSchema) != null &&
                 DraftInputOptionsError(remapped with { ToneTriggers = "78]0" }, RimeLab.XiaoheSchema) != null &&
                 DraftInputOptionsError(remapped with { ToneTriggers = "78@0" }, RimeLab.XiaoheSchema) != null &&
-                DraftInputOptionsError(remapped with { ShapeCodes = true, RearShapeTrigger = "-" }, RimeLab.XiaoheSchema) != null,
+                DraftInputOptionsError(remapped with { ShapeCodes = true, RearShapeTrigger = "-" }, RimeLab.XiaoheSchema) != null &&
+                DraftInputOptionsError(remapped with { EnglishSegments = true, EnglishTrigger = "-" }, RimeLab.XiaoheSchema) != null &&
+                DraftInputOptionsError(remapped with { EnglishSegments = true, EnglishTrigger = "'" }, RimeLab.FullPinyinSchema) != null,
                 "自定义输入键没有正确检查独立开关或按键冲突");
             ApplyDraftInputOptions(new Dictionary<string, DraftInputOptions> { [RimeLab.XiaoheSchema] = remapped });
             PressLetters("wh-q:b");
@@ -343,11 +363,12 @@ public sealed partial class TypingWindow
         using var surface = options.Surface;
         var switches = surface.Controls.OfType<DraftModelSwitch>().ToArray();
         var tone = switches.Single(toggle => toggle.Text.StartsWith("声调", StringComparison.Ordinal));
-        var shapes = switches.Where(toggle => toggle != tone).ToArray();
+        var english = switches.Single(toggle => toggle.Text == "英文分隔");
+        var shapes = switches.Where(toggle => toggle != tone && toggle != english).ToArray();
         var remove = table.Controls.OfType<DraftSettingsButton>().Single(button => button.AccessibleName == "移除个人形码表");
         require(shapes.Length == 2 && shapes.All(toggle => toggle.Enabled && toggle.Checked), "个人形码表未启用小鹤辅码设置");
         remove.PerformClick();
-        require(table.PendingChange is { Length: 0 } && shapes.All(toggle => !toggle.Enabled && !toggle.Checked) &&
+        require(english.Checked && english.Enabled && table.PendingChange is { Length: 0 } && shapes.All(toggle => !toggle.Enabled && !toggle.Checked) &&
             lab.HasShapeTable && !lab.ShapeTableRestartRequired, "待移除形码表时错误修改了已保存的码表或未禁用辅码");
         tone.Checked = false;
         remove.PerformClick();
@@ -364,7 +385,7 @@ public sealed partial class TypingWindow
             if (!SendNavigation(PageDownKey)) break;
         int index = Array.IndexOf(nativeCandidates, prefix);
         require(index >= 0, "分段选词找不到首字 · " + keys);
-        Choose((prefix, index), TrialDraftSession.Selection.Number);
+        Choose(new(prefix, index), TrialDraftSession.Selection.Number);
         require(selectedPreeditPrefix == prefix, "分段选词没有保留首字");
     }
 
@@ -379,18 +400,42 @@ public sealed partial class TypingWindow
                 "补码后退格没有保留已选前缀和剩余拼音 · " + keys);
         }
 
+        // A valid prefix with an unrecognized double-pinyin tail has no
+        // native candidate boundaries.
+        const string raw = "xkxzxz";
+        CancelComposition();
+        DraftEditor.DocumentText = "";
+        foreach (char c in raw) require(DispatchEditorCharacter(c), "无法建立未完成的拼音串");
+        require(DispatchEditorCharacter(' ') && selectedPreeditPrefix.Length > 0 &&
+            lab.ConfirmedKeyCount() == 2 && nativeCandidates.Length == 0, "分段选字探针未留下未识别尾串");
+        string chosen = selectedPreeditPrefix;
+        require(SendNavigation(TabKey) && popup.DisplayedPreedit.Caret == chosen.Length &&
+            SendNavigation(TabKey) && popup.DisplayedPreedit.Caret > chosen.Length && !lab.CaretAtEnd() &&
+            SendNavigation(TabKey, 1) && popup.DisplayedPreedit.Caret == chosen.Length &&
+            SendNavigation(TabKey, 1) && lab.CaretAtEnd(), "无候选时无法在已选字和剩余拼音之间双向轮询");
+        require(DispatchEditorCharacter('d') && SendNavigation(TabKey, 1) && !lab.CaretAtEnd() &&
+            SendNavigation(TabKey) && lab.CaretAtEnd() && SendNavigation(BackSpace) && lab.Input() == raw &&
+            selectedPreeditPrefix == chosen && SendNavigation(BackSpace) && selectedPreeditPrefix.Length == 0 &&
+            lab.Input() == raw && draft.Text.Length == 0 && nativeCandidates.Length > 0,
+            "追加字母又删回原输入后，退格没有只撤回选字");
+
         SelectDraftTestPrefix("xkma", "形", require);
         require(SendNavigation(BackSpace) && lab.Input() == "xkma" && selectedPreeditPrefix.Length == 0,
             "未补码时退格应撤回刚才的选择");
+        SelectDraftTestPrefix("xkma", "形", require);
+        require(SendNavigation(TabKey) && !lab.CaretAtEnd() && SendNavigation(TabKey) && lab.CaretAtEnd() &&
+            selectedPreeditPrefix == "形", "仅剩一个有效音节时不能切回已选字或串尾");
         foreach (string suffix in new[] { "9", "/", ";" })
         {
             SelectDraftTestPrefix("xkma", "形", require);
             CheckBackspace(suffix, "xkma");
+            require(SendNavigation(BackSpace) && lab.Input() == "xkma" && selectedPreeditPrefix.Length == 0,
+                "删完新增声调或辅码后未能撤回选字");
         }
-        SelectDraftTestPrefix("xkma", "形", require);
-        CheckBackspace("/q9", "xkma/q");
-        CheckBackspace("", "xkma/");
-        CheckBackspace("", "xkma");
+        SelectDraftTestPrefix("gsxkma", "公", require);
+        CheckBackspace("/q9", "gsxkma/q");
+        CheckBackspace("", "gsxkma/");
+        CheckBackspace("", "gsxkma");
         SelectDraftTestPrefix("gsxkma", "公", require);
         require(SendNavigation(TabKey) && !lab.CaretAtEnd(), "无法进入待选串中间补码");
         CheckBackspace("8", "gsxkma");
@@ -399,6 +444,8 @@ public sealed partial class TypingWindow
         ApplyDraftInputOptions(null);
         SelectDraftTestPrefix("gongyi", "公", require);
         CheckBackspace("0", "gongyi");
+        require(SendNavigation(BackSpace) && lab.Input() == "gongyi" && selectedPreeditPrefix.Length == 0,
+            "全拼删完声调后未能恢复已选字");
         CancelComposition();
         require(lab.SelectInputScheme(RimeLab.XiaoheSchema), "退格验收后无法恢复小鹤");
         ApplyDraftInputOptions(null);
@@ -431,14 +478,21 @@ public sealed partial class TypingWindow
         require(lab.Input() == "veyh" && single >= 0 && popup.ShapeHintAt(single) == null, "退掉辅码入口后仍显示辅码");
 
         CancelComposition();
-        foreach (char key in "xkma/q") require(DispatchEditorCharacter(key), "无法输入词内间接辅");
-        int phrase = CandidateEntries().FindIndex(item => item.Text == "形码");
-        require(phrase >= 0 && popup.ShapeHintAt(phrase) == "qa" &&
+        foreach (char key in "xkma/") require(DispatchEditorCharacter(key), "无法输入词内间接辅");
+        require(pickingInlineGlyph && CandidateEntries().All(item => item.Text.Length == 1) &&
             RimeLab.InlineShapeSlot("ve/qcxkma9/q") == 2 && RimeLab.InlineShapeSlot("xkma/q9") == 1 &&
-            RimeLab.InlineShapeSlot("xkma/qave") == -1 && lab.InlineShapeHint("𠀀码", 1) == "qa",
-            "间接辅未按斜杠所在音节提供单字完整形码");
-        Choose(CandidateEntries()[phrase], TrialDraftSession.Selection.Pointer);
+            RimeLab.InlineShapeSlot("xkma/qave") == -1 && RimeLab.InlineChoice("𠀀码", 1) == "码",
+            "间接辅未按斜杠所在音节筛选单字");
+        require(DispatchEditorCharacter('q') && inlineShapes.Fixed == ".码" && !pickingInlineGlyph &&
+            popup.DisplayedPreedit == ("xing 码", 6) && draft.Text == "" && CurrentCandidate() == "形码",
+            "单码唯一时未自动锁字，或提前上屏");
+        Choose(CandidateEntries()[0], TrialDraftSession.Selection.Pointer);
         require(draft.Text == "形码" && lab.Input().Length == 0, "词组带入了间接辅提示");
+        DraftEditor.DocumentText = "";
+        foreach (char key in "xkma/qan") require(DispatchEditorCharacter(key), "单码锁字后续写失败");
+        require(popup.DisplayedPreedit == ("xing 码 an", 9) && inlineShapes.ModelKeys == "xkmaan" &&
+            DispatchEditorCharacter(' ') && draft.CodesFor(0, draft.Text.Length).Select(c => c.Keys)
+                .SequenceEqual(new[] { "xk", "ma/q", "an" }), "下一音节首字母恰好匹配第二位形码时被吞掉");
 
         foreach (var (keys, prefix, remaining) in new[]
         {
@@ -446,12 +500,16 @@ public sealed partial class TypingWindow
         })
         {
             SelectDraftTestPrefix(keys, prefix, require);
-            require(DispatchEditorCharacter('/') && DispatchEditorCharacter('q') &&
-                selectedPreeditPrefix == prefix && lab.Input() == keys + "/q", "分段选词后间接辅丢失前缀 · " + keys);
-            var pending = CandidateEntries();
-            int match = pending.FindIndex(item => item.Text == remaining);
-            require(match >= 0 && popup.ShapeHintAt(match) == "qa", "分段选词后间接辅未对准剩余音节 · " + keys);
-            Choose(pending[match], TrialDraftSession.Selection.Pointer);
+            require(DispatchEditorCharacter('/') && selectedPreeditPrefix == prefix &&
+                DispatchEditorCharacter('q'), "分段选词后间接辅丢失前缀 · " + keys);
+            if (remaining.Length > 1)
+            {
+                require(CurrentCandidate() == remaining && inlineShapes.Fixed.EndsWith("码") && draft.Text == "" &&
+                    SendNavigation(BackSpace) && lab.Input() == keys + "/" && inlineShapes.Fixed == null &&
+                    selectedPreeditPrefix == prefix && CandidateEntries().Count > 1,
+                    "分段选词后撤销自动锁字未保留首字和拼音 · " + keys);
+                require(DispatchEditorCharacter('q') && DispatchEditorCharacter(' '), "重选后无法确认整句");
+            }
             require(draft.Text == prefix + remaining && lab.Input().Length == 0, "分段选择间接辅候选上屏错误 · " + keys);
         }
 

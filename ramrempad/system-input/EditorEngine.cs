@@ -247,8 +247,9 @@ internal sealed partial class EditorEngine : IDisposable
             AttachShared();
             return request.Op switch
             {
-                EngineOp.Key or EngineOp.Select or EngineOp.Delete or EngineOp.Learn or EngineOp.Review or
-                EngineOp.Respect or EngineOp.Forget => Send(new(EngineOp.Snapshot, request.Id)) with { Success = false },
+                EngineOp.Key or EngineOp.Select or EngineOp.PinInline or EngineOp.Delete or EngineOp.Learn or EngineOp.Review or
+                EngineOp.Respect or EngineOp.Forget or EngineOp.ResolveReview =>
+                    Send(new(EngineOp.Snapshot, request.Id)) with { Success = false },
                 _ => Send(request)
             };
         }

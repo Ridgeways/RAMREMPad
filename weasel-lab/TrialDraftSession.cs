@@ -7,7 +7,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 
 // The draft stores character offsets in the source, independently of the active view.
-internal sealed class TrialDraftSession : IDisposable
+internal sealed partial class TrialDraftSession : IDisposable
 {
     internal sealed record Paragraph(long Id, int Start, int Length)
     {
@@ -17,6 +17,9 @@ internal sealed class TrialDraftSession : IDisposable
     [Flags]
     internal enum Selection { None = 0, Number = 1, Pointer = 2, Shape = 4, Review = 8 }
 
+    // Shared only by syllables from the same short, assisted composition.
+    internal sealed record AssistedInput(int Count);
+
     internal sealed record Code(int Start, int Length, string Keys, Selection Choice, string Pinyin, string Scheme)
     {
         public int End => Start + Length;
@@ -24,6 +27,7 @@ internal sealed class TrialDraftSession : IDisposable
         public int ConvertedPrefixLength { get; init; }
         public bool Locked => Choice != Selection.None;
         internal bool AutoProtected { get; init; }
+        internal AssistedInput Assisted { get; init; }
     }
 
     internal readonly record struct ProposalChange(int Offset, int Length, string Replacement);
@@ -34,6 +38,7 @@ internal sealed class TrialDraftSession : IDisposable
         public bool SentenceMode;
         public bool SelectionProofread;
         public bool LocalReview;
+        public bool UsesPredictionModel;
         public bool RequestedWhileComposing;
         public int RequestedSelectionLength;
         public int Start;
@@ -183,6 +188,7 @@ internal sealed class TrialDraftSession : IDisposable
     internal IReadOnlyList<DraftCodeBlock> CodeBlocks { get; private set; } = Array.Empty<DraftCodeBlock>();
     public HashSet<long> Selected { get; } = new();
     public List<Review> Reviews { get; } = new();
+    internal DraftReviewLearning Learning { get; set; }
     internal DraftAutoQueue AutoQueue { get; } = new();
     internal DraftAutoQueue SentenceQueue { get; } = new();
 
@@ -203,8 +209,20 @@ internal sealed class TrialDraftSession : IDisposable
             inserted = text.Length - editStart - suffix;
         }
 
+        if (applying == null && paragraphPositions == null && removed == inserted &&
+            RestoreParagraphMove(text, editStart, removed)) return;
+        if (applying == null && paragraphPositions == null && RestoreStyleEdits(text, editStart, removed, inserted)) return;
+        AdjustDraftRanges(text, editStart, removed, inserted, applying);
+        Text = text;
+        UpdateParagraphs(editStart, editStart + removed, inserted - removed, paragraphPositions);
+    }
+
+    private void AdjustDraftRanges(string text, int editStart, int removed, int inserted, Review applying,
+        bool markersOnly = false)
+    {
         int oldEnd = editStart + removed;
         int delta = inserted - removed;
+        Learning?.Edit(Text, text, editStart, removed, inserted, applying);
         AutoQueue.Edit(editStart, removed, inserted);
         SentenceQueue.Edit(editStart, removed, inserted);
         for (int i = codes.Count - 1; i >= 0; i--)
@@ -238,7 +256,7 @@ internal sealed class TrialDraftSession : IDisposable
                 review.Start += delta;
                 continue;
             }
-            if (review.KeepUntouchedChanges(Text, text, editStart, oldEnd, inserted)) continue;
+            if (!markersOnly && review.KeepUntouchedChanges(Text, text, editStart, oldEnd, inserted)) continue;
             // An outstanding request has no anchored bubbles to preserve.
             Reviews.RemoveAt(i);
             review.Stale = true;
@@ -251,9 +269,6 @@ internal sealed class TrialDraftSession : IDisposable
             review.BeforeEditCodes = null;
             request?.Cancel();
         }
-
-        Text = text;
-        UpdateParagraphs(editStart, oldEnd, delta, paragraphPositions);
     }
 
     private bool FitsEdit(string text, int start, int removed, int inserted) =>
@@ -412,7 +427,8 @@ internal sealed class TrialDraftSession : IDisposable
             sample.SelectParagraphs(ids[index], extend, ids[3]);
     }
 
-    public void RecordCommit(int start, string text, string keys, Selection choice, string preedit, string scheme = RimeLab.XiaoheSchema)
+    public void RecordCommit(int start, string text, string keys, Selection choice, string preedit,
+        string scheme = RimeLab.XiaoheSchema, string fixedCharacters = null)
     {
         if (string.IsNullOrEmpty(keys)) return;
         // Rime can commit the whole input verbatim or leave a raw suffix after
@@ -482,12 +498,22 @@ internal sealed class TrialDraftSession : IDisposable
         }
         if (!HanText.TryHanOffsets(text[..end], syllables.Count, out int[] offsets)) return;
         bool aligned = pinyin.Length >= syllables.Count && pinyin.Take(syllables.Count).All(PinyinSyllable.IsMatch);
+        var assisted = syllables.Count is >= 2 and <= 4 && (shape >= 0 && shape + 1 < keys.Length ||
+            inlineAuxiliary && syllables.Any(s => s.Keys.Contains('/') && !s.Keys.EndsWith('/')) ||
+            keys.Any(char.IsAsciiDigit)) ? new AssistedInput(syllables.Count) : null;
         codes.RemoveAll(code => code.Start >= start && code.End <= start + end);
+        // The pin mask covers only the pending suffix. Preserve the individual
+        // selection for automatic proofreading even with a bare or short /.
+        var pinned = inlineAuxiliary && fixedCharacters != null ? fixedCharacters.EnumerateRunes().ToArray() : Array.Empty<Rune>();
         for (int i = 0; i + 1 < offsets.Length; i++)
         {
             var (syllable, hasInlineShape) = syllables[i];
+            int pin = i + pinned.Length - syllables.Count;
+            bool selected = pin >= 0 && syllable.Contains('/') && pinned[pin].Value != '.' &&
+                Rune.TryGetRuneAt(text, offsets[i], out var glyph) && glyph == pinned[pin];
             codes.Add(new Code(start + offsets[i], offsets[i + 1] - offsets[i], syllable,
-                hasInlineShape ? choice | Selection.Shape : choice, aligned ? pinyin[i] : null, scheme));
+                hasInlineShape ? choice | Selection.Shape : choice, aligned ? pinyin[i] : null, scheme)
+                { Assisted = assisted, AutoProtected = selected });
         }
     }
 
@@ -691,37 +717,39 @@ internal sealed class TrialDraftSession : IDisposable
     {
         if (!completedOnly && selectionLength > 0) return (caret, selectionLength);
         var paragraph = AtCaret(caret);
-        if (paragraph == null && !completedOnly) return default;
+        // An empty paragraph has no span. Only a pending composition there
+        // may request the last clause of the immediately preceding paragraph.
+        if (paragraph == null && completedOnly)
+            paragraph = Paragraphs.FindLast(p => p.End < caret);
+        if (paragraph == null) return default;
 
-        // A new, still-empty paragraph has no entry yet. During composition
-        // the insertion point (or selection start) is a hard upper bound.
-        int index = paragraph == null ? Paragraphs.Count - 1 : Paragraphs.IndexOf(paragraph);
-        for (; index >= 0; index--)
+        int limit = Math.Min(caret, paragraph.End);
+        int boundary = LastCloudBoundary(paragraph.Start, limit);
+        if (limit < caret)
         {
-            var candidate = Paragraphs[index];
-            int limit = Math.Min(caret, candidate.End);
-            if (limit <= candidate.Start) continue;
-            int boundary = LastCloudBoundary(candidate.Start, limit);
-            // Space or Enter can commit an incomplete sequence without a delimiter.
-            if (!completedOnly && limit == caret && boundary < limit && char.IsAsciiLetterLower(Text[limit - 1]))
-            {
-                if (codes.Any(code => code.RawLetters && code.Scheme == RimeLab.XiaoheSchema && code.End == limit &&
-                    (code.ConvertedPrefixLength > 0 || DraftSpellingRepair.LooksLikeKeys(code.Keys, true))))
-                    return ClauseSpan(boundary, limit, limit);
-                // A reopened standalone key string should not redirect F8 to
-                // the previous sentence just because it lost its commit record.
-                if (xiaohe && limit - boundary <= 65)
-                {
-                    string raw = Text[boundary..limit].TrimStart();
-                    if (char.IsAsciiLetterUpper(raw[0])) raw = raw[1..];
-                    if (DraftSpellingRepair.IsCompactInput(raw)) return ClauseSpan(boundary, limit, limit);
-                }
-            }
-            if (boundary > candidate.Start) return ClosedCloudClause(candidate.Start, boundary, limit);
-            if (completedOnly && candidate.End < caret)
-                return ClauseSpan(candidate.Start, candidate.End, candidate.End);
+            // The paragraph break also finishes an unpunctuated tail.
+            int tail = boundary;
+            while (tail < limit && IsClosingMark(Text[tail])) tail++;
+            if (!Text.AsSpan(tail, limit - tail).IsWhiteSpace()) return ClauseSpan(tail, limit, limit);
         }
+        // Space or Enter can commit an incomplete sequence without a delimiter.
+        if (!completedOnly && boundary < limit && char.IsAsciiLetterLower(Text[limit - 1]))
+        {
+            if (codes.Any(code => code.RawLetters && code.Scheme == RimeLab.XiaoheSchema && code.End == limit &&
+                (code.ConvertedPrefixLength > 0 || DraftSpellingRepair.LooksLikeKeys(code.Keys, true))))
+                return ClauseSpan(boundary, limit, limit);
+            // A reopened standalone key string can lose its commit record.
+            if (xiaohe && limit - boundary <= 65)
+            {
+                string raw = Text[boundary..limit].TrimStart();
+                if (char.IsAsciiLetterUpper(raw[0])) raw = raw[1..];
+                if (DraftSpellingRepair.IsCompactInput(raw)) return ClauseSpan(boundary, limit, limit);
+            }
+        }
+        if (boundary > paragraph.Start) return ClosedCloudClause(paragraph.Start, boundary, limit);
         if (completedOnly) return default;
+        // No delimiter to the left in this paragraph. Use its first clause,
+        // even if a different paragraph has a more recent punctuation mark.
         int last = caret;
         while (last < paragraph.End && !IsCloudBoundary(last)) last++;
         while (last < paragraph.End && IsCloudBoundary(last)) last++;
@@ -801,6 +829,7 @@ internal sealed class TrialDraftSession : IDisposable
 
     public void Dispose()
     {
+        Learning?.Dispose();
         foreach (Review review in Reviews) review.Request?.Cancel();
     }
 }

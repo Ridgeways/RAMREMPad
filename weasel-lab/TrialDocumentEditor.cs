@@ -40,8 +40,11 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     private const int TextDocumentSelectionSlot = 8;
     private const int TextDocumentFreezeSlot = 18;
     private const int TextDocumentUnfreezeSlot = 19;
+    private const int TextDocumentBeginEditCollectionSlot = 20;
+    private const int TextDocumentEndEditCollectionSlot = 21;
     private const int TextDocumentUndoSlot = 22;
     private const int TextDocumentRangeSlot = 24;
+    private const int TextRangeSetTextSlot = 8;
     private const int TextRangePointSlot = 54;
     private const int TextSelectionFlagsSlot = 58;
 
@@ -63,7 +66,16 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     private static readonly Regex OrderedPrefix = new Regex(@"^(?<indent>[ ]{0,3})(?<number>[0-9]{1,9})(?<separator>[.)])(?:[\t ]+|$)", RegexOptions.Compiled);
     private static readonly Regex Bullet = new Regex(@"^[ ]{0,3}[-+*][\t ]+(?!\[(?: |x|X)\][\t ])(?=\S)", RegexOptions.Compiled);
     private static readonly Regex Inline = new Regex(
-        @"(?<!\\)(?:`(?<code>[^`\n]+)`|\*\*\*(?<both>[^*\n]+)\*\*\*|\*\*(?<bold>[^*\n]+)\*\*|__(?<bold>[^_\n]+)__|~~(?<strike>[^~\n]+)~~|<u>(?<underline>[^\n]+?)</u>|==(?<highlight>[^=\n]+)==|(?<!\*)\*(?!\*)(?<italic>[^*\n]+)\*(?!\*)|(?<![\w_])_(?<italic>[^_\n]+)_(?![\w_])|\[(?<link>[^\[\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))+\))",
+        @"(?<!\\)(?:`(?<code>[^`\n]+)`|" +
+        @"\*\*\*(?<both>[^*\n]+)\*\*\*|" +
+        @"\*\*(?<bold>(?:[^*\n]|\*(?!\*)[^*\n]+\*)+)\*\*|" +
+        @"__(?<bold>(?:[^_\n]|_(?!_)[^_\n]+_)+)__|" +
+        @"~~(?<strike>[^~\n]+)~~|" +
+        @"<u>(?<underline>[^\n]+?)</u>|" +
+        @"==(?<highlight>[^=\n]+)==|" +
+        @"(?<!\*)\*(?!\*)(?<italic>(?:[^*\n]|\*\*(?!\*)[^*\n]+\*\*)+)\*(?!\*)|" +
+        @"(?<![\w_])_(?<italic>(?:[^_\n]|__(?!_)[^_\n]+__)+)_(?![\w_])|" +
+        @"\[(?<link>[^\[\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))+\))",
         RegexOptions.Compiled);
     private static readonly string[] InlineGroups = { "code", "both", "bold", "strike", "underline", "highlight", "italic", "link" };
     private static readonly float[] HeadingScale = { 1.63f, 1.40f, 1.23f, 1.12f, 1.05f, 1f };
@@ -94,12 +106,13 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         public byte ReservedByte;
     }
 
-    // PARAFORMAT2. Format only spacing and indentation; preserve native lists and markers.
+    // PARAFORMAT2. Only the fields selected by Mask are written.
     [StructLayout(LayoutKind.Explicit, Size = 188)]
     private struct ParagraphFormat
     {
         [FieldOffset(0)] public uint StructSize;
         [FieldOffset(4)] public uint Mask;
+        [FieldOffset(8)] public ushort Numbering;
         [FieldOffset(12)] public int StartIndent;
         [FieldOffset(16)] public int RightIndent;
         [FieldOffset(20)] public int HangingIndent;
@@ -131,7 +144,13 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     private delegate int FreezeCommand(IntPtr document, out int count);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int EditCollectionCommand(IntPtr document);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int OpenTextRange(IntPtr document, int start, int end, out IntPtr range);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int SetRangeText(IntPtr range, [MarshalAs(UnmanagedType.BStr)] string value);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int GetRangePoint(IntPtr range, int options, out int x, out int y);
@@ -183,8 +202,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr parameter, out IntPtr data);
 
-    private (int Start, int Length)[] reviewHighlights = Array.Empty<(int, int)>();
-    private (int Start, int Length)[] localReviewHighlights = Array.Empty<(int, int)>();
+    private (int Start, int Length, DraftReviewHighlight Kind)[] reviewHighlights = Array.Empty<(int, int, DraftReviewHighlight)>();
     private string lastDocument = "";
     private bool replacingDocument;
     private bool formatting;
@@ -226,7 +244,6 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         EnableAutoDragDrop = false;
         BorderStyle = BorderStyle.None;
         ScrollBars = RichTextBoxScrollBars.None;
-        BulletIndent = 15;
         HideSelection = false;
     }
 
@@ -253,6 +270,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             replacingDocument = true;
             try { Text = value ?? ""; }
             finally { replacingDocument = false; }
+            // Loading a file can leave the caret at zero without a selection event.
+            UpdateInlineEditing();
         }
     }
     public int SourceSelectionStart => SelectionStart;
@@ -399,6 +418,98 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     }
 
     internal static int TaskPrefixLength(string line) => TaskPrefix.Match(line).Length;
+
+    private int FirstBodyCharacter(int start, int prefix)
+    {
+        string source = lastDocument;
+        int body = start + prefix;
+        int visible = body;
+        // RichEdit can place the caret after all adjacent hidden delimiters
+        // and expands edits inside that run. Preserve any inline openers.
+        if (body < source.Length && Array.IndexOf(MarkdownMarkers, source[body]) >= 0)
+        {
+            string line = MaskMath(source[start..LineEnd(source, start)], start);
+            foreach (var run in NestedInlineRuns(line, prefix))
+                if (run.Start == visible - start) visible = start + run.BodyStart;
+        }
+        return visible;
+    }
+
+    private static Match TaskMarker(string source, int line, int end)
+    {
+        if (end - line < 5 || source[line] is not ('-' or '+' or '*' or ' ')) return null;
+        var match = TaskPrefix.Match(source, line, end - line);
+        return match.Success ? match : null;
+    }
+
+    internal (int Start, int Length, int Visible)? TaskMarkerAtCaret(bool backward)
+    {
+        int caret = SelectionStart;
+        int line = LineStart(lastDocument, caret);
+        int end = LineEnd(lastDocument, line);
+        var task = TaskMarker(lastDocument, line, end);
+        if (task == null || (!backward && line + task.Length < end) || IsLiteralPosition(line)) return null;
+        if (caret > line + task.Length && Array.IndexOf(MarkdownMarkers, lastDocument[caret - 1]) < 0) return null;
+        int visible = FirstBodyCharacter(line, task.Length);
+        return caret <= visible ? (line, task.Length, visible) : null;
+    }
+
+    internal (int Start, int End) TaskLineRange(int index)
+    {
+        int start = LineStart(lastDocument, Math.Clamp(index, 0, lastDocument.Length));
+        return (start, LineEnd(lastDocument, start));
+    }
+
+    internal Match TaskStartingAt(int line, int end)
+    {
+        var item = TaskMarker(lastDocument, line, end);
+        return item != null && !IsLiteralPosition(line) ? item : null;
+    }
+
+    // A Shift+Enter line belongs to its task until a blank line or another
+    // Markdown block. Keep the single LF in the document and indent in layout.
+    internal Match TaskItemAt(int position)
+    {
+        string source = lastDocument;
+        if ((uint)position > (uint)source.Length) return null;
+        int line = LineStart(source, position);
+        int end = LineEnd(source, line);
+        while (!IsLiteralPosition(line))
+        {
+            var item = TaskMarker(source, line, end);
+            if (item != null) return item;
+            if (line == 0 || !CanContinueTask(source, line, end, line == source.Length || line == editableBlankLine))
+                break;
+            end = line - 1;
+            line = LineStart(source, end);
+        }
+        return null;
+    }
+
+    private static bool CanContinueTask(string source, int start, int end, bool editingEmpty = false)
+    {
+        var line = source.AsSpan(start, end - start);
+        if (line.IsWhiteSpace()) return editingEmpty;
+        if (line[0] is not (' ' or '>' or '#' or '_' or '*' or '-' or '+') && !char.IsAsciiDigit(line[0])) return true;
+        return QuotePrefixAt(source, start) == 0 && !Heading.IsMatch(line) && !IsRule(line) &&
+            !Bullet.IsMatch(line) && !TaskPrefix.IsMatch(line) && !OrderedPrefix.IsMatch(line);
+    }
+
+    private static bool TaskBoundaryChanged(string current, string previous, int start, int oldEnd)
+    {
+        // A checkbox change affects all its soft lines. An ordinary keystroke
+        // in the same document should still reformat only the edited line.
+        if (previous.AsSpan(start, oldEnd - start).Contains('\n') ||
+            current.AsSpan(start, oldEnd - start + current.Length - previous.Length).Contains('\n')) return true;
+        int line = LineStart(current, start);
+        int before = LineEnd(previous, line), after = LineEnd(current, line);
+        var oldItem = TaskMarker(previous, line, before);
+        var newItem = TaskMarker(current, line, after);
+        if (oldItem != null || newItem != null)
+            return oldItem?.Groups["state"].Value != newItem?.Groups["state"].Value;
+        return CanContinueTask(previous, line, before) != CanContinueTask(current, line, after);
+    }
+
     internal static Match GetHeadingPrefix(string line) => Heading.Match(line);
     internal static Match GetOrderedPrefix(string line) => OrderedPrefix.Match(line);
 
@@ -498,15 +609,150 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         }
     }
 
-    internal (int Start, int Length) TaskPrefixForState(int index)
+    internal bool TryToggleTask(int index, out bool completed)
     {
+        completed = false;
         string source = lastDocument;
-        if (!IsRendered || index < 0 || index >= source.Length || IsLiteralPosition(index)) return default;
+        if (ReadOnly || !IsRendered || index < 0 || index >= source.Length || IsLiteralPosition(index)) return false;
         int start = LineStart(source, index);
         int end = source.IndexOf('\n', index);
         if (end < 0) end = source.Length;
         Match task = TaskPrefix.Match(source, start, end - start);
-        return task.Success && task.Groups["state"].Index == index ? (start, task.Length) : default;
+        if (!task.Success || task.Groups["state"].Index != index) return false;
+
+        // Selecting the hidden prefix can snap to a neighbouring emphasis delimiter.
+        // Edit the one state character independently of the user's selection.
+        completed = source[index] == ' ';
+        return TryReplaceRenderedRange(index, 1, completed ? "x" : " ");
+    }
+
+    private bool holdingEditView;
+
+    // Unfreezing a TOM range scrolls RichEdit to its live selection. Keep that
+    // intermediate view off screen, including during selection restoration.
+    internal void EditKeepingViewport(Action edit, Func<int, int> mapPosition = null)
+    {
+        if (holdingEditView || !IsHandleCreated || !Visible) { edit(); return; }
+        StopWritingMotion();
+        Point before = GetViewport();
+        // Rewrapping a paragraph taller than the window changes the document
+        // Y of the text being read. Anchor the first visible row by character.
+        int anchor = mapPosition != null && before.Y > 0
+            ? GetCharIndexFromPosition(new Point(ClientSize.Width / 2, 0)) : -1;
+        int row = anchor < 0 ? 0 : GetPositionFromSourceIndex(anchor).Y;
+        holdingEditView = true;
+        SendMessage(Handle, SetRedraw, IntPtr.Zero, IntPtr.Zero);
+        try
+        {
+            edit();
+            Point target = before;
+            if (anchor >= 0)
+                target.Y = GetViewport().Y + GetPositionFromSourceIndex(mapPosition(anchor)).Y - row;
+            RestoreViewport(target);
+        }
+        finally
+        {
+            editFramePending = true;
+            SendMessage(Handle, SetRedraw, new IntPtr(1), IntPtr.Zero);
+            holdingEditView = false;
+            Invalidate();
+        }
+        if (GetViewport() != before) OnVScroll(EventArgs.Empty);
+    }
+
+    // Edit independently of RichEdit's live selection. A visible Select/SelectedText
+    // pair can paint a full paragraph of selection before TextChanged even fires.
+    internal bool TryReplaceRenderedRange(int start, int length, string text)
+    {
+        if (ReadOnly || !IsRendered) return false;
+        StopWritingMotion();
+        IntPtr document = OpenTextDocument();
+        if (document == IntPtr.Zero) return false;
+        try { return SetRenderedRange(document, start, length, text, freeze: true); }
+        finally { Marshal.Release(document); }
+    }
+
+    private bool SetRenderedRange(IntPtr document, int start, int length, string text, bool freeze)
+    {
+        IntPtr range = IntPtr.Zero;
+        bool frozen = false;
+        try
+        {
+            var open = TextDocumentMethod<OpenTextRange>(document, TextDocumentRangeSlot);
+            if (open(document, start, start + length, out range) < 0 || range == IntPtr.Zero) return false;
+            if (freeze)
+                frozen = TextDocumentMethod<FreezeCommand>(document, TextDocumentFreezeSlot)(document, out int count) == 0 && count > 0;
+            var set = TextDocumentMethod<SetRangeText>(range, TextRangeSetTextSlot);
+            editFramePending = true;
+            return set(range, text.Replace('\n', '\r')) == 0;
+        }
+        finally
+        {
+            if (frozen) TextDocumentMethod<FreezeCommand>(document, TextDocumentUnfreezeSlot)(document, out _);
+            if (range != IntPtr.Zero) Marshal.Release(range);
+        }
+    }
+
+    internal void ReplaceStyleMarkers(List<TrialDraftSession.StyleEdit> edits)
+    {
+        if (edits.Count == 1)
+        {
+            var edit = edits[0];
+            if (!TryReplaceRenderedRange(edit.Start, edit.Before.Length, edit.After))
+                ReplaceSourceRange(edit.Start, edit.Before.Length, edit.After);
+            return;
+        }
+
+        IntPtr document = OpenTextDocument();
+        if (document != IntPtr.Zero)
+        {
+            try
+            {
+                var begin = TextDocumentMethod<EditCollectionCommand>(document, TextDocumentBeginEditCollectionSlot);
+                var finish = TextDocumentMethod<EditCollectionCommand>(document, TextDocumentEndEditCollectionSlot);
+                if (begin(document) == 0)
+                {
+                    // Group just the marker changes. Don't reparse, move the
+                    // caret, or notify autosave for each intermediate edit.
+                    bool frozen = false;
+                    formatting = true;
+                    try
+                    {
+                        frozen = TextDocumentMethod<FreezeCommand>(document, TextDocumentFreezeSlot)(document, out int count) == 0 && count > 0;
+                        for (int i = edits.Count - 1; i >= 0; --i)
+                        {
+                            var edit = edits[i];
+                            if (!SetRenderedRange(document, edit.Start, edit.Before.Length, edit.After, freeze: false))
+                                ReplaceSourceRange(edit.Start, edit.Before.Length, edit.After);
+                        }
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            if (frozen) TextDocumentMethod<FreezeCommand>(document, TextDocumentUnfreezeSlot)(document, out _);
+                            finish(document);
+                        }
+                        finally { formatting = false; }
+                        OnTextChanged(EventArgs.Empty);
+                    }
+                    return;
+                }
+            }
+            finally { Marshal.Release(document); }
+        }
+
+        // Older RichEdit implementations may lack edit collections.
+        int start = edits[0].Start, end = edits[^1].Start + edits[^1].Before.Length;
+        var replacement = new StringBuilder();
+        int position = start;
+        foreach (var edit in edits)
+        {
+            replacement.Append(lastDocument, position, edit.Start - position).Append(edit.After);
+            position = edit.Start + edit.Before.Length;
+        }
+        if (!TryReplaceRenderedRange(start, end - start, replacement.ToString()))
+            ReplaceSourceRange(start, end - start, replacement.ToString());
     }
 
     private static int LineStart(string text, int index) => index <= 0 ? 0 : text.LastIndexOf('\n', index - 1) + 1;
@@ -557,13 +803,18 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     public bool SetReviewHighlights(IEnumerable<(int Start, int Length)> ranges,
         IEnumerable<(int Start, int Length, bool Local)> pending = null, IEnumerable<(int Start, int Length)> local = null)
     {
-        var next = ranges?.Where(range => range.Start >= 0 && range.Length > 0).ToArray() ?? Array.Empty<(int, int)>();
+        var localMarks = (local ?? Array.Empty<(int, int)>()).Select(r => (r.Item1, r.Item2, DraftReviewHighlight.Local));
+        var cloudMarks = (ranges ?? Array.Empty<(int, int)>()).Select(r => (r.Item1, r.Item2, DraftReviewHighlight.Cloud));
+        return SetReviewHighlights(localMarks.Concat(cloudMarks), pending);
+    }
+
+    internal bool SetReviewHighlights(IEnumerable<(int Start, int Length, DraftReviewHighlight Kind)> ranges,
+        IEnumerable<(int Start, int Length, bool Local)> pending)
+    {
+        var next = ranges.Where(range => range.Start >= 0 && range.Length > 0).ToArray();
         var waiting = pending?.ToArray() ?? Array.Empty<(int, int, bool)>();
-        var localNext = local?.Where(range => range.Start >= 0 && range.Length > 0).ToArray() ?? Array.Empty<(int, int)>();
-        if (reviewHighlights.SequenceEqual(next) && pendingReviews.SequenceEqual(waiting) &&
-            localReviewHighlights.SequenceEqual(localNext)) return false;
+        if (reviewHighlights.SequenceEqual(next) && pendingReviews.SequenceEqual(waiting)) return false;
         pendingReviews = waiting;
-        localReviewHighlights = localNext;
         motionViewport = null;
         reviewHighlights = next;
         RefreshFormatting();
@@ -606,6 +857,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     private bool changingZoom;
     private bool zoomPreview;
+    private bool editFramePending;
     private bool zoomCaretHidden;
 
     internal void SetZoomPreview(bool active)
@@ -688,10 +940,17 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         Invalidate(new Rectangle(point.X - 4, point.Y - height, 12, height * 3));
     }
 
+    protected override void OnGotFocus(EventArgs e)
+    {
+        base.OnGotFocus(e);
+        UpdateInlineEditing();
+    }
+
     protected override void OnLostFocus(EventArgs e)
     {
         motionViewport = null;
         base.OnLostFocus(e);
+        UpdateInlineEditing();
         RefreshPreviousCaret();
     }
 
@@ -712,6 +971,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             }
             if (EditableBlankLine(lastDocument, SelectionStart, SelectionLength) != editableBlankLine)
                 RefreshFormatting();
+            else if ((MouseButtons & MouseButtons.Left) == 0)
+                UpdateInlineEditing();
             UpdateBlockEditing();
         }
         lastCaret = SelectionStart;
@@ -745,7 +1006,11 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     {
         var click = tailClick;
         tailClick = default;
-        if (e.Button == MouseButtons.Left) FinishRenderedSelection();
+        if (e.Button == MouseButtons.Left)
+        {
+            FinishRenderedSelection();
+            UpdateInlineEditing();
+        }
         base.OnMouseUp(e);
         if (e.Button != MouseButtons.Left || ModifierKeys != Keys.None ||
             !click.Area.Contains(e.Location) || GetTailClick(e.Location) != click.Target) return;
@@ -969,10 +1234,54 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     protected override void OnVScroll(EventArgs e)
     {
-        if (!formatting) base.OnVScroll(e);
+        if (!formatting && !holdingEditView) base.OnVScroll(e);
     }
 
     private (int Start, int End) paragraphHover;
+    private (int Start, int End)[] checkedParagraphs = Array.Empty<(int, int)>();
+    private bool HasParagraphWashes => paragraphHover.End > 0 || checkedParagraphs.Length > 0;
+    internal Color CheckedParagraphPaper => DraftPalette.Blend(BackColor, Hover, 0.65);
+    internal Color ParagraphHoverPaper => checkedParagraphs.Length == 0 ? Hover :
+        DraftPalette.Blend(BackColor, DraftPalette.Current.LocalSignal, DraftPalette.Current.IsDark ? 0.28 : 0.37);
+    private Rectangle paragraphDropLine;
+
+    // Keep the drop indicator in viewport coordinates. Drawing it into the
+    // scrolling bitmap would carry it up or down with the retained text.
+    internal void SetParagraphDropLine(int? y)
+    {
+        Rectangle next = Rectangle.Empty;
+        int thickness = CodePixels(2);
+        if (y.HasValue && ClientSize.Height >= thickness)
+        {
+            int inset = Math.Max(1, EditorMargin(ZoomFactor) - CodePixels(8));
+            int top = Math.Clamp(y.Value - thickness / 2, 0, ClientSize.Height - thickness);
+            next = new Rectangle(inset, top, Math.Max(1, NativeTextClientWidth - previewMargin - 2 * inset), thickness);
+        }
+        if (next == paragraphDropLine) return;
+        if (!paragraphDropLine.IsEmpty) Invalidate(paragraphDropLine);
+        paragraphDropLine = next;
+        if (!next.IsEmpty) Invalidate(next);
+    }
+
+    private void PaintParagraphDropLine(IntPtr dc)
+    {
+        if (paragraphDropLine.IsEmpty) return;
+        using var graphics = Graphics.FromHdc(dc);
+        using var ink = new SolidBrush(DraftPalette.Current.LocalSignal);
+        graphics.FillRectangle(ink, paragraphDropLine);
+    }
+
+    internal void SetCheckedParagraphs(TrialParagraphVisual[] paragraphs, IReadOnlySet<long> selected)
+    {
+        if (IsDisposed || Disposing || (selected.Count == 0 && checkedParagraphs.Length == 0)) return;
+        var ranges = selected.Count == 0 ? Array.Empty<(int Start, int End)>() :
+            paragraphs.Where(p => selected.Contains(p.Id) && p.SourceRange.End > p.SourceRange.Start)
+                .Select(p => p.SourceRange).ToArray();
+        if (checkedParagraphs.AsSpan().SequenceEqual(ranges)) return;
+        checkedParagraphs = ranges;
+        motionViewport = null;
+        Invalidate();
+    }
 
     internal void SetParagraphHover((int Start, int End) range)
     {
@@ -995,15 +1304,19 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     private Rectangle ParagraphHoverBounds()
     {
-        var (start, end) = paragraphHover;
-        if (start < 0 || end <= start || end > lastDocument.Length) return Rectangle.Empty;
-        int height = ClientSize.Height, width = NativeTextClientWidth - previewMargin;
-        if (width <= 0 || height <= 0) return Rectangle.Empty;
+        int width = NativeTextClientWidth - previewMargin, height = ClientSize.Height;
+        if (paragraphHover.End <= 0 || width <= 0 || height <= 0) return Rectangle.Empty;
+        return ParagraphWashBounds(paragraphHover, width, height, GetCharIndexFromPosition(Point.Empty),
+            GetCharIndexFromPosition(new Point(width - 1, height - 1)));
+    }
 
-        // Use the source range, not the copy button, which can be pinned on screen.
-        int first = GetCharIndexFromPosition(Point.Empty);
-        int last = GetCharIndexFromPosition(new Point(width - 1, height - 1));
-        if (end <= first || start > last) return Rectangle.Empty;
+    private Rectangle ParagraphWashBounds((int Start, int End) range, int width, int height, int first, int last)
+    {
+        var (start, end) = range;
+        if (start < 0 || end <= start || end > lastDocument.Length || end <= first || start > last)
+            return Rectangle.Empty;
+        // The copy tool can be pinned to the visible portion of a long paragraph.
+        // Use the source boundaries, including any wrapped lines, for the wash.
         int radius = CodePixels(6);
         int top = start < first ? -radius : GetPositionFromSourceIndex(start).Y;
         int bottom = end - 1 > last ? height + radius : AfterBlockLine(end);
@@ -1011,18 +1324,41 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         return Rectangle.FromLTRB(inset, top, width - inset, bottom);
     }
 
-    private void PaintParagraphHover(IntPtr dc, Rectangle dirty)
+    private void PaintParagraphWashes(IntPtr dc, Rectangle dirty)
     {
-        Rectangle bounds = ParagraphHoverBounds();
-        Rectangle visible = Rectangle.Intersect(bounds, dirty);
-        if (visible.Width <= 0 || visible.Height <= 0) return;
+        int width = NativeTextClientWidth - previewMargin, height = ClientSize.Height;
+        if (width <= 0 || height <= 0) return;
+        int first = GetCharIndexFromPosition(Point.Empty);
+        int last = GetCharIndexFromPosition(new Point(width - 1, height - 1));
+        int low = 0, high = checkedParagraphs.Length;
+        while (low < high)
+        {
+            int mid = low + (high - low) / 2;
+            if (checkedParagraphs[mid].End <= first) low = mid + 1;
+            else high = mid;
+        }
         using var graphics = Graphics.FromHdc(dc);
-        using var wash = new SolidBrush(Hover);
-        PaintPaperSurface(graphics, bounds, visible, wash, CodePixels(6));
+        using var wash = new SolidBrush(CheckedParagraphPaper);
+        for (int i = low; i < checkedParagraphs.Length && checkedParagraphs[i].Start <= last; i++)
+            if (checkedParagraphs[i] != paragraphHover) PaintRange(checkedParagraphs[i]);
+        if (paragraphHover.End > 0)
+        {
+            wash.Color = ParagraphHoverPaper;
+            PaintRange(paragraphHover);
+        }
+
+        void PaintRange((int Start, int End) range)
+        {
+            Rectangle bounds = ParagraphWashBounds(range, width, height, first, last);
+            Rectangle visible = Rectangle.Intersect(bounds, dirty);
+            if (visible.Width > 0 && visible.Height > 0)
+                PaintPaperSurface(graphics, bounds, visible, wash, CodePixels(6));
+        }
     }
 
     protected override void WndProc(ref Message message)
     {
+        const int SetCursorMessage = 0x0020, ClientHit = 1;
         const int ContextMenuMessage = 0x007B;
         const int PaintMessage = 0x000F;
         const int PrintClientMessage = 0x0318;
@@ -1040,6 +1376,17 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         if (message.Msg == 0x0201 && !Focused && ActivateWithoutMovingCaret?.Invoke() == true)
         {
             Focus();
+            return;
+        }
+        // RichEdit sets its line-selection arrow over the left margin and
+        // indents, then WinForms replaces it with the I-beam in the same
+        // WM_SETCURSOR. Resolve the client cursor once, before either write.
+        if (message.Msg == SetCursorMessage && message.WParam == message.HWnd &&
+            (message.LParam.ToInt64() & 0xffff) == ClientHit)
+        {
+            Cursor.Current = mayHaveLinks && ModifierKeys is Keys.None or Keys.Control &&
+                LinkAt(PointToClient(Cursor.Position)) != null ? Cursors.Hand : Cursor;
+            message.Result = new IntPtr(1);
             return;
         }
         if ((mayHaveLinks || pressedLink != null) && HandleLinkMouse(ref message)) return;
@@ -1063,8 +1410,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         if (message.Msg == PaintMessage && !WritingWheelActive) motionViewport = null;
         // A selection drag invalidates one cell at a time. Do not expose the
         // native monochrome glyph between painting its selection and color layer.
-        if ((zoomPreview || WritingWheelActive || hasEmoji || HasBlockPreview || paragraphHover.End > 0) &&
-            !formatting && ClientSize.Width > 0 && ClientSize.Height > 0)
+        if ((editFramePending || zoomPreview || WritingWheelActive || hasEmoji || HasBlockPreview || HasParagraphWashes) &&
+            (!formatting || editFramePending) && ClientSize.Width > 0 && ClientSize.Height > 0)
         {
             if (message.Msg == 0x0014) // The buffered frame includes its own background.
             {
@@ -1073,9 +1420,18 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             }
             if (message.Msg == PaintMessage && message.WParam == IntPtr.Zero)
             {
+                // A synchronous paint while RichEdit is styling the line must
+                // leave the last frame intact. WithFormattingPaused invalidates
+                // the completed view after restoring the user's selection.
+                if (formatting)
+                {
+                    BeginPaint(Handle, out var deferred);
+                    EndPaint(Handle, ref deferred);
+                    return;
+                }
                 paintingMotionFrame = true;
                 try { PaintMotionFrame(); }
-                finally { paintingMotionFrame = false; }
+                finally { paintingMotionFrame = false; editFramePending = false; }
                 return;
             }
         }
@@ -1144,8 +1500,10 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                 PaintListMarkers?.Invoke(this, message.WParam, dirty);
             if (paint && message.Msg == PrintClientMessage && HasBlockPreview && message.WParam != IntPtr.Zero)
                 PaintMarkdownBlocks(message.WParam, dirty);
-            if (paint && message.Msg == PrintClientMessage && paragraphHover.End > 0 && message.WParam != IntPtr.Zero)
-                PaintParagraphHover(message.WParam, dirty);
+            if (paint && message.Msg == PrintClientMessage && HasParagraphWashes && message.WParam != IntPtr.Zero)
+                PaintParagraphWashes(message.WParam, dirty);
+            if (paint && message.Msg == PrintClientMessage && !paintingMotionFrame && message.WParam != IntPtr.Zero)
+                PaintParagraphDropLine(message.WParam);
         }
         finally
         {
@@ -1219,9 +1577,10 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                 DrawWritingFrame(motionFrame.Graphics);
                 // A completed idle frame already contains the entire document
                 // viewport, even if Windows requested a smaller update region.
-                if ((hasEmoji || HasBlockPreview) && !zoomPreview) motionViewport = GetViewport();
+                if ((hasEmoji || HasBlockPreview || HasParagraphWashes) && !zoomPreview) motionViewport = GetViewport();
             }
             PresentMotionFrame(target);
+            PaintParagraphDropLine(target);
         }
         finally
         {
@@ -1471,6 +1830,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         var previousTables = tables;
         if (document != previous)
         {
+            inlineLineStart = -1;
             codeBlocks = DraftCodeBlock.Parse(document);
             mathSpans = DraftMath.Parse(document, codeBlocks);
             tables = DraftTable.Parse(document, codeBlocks, mathSpans);
@@ -1482,7 +1842,6 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         }
         int start = SelectionStart;
         int length = SelectionLength;
-        bool backward = length > 0 && HasBackwardSelection();
         int nextBlankLine = EditableBlankLine(document, start, length);
         if (editableBlankLine >= 0 && nextBlankLine != editableBlankLine) localEdit = false;
         editableBlankLine = nextBlankLine;
@@ -1508,35 +1867,23 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                     affected.start = Math.Min(affected.start, codeBlocks[index].Start);
                     affected.end = Math.Max(affected.end, codeBlocks[index].End);
                 }
+                if (affected.end < document.Length &&
+                    (HasListMarkers || document.AsSpan(affected.start, affected.end - affected.start).Contains('[')) &&
+                    TaskBoundaryChanged(document, previous, changeStart, previousEnd))
+                {
+                    while (affected.end + 1 < document.Length && document[affected.end] == '\n')
+                    {
+                        int next = affected.end + 1;
+                        int stop = LineEnd(document, next);
+                        if (IsLiteralPosition(next) || !CanContinueTask(document, next, stop)) break;
+                        affected.end = stop;
+                    }
+                }
             }
         }
         int affectedLength = affected.end - affected.start;
-        bool modified = Modified;
-        Point viewport = GetViewport();
-        bool pauseRedraw = false;
-        motionViewport = null;
-        writingLabelPositions.Clear();
-        paragraphCenterOffsets.Clear();
-        formatting = true;
-        IntPtr textDocument = IntPtr.Zero;
-        UndoCommand undo = null;
-        FreezeCommand unfreeze = null;
-        try
+        WithFormattingPaused(start, length, () =>
         {
-            textDocument = OpenTextDocument();
-            if (textDocument != IntPtr.Zero)
-            {
-                undo = TextDocumentMethod<UndoCommand>(textDocument, TextDocumentUndoSlot);
-                if (undo(textDocument, SuspendUndo, out _) < 0) undo = null;
-                var freeze = TextDocumentMethod<FreezeCommand>(textDocument, TextDocumentFreezeSlot);
-                if (freeze(textDocument, out int count) == 0 && count > 0)
-                    unfreeze = TextDocumentMethod<FreezeCommand>(textDocument, TextDocumentUnfreezeSlot);
-            }
-            if (unfreeze == null && Visible)
-            {
-                pauseRedraw = true;
-                SendMessage(Handle, SetRedraw, IntPtr.Zero, IntPtr.Zero);
-            }
             if (applyTheme) SetThemeColors();
             if (localEdit) Select(affected.start, affectedLength);
             SetFormat(localEdit ? FormatSelection : FormatAll, AllStyleMasks | FaceMask, AutomaticBackground,
@@ -1559,10 +1906,10 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             FormatEmoji(document, affected.start, affected.end, localEdit);
             foreach (var range in pendingReviews)
                 PaintReviewRange(range.Start, range.Length, range.Local ? DraftPalette.Current.LocalReviewPaper : DraftPalette.Current.CloudPaper);
-            foreach (var range in localReviewHighlights)
-                PaintReviewRange(range.Start, range.Length, DraftPalette.Current.LocalReviewSelected);
             foreach (var range in reviewHighlights)
-                PaintReviewRange(range.Start, range.Length, DraftPalette.Current.CloudSelected);
+                PaintReviewRange(range.Start, range.Length, DraftPalette.Current.ReviewBackground(range.Kind));
+            exposedInline = EditableDelimiters(start, length);
+            RevealInlineDelimiters();
 
             void PaintReviewRange(int offset, int count, Color background)
             {
@@ -1572,6 +1919,39 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                 Select(highlightStart, highlightLength);
                 SetFormat(FormatSelection, AutomaticBackground, 0, background: background);
             }
+        });
+    }
+
+    private void WithFormattingPaused(int start, int length, Action paint)
+    {
+        bool backward = length > 0 && HasBackwardSelection();
+        bool modified = Modified;
+        Point viewport = GetViewport();
+        bool pauseRedraw = false;
+        motionViewport = null;
+        writingLabelPositions.Clear();
+        paragraphCenterOffsets.Clear();
+        formatting = true;
+        IntPtr textDocument = IntPtr.Zero;
+        UndoCommand undo = null;
+        FreezeCommand unfreeze = null;
+        try
+        {
+            textDocument = OpenTextDocument();
+            if (textDocument != IntPtr.Zero)
+            {
+                undo = TextDocumentMethod<UndoCommand>(textDocument, TextDocumentUndoSlot);
+                if (undo(textDocument, SuspendUndo, out _) < 0) undo = null;
+                var freeze = TextDocumentMethod<FreezeCommand>(textDocument, TextDocumentFreezeSlot);
+                if (freeze(textDocument, out int count) == 0 && count > 0)
+                    unfreeze = TextDocumentMethod<FreezeCommand>(textDocument, TextDocumentUnfreezeSlot);
+            }
+            if (unfreeze == null && Visible && !holdingEditView)
+            {
+                pauseRedraw = true;
+                SendMessage(Handle, SetRedraw, IntPtr.Zero, IntPtr.Zero);
+            }
+            paint();
         }
         finally
         {
@@ -1610,17 +1990,48 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     private void SpaceParagraphs(string document, int start, int end)
     {
         const int gapTwips = 155;
-        int runEnd = start, spacing = gapTwips;
+        // Editing a prefix can change the shared indent of the blank lines on
+        // either side. Only include adjacent separators, not their text runs.
+        if (IsRendered)
+        {
+            while (start > 0)
+            {
+                int previous = LineStart(document, start - 1);
+                if (!IsSeparator(previous, start - 1)) break;
+                start = previous;
+            }
+            while (end < document.Length && document[end] == '\n')
+            {
+                int next = document.IndexOf('\n', end + 1);
+                if (!IsSeparator(end + 1, next)) break;
+                end = next;
+            }
+        }
+        Match task = IsRendered && start > 0 && HasListMarkers ? TaskItemAt(start - 1) : null;
+        int runEnd = start, spacing = gapTwips, gapIndent = 0;
         for (int offset = start; offset <= end;)
         {
             int stop = document.IndexOf('\n', offset);
             DraftCodeBlock? code = IsRendered ? CodeBlockAt(offset) : null;
             DraftTable table = IsRendered ? TableAt(offset) : null;
             bool literal = code != null || table != null || InMath(offset);
-            bool quote = IsRendered && !literal && QuotePrefixLength(document.AsSpan(offset)) > 0;
+            bool quote = IsRendered && !literal && QuotePrefixAt(document, offset) > 0;
             hasQuotes |= quote;
             bool separator = IsRendered && !literal && offset != editableBlankLine && stop >= 0 &&
                 document.AsSpan(offset, stop - offset).IsWhiteSpace();
+            bool continuation = false;
+            if (IsRendered)
+            {
+                int lineEnd = stop < 0 ? document.Length : stop;
+                continuation = task != null && !literal && !separator && CanContinueTask(document, offset, lineEnd, true);
+                if (!continuation)
+                    task = !literal && !separator ? TaskMarker(document, offset, lineEnd) : null;
+                else if (task.Groups["state"].Value != " " && lineEnd > offset)
+                {
+                    Select(offset, lineEnd - offset);
+                    SetFormat(FormatSelection, AutomaticColor, 0, foreground: SecondaryInk);
+                }
+            }
             if (separator && offset >= runEnd)
             {
                 // A run of Markdown separators represents one paragraph gap.
@@ -1635,6 +2046,10 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                     runEnd = next + 1;
                 }
                 spacing = Math.Max(1, (gapTwips + count / 2) / count);
+                // The native selection paints the separator at its own text origin.
+                // Keep it inside both neighbours, even when their list widths differ.
+                int above = offset > 0 ? ParagraphBodyIndent(document, LineStart(document, offset - 1)) : 0;
+                gapIndent = above == 0 ? 0 : Math.Min(above, ParagraphBodyIndent(document, runEnd));
             }
             bool opening = code is { } block && offset == block.Start;
             bool closing = code is { IsClosed: true } closed && offset == closed.BodyEnd;
@@ -1649,7 +2064,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                 LineSpacingRule = (byte)(separator || opening || closing ? 4 : 5),
                 LineSpacing = opening || closing ? fenceHeight : separator ? spacing :
                     table != null && offset > table.SeparatorEnd ? 32 : 20,
-                StartIndent = code != null ? CodeInsetTwips : quote ? TextHeight : 0,
+                StartIndent = separator ? gapIndent : code != null ? CodeInsetTwips : quote ? TextHeight :
+                    continuation ? ListIndentTwips : 0,
                 RightIndent = code != null ? CodeInsetTwips : 0
             };
             SendMessage(Handle, SetParagraphFormat, IntPtr.Zero, ref paragraph);
@@ -1711,6 +2127,14 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         while (nextBreak >= 0 && nextBreak + 1 < current.Length &&
             (current[nextBreak + 1] == ' ' || (affectsGap && IsTerminatedBlankLine(current, nextBreak + 1))))
             nextBreak = current.IndexOf('\n', nextBreak + 1);
+        // A lone '>' depends on the quote markers on both neighboring lines.
+        if (first > 1 && current[first - 2] == '>')
+        {
+            int prior = LineStart(current, first - 1);
+            if (BareMarker(current.AsSpan(prior))) first = prior;
+        }
+        if (nextBreak >= 0 && BareMarker(current.AsSpan(nextBreak + 1)))
+            nextBreak = current.IndexOf('\n', nextBreak + 1);
         return (first, nextBreak < 0 ? current.Length : nextBreak);
     }
 
@@ -1732,23 +2156,59 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         }
     }
 
+    private const int ListIndentTwips = 555;
+
+    // Give the bullet and the following wrapped lines the same text origin.
+    private int BulletIndentTwips => TextHeight * 3 / 4;
+
+    private int ParagraphBodyIndent(string document, int start)
+    {
+        if (start < 0 || start >= document.Length || IsLiteralPosition(start)) return 0;
+        int end = LineEnd(document, start);
+        ReadOnlySpan<char> line = document.AsSpan(start, end - start);
+        if (line.IsWhiteSpace()) return 0;
+        if (QuotePrefixAt(document, start) > 0) return TextHeight;
+        if (line[0] is '-' or '+' or '*' or ' ')
+        {
+            if (TaskPrefix.IsMatch(line)) return ListIndentTwips;
+            if (Bullet.IsMatch(line) && !IsRule(line)) return BulletIndentTwips;
+        }
+        if (start > 0 && TaskItemAt(start) != null) return ListIndentTwips;
+        if (line[0] != ' ' && !char.IsAsciiDigit(line[0])) return 0;
+        return OrderedItemAt(document, start).Item is Match item ? OrderedIndentTwips(document, item) : 0;
+    }
+
+    private int OrderedIndentTwips(string document, Match item) => ListIndentTwips +
+        125 * Math.Max(0, OrderedNumber(document, item).ToString(CultureInfo.InvariantCulture).Length - 3);
+
+    private void IndentListBody(int offset, int indent, bool bullet = false)
+    {
+        Select(offset, 0);
+        var paragraph = new ParagraphFormat
+        {
+            StructSize = 188, Mask = 0x00000001 | 0x00000004 | 0x00000020,
+            Numbering = (ushort)(bullet ? 1 : 0),
+            StartIndent = bullet ? 0 : indent,
+            HangingIndent = bullet ? indent : 0
+        };
+        SendMessage(Handle, SetParagraphFormat, IntPtr.Zero, ref paragraph);
+    }
+
     private void FormatMarkdownLine(string document, int end, int offset, int caret, bool endsWithNewline)
     {
         if (TableAt(offset) != null) return;
+        // A whitespace-only separator can also match an ordered continuation.
+        // Leave its spacing and indent to SpaceParagraphs.
+        if (endsWithNewline && offset != editableBlankLine && document.AsSpan(offset, end - offset).IsWhiteSpace()) return;
         string line = MaskMath(document[offset..end], offset);
         if (IsRule(line))
         {
             hasRules = true;
             return;
         }
-        Match heading = GetHeadingPrefix(line);
-        Match task = TaskPrefix.Match(line);
-        Match bullet = Bullet.Match(line);
-        int quote = QuotePrefixLength(line);
-        int prefix = 0;
+        var (heading, task, bullet, quote, ordered, prefix) = LineMarkup(document, offset, line);
         if (heading.Success)
         {
-            prefix = heading.Length;
             Select(offset + prefix, line.Length - prefix);
             int height = (int)Math.Round(TextHeight * HeadingScale[heading.Groups["level"].Length - 1]);
             SetFormat(FormatSelection, SizeMask | Bold, Bold, height);
@@ -1756,35 +2216,30 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         else if (task.Success)
         {
             HasListMarkers = true;
-            prefix = task.Length;
+            IndentListBody(offset, ListIndentTwips);
+            if (task.Groups["state"].Value != " " && line.Length > prefix)
+            {
+                Select(offset + prefix, line.Length - prefix);
+                SetFormat(FormatSelection, AutomaticColor, 0, foreground: SecondaryInk);
+            }
         }
         else if (bullet.Success)
         {
-            prefix = bullet.Length;
-            Select(offset, line.Length);
-            SelectionBullet = true;
+            IndentListBody(offset, BulletIndentTwips, bullet: true);
             hasBullets = true;
         }
         else if (quote > 0)
         {
-            prefix = quote;
             if (line.Length > prefix)
             {
                 Select(offset + prefix, line.Length - prefix);
                 SetFormat(FormatSelection, AutomaticColor, 0, foreground: DraftPalette.Current.QuoteInk);
             }
         }
-        else if (OrderedItemAt(document, offset) is { Item: not null } ordered)
+        else if (ordered != null)
         {
             HasListMarkers = true;
-            prefix = ordered.BodyStart - offset;
-            Select(offset, 0);
-            var paragraph = new ParagraphFormat
-            {
-                StructSize = 188, Mask = 0x00000001 | 0x00000004,
-                StartIndent = 555 + 125 * Math.Max(0, OrderedNumber(document, ordered.Item).ToString(CultureInfo.InvariantCulture).Length - 3)
-            };
-            SendMessage(Handle, SetParagraphFormat, IntPtr.Zero, ref paragraph);
+            IndentListBody(offset, OrderedIndentTwips(document, ordered));
         }
         // Keep the insertion point out of a hidden run. Typing '>' before
         // an existing space must not hide the space on the other side of it.

@@ -7,7 +7,7 @@ public sealed partial class TypingWindow
 {
     private enum DraftSettingsButtonStyle { Subtle, Outline, Primary, Navigation }
 
-    private class DraftSettingsButton : Button
+    private class DraftSettingsButton : DraftPopupButton
     {
         private bool hovered;
         private bool spacePressed;

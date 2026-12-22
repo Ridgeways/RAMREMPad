@@ -6,7 +6,7 @@ using System.Windows.Forms;
 
 public sealed partial class TypingWindow
 {
-    private enum DraftMessageKind { Notice, ConfirmOverwrite, SaveChanges, Update, Install, Progress, Proofread }
+    private enum DraftMessageKind { Notice, ConfirmOverwrite, SaveChanges, Update, Progress, Proofread }
 
     private sealed class DraftMessageForm : Form
     {
@@ -334,7 +334,6 @@ public sealed partial class TypingWindow
         {
             DraftMessageKind.Notice => new[] { ("确定", DialogResult.OK) },
             DraftMessageKind.Update => new[] { ("更新并重启", DialogResult.Yes), ("稍后", DialogResult.Cancel) },
-            DraftMessageKind.Install => new[] { ("安装公开版", DialogResult.Yes), ("稍后", DialogResult.Cancel) },
             DraftMessageKind.Progress => new[] { ("取消", DialogResult.Cancel) },
             DraftMessageKind.Proofread => new[] { ("开始校对", DialogResult.Yes), ("取消", DialogResult.Cancel) },
             DraftMessageKind.ConfirmOverwrite => new[] { ("仍要保存", DialogResult.Yes), ("取消", DialogResult.No) },
@@ -405,7 +404,7 @@ public sealed partial class TypingWindow
             Bounds = new Rectangle(margin, bodyTop, contentWidth, visibleHeight)
         });
 
-        int buttonWidth = Math.Min(Px(kind is DraftMessageKind.Update or DraftMessageKind.Install ? 104 : 82),
+        int buttonWidth = Math.Min(Px(kind == DraftMessageKind.Update ? 104 : 82),
             (contentWidth - gap * (actions.Length - 1)) / actions.Length);
         for (int i = 0; i < actions.Length; i++)
         {

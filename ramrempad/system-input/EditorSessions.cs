@@ -13,24 +13,24 @@ internal enum EngineOp
     Attach, Open, Close, Snapshot, Reset, Scheme, Clear, Key, Select, Delete, Option, SetOption,
     Triggers, Delimit, InlineSlot, Shape, WordMask, Spans, Preview, Terms, Mixed, Reverse, Pinyin,
     Learn, Respect, Forget, Review, Confirmed, Schemas, Replay,
-    StartInput, StopInput, Reload, Model, FinishUpdate, Smoke
+    StartInput, StopInput, Reload, Model, FinishUpdate, Smoke, ResolveReview, UserCommits, PinInline, RestoreSpelling
 }
 
 internal sealed record EngineRequest(EngineOp Op, int Id = 0, string Text = null, string Keys = null,
     string Scheme = null, int Index = 0, int Flags = 0, string[] Syllables = null, string[] Before = null,
     string[] After = null, long Deadline = 0, byte[] Shape = null, (int, string)[] Queries = null,
-    InputModel Model = null);
+    InputModel Model = null, long Ticket = 0);
 
 internal sealed record EngineReply(bool Success = true, string Text = null, int Index = 0,
     string[] Values = null, (int, string)[] Terms = null, (int, int)[] Spans = null,
     RimeLab.ReplayResult Replay = null, string Error = null, EngineView View = null,
-    (string Scheme, string Keys, string Text)[] Preferences = null);
+    (string Scheme, string Keys, string Text)[] Preferences = null, RimeLab.ReviewWord[] ReviewWords = null);
 
 // Return a coherent snapshot with each editing operation. Reading the preedit,
 // candidate page, input, highlight or options while rendering needs no IPC.
 internal sealed record EngineView(string Scheme, string Input, string Preedit, string Selected,
     string[] Candidates, int Highlight, bool AtEnd, string Commit, int Options,
-    int ShapeCount, bool Restart)
+    int ShapeCount, bool Restart, int PreeditCaret = -1)
 {
     internal static readonly string[] Names =
     {
@@ -42,9 +42,9 @@ internal sealed record EngineView(string Scheme, string Input, string Preedit, s
     {
         int flags = 0;
         for (int i = 0; i < Names.Length; i++) if (lab.GetOption(Names[i])) flags |= 1 << i;
-        string preedit = lab.Preedit(out string selected);
+        string preedit = lab.Preedit(out string selected, out int caret);
         return new(lab.CurrentInputScheme, lab.Input(), preedit, selected, lab.Candidates(), lab.HighlightedIndex(),
-            lab.CaretAtEnd(), lab.TakeCommit(), flags, lab.ShapeTableCount, lab.ShapeTableRestartRequired);
+            lab.CaretAtEnd(), lab.TakeCommit(), flags, lab.ShapeTableCount, lab.ShapeTableRestartRequired, caret);
     }
 }
 
@@ -99,9 +99,11 @@ internal sealed class EditorSessions(RimeLab engine) : IDisposable
             case EngineOp.Reset: lab.ResetSession(); break;
             case EngineOp.Scheme: success = lab.SelectInputScheme(r.Scheme); break;
             case EngineOp.Clear: lab.Clear(); break;
+            case EngineOp.RestoreSpelling: success = lab.RestoreSpelling(r.Keys); break;
             case EngineOp.Key: success = lab.PressKey(r.Index, r.Flags); break;
             case EngineOp.Select: success = lab.SelectCandidate(r.Index); break;
             case EngineOp.Delete: success = lab.TryDeleteUserCandidate(r.Index, r.Text); break;
+            case EngineOp.UserCommits: return new(Index: lab.UserCommitCount(r.Index));
             case EngineOp.Option: return new(lab.GetOption(r.Text));
             case EngineOp.SetOption: lab.SetOption(r.Text, r.Flags != 0); break;
             case EngineOp.Triggers:
@@ -109,7 +111,11 @@ internal sealed class EditorSessions(RimeLab engine) : IDisposable
                     r.Syllables[0], r.Syllables[1], r.Syllables[2]);
                 break;
             case EngineOp.Delimit: return new(Text: lab.DelimitInlineShapes(r.Keys, r.Index));
-            case EngineOp.InlineSlot: return new(Index: lab.CurrentInlineShapeSlot(r.Keys));
+            case EngineOp.InlineSlot:
+                var inline = lab.InlineShapes(r.Keys);
+                return new(Index: inline.Slot, Text: inline.Fixed, Values: inline.Fixed == null ? null :
+                    new[] { inline.ModelKeys, inline.RawLeft, inline.RawRight });
+            case EngineOp.PinInline: success = lab.PinInlineCandidate(r.Index, r.Flags != 0); break;
             case EngineOp.Shape: lab.SaveShapeTable(r.Shape); break;
             case EngineOp.WordMask: return new(Text: lab.LearnedWordMask(r.Text, r.Keys, r.Scheme));
             case EngineOp.Spans: return new(Spans: lab.LearnedPhraseSpans());
@@ -124,7 +130,12 @@ internal sealed class EditorSessions(RimeLab engine) : IDisposable
                 if (owners.Remove(r.Index, out var owner)) lab.ForgetReviewPreference(owner);
                 break;
             case EngineOp.Review:
-                lab.LearnReviewRun(Owner(r.Index), r.Scheme, r.Syllables, r.Before, r.After, r.Deadline, r.Flags != 0);
+                var reviewed = lab.LearnReviewRun(Owner(r.Index), r.Scheme, r.Syllables, r.Before, r.After,
+                    r.Deadline, (r.Flags & 1) != 0, (r.Flags & 2) != 0);
+                return new(View: EngineView.Read(lab), ReviewWords: reviewed);
+            case EngineOp.ResolveReview:
+                if (owners.TryGetValue(r.Index, out var source))
+                    lab.ResolveReviewWord(source, r.Ticket, r.Flags != 0);
                 break;
             case EngineOp.Confirmed: return new(Index: lab.ConfirmedKeyCount());
             case EngineOp.Schemas: return new(Values: lab.Schemas());
@@ -136,6 +147,7 @@ internal sealed class EditorSessions(RimeLab engine) : IDisposable
 
     public void Dispose()
     {
+        engine.DiscardPendingReviews(owners);
         foreach (var lab in sessions.Values) lab.Dispose();
         sessions.Clear();
         owners.Clear();
@@ -144,6 +156,14 @@ internal sealed class EditorSessions(RimeLab engine) : IDisposable
 
 public partial class RimeLab
 {
+    // An editor that disconnects unexpectedly cannot confirm its pending words.
+    internal void DiscardPendingReviews(Dictionary<int, object> owners)
+    {
+        foreach (var (key, word) in root.reviewPreferences.ToArray())
+            if (word.Deferred != null && word.Owner.TryGetTarget(out var owner) && owners.ContainsValue(owner))
+                DropDeferredWord(key, word);
+    }
+
     internal (string Scheme, string Keys, string Text)[] ChangedPreferences(
         (string Scheme, string Keys, string Text)[] previous)
     {
@@ -165,7 +185,10 @@ public partial class RimeLab
     {
         var live = new HashSet<object>();
         foreach (var word in root.reviewPreferences.Values)
+        {
             if (word.Owner.TryGetTarget(out var owner)) live.Add(owner);
+            if (word.Deferred?.Previous is { } previous && previous.Owner.TryGetTarget(out var prior)) live.Add(prior);
+        }
         foreach (var pair in owners.ToArray())
             if (!live.Contains(pair.Value)) owners.Remove(pair.Key);
     }
@@ -236,6 +259,7 @@ public partial class RimeLab
         public override ReplayResult Replay(string keys, int candidateLimit) => Call(new(EngineOp.Replay, Keys: keys, Index: candidateLimit)).Replay;
         public override string[] Schemas() => Call(new(EngineOp.Schemas)).Values;
         public override void Clear() { pending = ""; Call(new(EngineOp.Clear)); }
+        internal override bool RestoreSpelling(string keys) => Call(new(EngineOp.RestoreSpelling, Keys: keys)).Success;
         public override bool PressKey(int key, int modifiers = 0) => Call(new(EngineOp.Key, Index: key, Flags: modifiers)).Success;
         public override bool SelectCandidate(int index) => Call(new(EngineOp.Select, Index: index)).Success;
         internal override bool TryDeleteUserCandidate(int index, string expectedText) =>
@@ -260,7 +284,15 @@ public partial class RimeLab
         }
         internal override string DelimitInlineShapes(string keys, int offset = 0) => !UsesInlineAuxiliary(keys, CurrentInputScheme)
             ? keys : Call(new(EngineOp.Delimit, Keys: keys, Index: offset)).Text;
-        internal override int CurrentInlineShapeSlot(string keys) => Call(new(EngineOp.InlineSlot, Keys: keys)).Index;
+        internal override InlineState InlineShapes(string keys)
+        {
+            var reply = Call(new(EngineOp.InlineSlot, Keys: keys));
+            return new(reply.Index, reply.Text, reply.Values?[0],
+                reply.Values is { Length: >= 3 } ? reply.Values[1] : null,
+                reply.Values is { Length: >= 3 } ? reply.Values[2] : null);
+        }
+        internal override bool PinInlineCandidate(int index, bool onlyIfUnique = false) =>
+            Call(new(EngineOp.PinInline, Index: index, Flags: onlyIfUnique ? 1 : 0)).Success;
         internal override void SaveShapeTable(byte[] data) => Call(new(EngineOp.Shape, Shape: data));
         public override string Input() => view.Input;
         internal override string LearnedWordMask(string text, string replayKeys = null, string scheme = null) =>
@@ -279,6 +311,7 @@ public partial class RimeLab
         internal override void LearnModelWords(string baseline, string accepted, string[] syllableKeys) =>
             Call(new(EngineOp.Learn, Text: baseline, Keys: accepted, Syllables: syllableKeys));
         internal override bool HasReviewPreferredWords => link.Preferences.Count != 0;
+        internal override int UserCommitCount(int index) => Call(new(EngineOp.UserCommits, Index: index)).Index;
         internal override string ReviewPreferredWord(string keys, string scheme) =>
             link.Preferences.GetValueOrDefault((scheme, ReviewSpelling(keys, scheme)));
         internal override void RespectExplicitWord(string keys, string text)
@@ -293,17 +326,27 @@ public partial class RimeLab
                 link.Owners.Remove(owner);
             }
         }
-        internal override void LearnReviewRun(object owner, string scheme, string[] keys, string[] before,
-            string[] after, long deadline, bool selectedWord = false)
+        internal override ReviewWord[] LearnReviewRun(object owner, string scheme, string[] keys, string[] before,
+            string[] after, long deadline, bool selectedWord = false, bool defer = false)
         {
-            if (owner == null || Stopwatch.GetTimestamp() >= deadline) return;
+            if (owner == null || Stopwatch.GetTimestamp() >= deadline) return [];
             var token = link.Owners.GetValue(owner, _ => new(++link.LastOwner));
-            Call(new(EngineOp.Review, Index: token.Id, Scheme: scheme, Syllables: keys, Before: before,
-                After: after, Deadline: deadline, Flags: selectedWord ? 1 : 0));
+            return Call(new(EngineOp.Review, Index: token.Id, Scheme: scheme, Syllables: keys, Before: before,
+                After: after, Deadline: deadline, Flags: (selectedWord ? 1 : 0) | (defer ? 2 : 0))).ReviewWords ?? [];
+        }
+        internal override void ResolveReviewWord(object owner, long ticket, bool keep)
+        {
+            if (owner != null && link.Owners.TryGetValue(owner, out var token))
+                Call(new(EngineOp.ResolveReview, Index: token.Id, Ticket: ticket, Flags: keep ? 1 : 0));
         }
         public override bool CaretAtEnd() => view.AtEnd;
         public override int HighlightedIndex() => view.Highlight;
-        internal override string Preedit(out string selected) { selected = view.Selected; return view.Preedit; }
+        internal override string Preedit(out string selected, out int caret)
+        {
+            selected = view.Selected;
+            caret = view.PreeditCaret < 0 ? view.Preedit.Length : view.PreeditCaret;
+            return view.Preedit;
+        }
         internal override int ConfirmedKeyCount() => confirmed ??= Call(new(EngineOp.Confirmed)).Index;
         public override string TakeCommit() { string text = pending; pending = ""; return text; }
         public override string[] Candidates() => (string[])view.Candidates.Clone();
