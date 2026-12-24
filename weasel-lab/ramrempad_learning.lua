@@ -62,37 +62,39 @@ local function is_lexical_candidate(candidate, input)
     return phrase and phrase.entry.remaining_code_length == 0
 end
 
--- For a first use of a complete short word, distinguish a newly composed
--- term from a normal reordering of two existing homophones. This lookup
--- has no user dictionary and never participates in commits.
-local function new_short_word(env, input, text)
+-- Query the stock lexicon without involving the user dictionary or committing.
+-- An inconclusive scan must neither classify a term as new nor displace it.
+local function stock_words(env, input, text, alternative)
     local reader = env.stock_reader
     if not reader then
         local lookup = 'xiaohe_inline_aux_lookup'
         local config = env.engine.schema.config
         if config:get_string(lookup .. '/dictionary') ~= 'rime_mint' or
-            config:get_bool(lookup .. '/enable_user_dict') ~= false then return false end
+            config:get_bool(lookup .. '/enable_user_dict') ~= false then return nil end
         reader = Component.ScriptTranslator(env.engine, lookup, 'script_translator')
-        if not reader then return false end
+        if not reader then return nil end
         env.stock_reader = reader
     end
     input = input:gsub("^[ '`]+", ""):gsub("[ '`]+$", "")
-    if input == '' then return false end
-    local ok, novel = pcall(function()
+    if input == '' then return nil end
+    local ok, known, competing = pcall(function()
         local segment = Segment(0, #input)
         segment.tags = Set({ 'abc' })
         local translation = reader:query(input, segment)
-        if not translation then return false end
-        local scanned = 0
+        if not translation then return nil end
+        local scanned, found, other = 0, false, false
         for candidate in translation:iter() do
             if candidate._end < #input then break end
-            if candidate.text == text and is_lexical_candidate(candidate, input) then return false end
+            if (candidate.text == text or candidate.text == alternative) and is_lexical_candidate(candidate, input) then
+                if candidate.text == text then found = true else other = true end
+                if found and (not alternative or other) then return true, other end
+            end
             scanned = scanned + 1
-            if scanned >= 64 then return false end
+            if scanned >= 64 then return nil end
         end
-        return scanned > 0
+        if scanned > 0 then return found, other end
     end)
-    return ok and novel
+    if ok then return known, competing end
 end
 
 -- The current candidate excludes any prefix the user has already selected.
@@ -110,17 +112,39 @@ local function learned_word_mask(ctx, original, env)
         local mask = ctx:get_property('ramrempad_inline_word_mask') or ''
         return #mask == utf8.len(original) and mask or ''
     end
+    local alternative = ctx:get_property('ramrempad_context_choice') or ''
+    if utf8.len(alternative) ~= utf8.len(original) then alternative = nil end
+    local recent = ctx:get_property('ramrempad_recent_pins') or ''
+    local alternative_pos = 1
     local parts, position, key_start = {}, 1, genuine.start
     local function append(entry, key_length)
         local count = utf8.len(entry.text)
         local next_pos = utf8.offset(original, count + 1, position)
         if not next_pos then return false end
+        local other
+        if alternative then
+            local ending = utf8.offset(alternative, count + 1, alternative_pos)
+            if not ending then return false end
+            other = alternative:sub(alternative_pos, ending - 1)
+            alternative_pos = ending
+        end
         local protect = count >= 2 and entry.remaining_code_length == 0
-            and original:sub(position, next_pos - 1) == entry.text and
-            (entry.commit_count >= 2 or
-                entry.commit_count == 1 and count <= automatic_sentence_limit and key_length
-                and not ctx:get_option('private_mode')
-                and new_short_word(env, ctx.input:sub(key_start + 1, key_start + key_length), entry.text))
+            and original:sub(position, next_pos - 1) == entry.text and entry.commit_count >= 1
+        if protect then
+            -- A learned stock word wins in isolation. In a sentence the model may
+            -- choose another complete dictionary word covering exactly these keys.
+            local compare = other and other ~= entry.text and entry.text ~= original
+            local input = key_length and ctx.input:sub(key_start + 1, key_start + key_length)
+            local confirmed = input and recent ~= '' and recent:find(' ' .. input:gsub('[^a-z]', '') .. entry.text .. ' ', 1, true)
+            local first_use = entry.commit_count == 1 and not confirmed
+            local known, competing
+            if input and count <= automatic_sentence_limit and not ctx:get_option('private_mode')
+                and (first_use or compare) then
+                known, competing = stock_words(env, input, entry.text, compare and other or nil)
+            end
+            if first_use then protect = known == false
+            elseif known and competing then protect = false end
+        end
         parts[#parts + 1] = string.rep(protect and '1' or '0', count)
         position = next_pos
         key_start = key_start + (key_length or 0)
@@ -176,6 +200,10 @@ local function remember_choice(ctx, env)
         env.partial_choice = nil
         return
     end
+    -- Selecting a rear-filtered prefix consumes the code, keeping only the
+    -- trigger. Typing that same code again must not undo the previous choice.
+    local pos = env.rear_trigger and input:find(env.rear_trigger, 2, true)
+    if pos and boundary < pos - 1 then input = input:sub(1, pos) end
     local previous = env.partial_choice
     while previous and previous.boundary >= boundary do previous = previous.previous end
     env.partial_choice = { input = input, boundary = boundary, previous = previous }
@@ -243,6 +271,7 @@ end
 
 local function init(env)
     local context = env.engine.context
+    env.rear_trigger = env.engine.schema.config:get_string('aux_code/trigger_word')
     env.partial_selection = context.select_notifier:connect(function(ctx) remember_choice(ctx, env) end)
     env.partial_reset = context.update_notifier:connect(function(ctx)
         if env.partial_choice and not ctx:is_composing() then env.partial_choice = nil end
@@ -254,12 +283,39 @@ local function init(env)
             local pos = ctx.composition:toSegmentation():get_confirmed_position()
             ctx:set_property('ramrempad_confirmed_keys', tostring(pos))
             ctx:set_property('ramrempad_caret_pos', tostring(ctx.caret_pos))
+        elseif name == 'ramrempad_probe_coverage' then
+            -- Text length cannot tell a partial conversion from an emoji,
+            -- a full syllable or an English word. Check the consumed keys.
+            local count, highlight = ctx:get_property(name):match('^(%d+):(%d+)$')
+            local segment = ctx.composition:back()
+            if not segment or not count then return end
+            local first = segment.selected_index - tonumber(highlight)
+            local mask = {}
+            for i = 1, tonumber(count) do
+                local item = segment:get_candidate_at(first + i - 1)
+                mask[i] = item and item._end == #ctx.input and '1' or '0'
+            end
+            ctx:set_property('ramrempad_coverage', table.concat(mask))
         elseif name == 'ramrempad_pin_choice' or name == 'ramrempad_auto_pin_choice' then
+            local tone = env.last_inline_tone
             env.last_inline_tone = nil
             env.last_inline_pin = require('xiaohe_inline_aux').pin_choice(ctx, ctx:get_property(name),
-                name == 'ramrempad_auto_pin_choice')
+                name == 'ramrempad_auto_pin_choice', tone)
         elseif name == 'ramrempad_probe_review_terms' then
             ctx:set_property('ramrempad_review_terms', review_terms(ctx))
+        elseif name == 'ramrempad_probe_word_starts' then
+            -- Expose boundaries only. No other part of the sentence is learned.
+            local candidate = ctx:get_selected_candidate()
+            local genuine = candidate and candidate:get_genuine()
+            local sentence = genuine and genuine.start == 0 and genuine._end == #ctx.input and genuine:to_sentence()
+            local parts = {}
+            if sentence then
+                for i, entry in ipairs(sentence.entrys) do
+                    if entry.remaining_code_length ~= 0 then return end
+                    parts[i] = '1' .. string.rep('0', utf8.len(entry.text) - 1)
+                end
+            end
+            ctx:set_property('ramrempad_word_starts', table.concat(parts))
         elseif name == 'ramrempad_probe_learned_words' then
             ctx:set_property('ramrempad_learned_word_mask', learned_word_mask(ctx, ctx:get_property(name), env))
         elseif name == 'ramrempad_probe_candidate' or name == 'ramrempad_probe_commits' then
@@ -340,4 +396,43 @@ function shape_choices.func(input)
     end
 end
 
-return { init = init, fini = fini, filter = filter, shape_choices = shape_choices, partial_key = partial_key }
+-- Run after the normal word-wide shape filter. Keep its best match and bring
+-- the first pending syllable's glyphs onto the same page. Moving the native
+-- candidates (including their ranges) keeps selection, paging and undo intact.
+local rear_choices = { init = shape_choices.init }
+
+function rear_choices.tags_match(segment, env)
+    local ctx = env.engine.context
+    local pos = env.rear_trigger and ctx.input:find(env.rear_trigger, 2, true)
+    return pos ~= nil and ctx.caret_pos >= pos
+        and not ctx:get_option('ramrempad_no_shape_codes') and not segment:has_tag('xiaohe_inline_aux')
+end
+
+function rear_choices.func(input)
+    local first, slots, waiting = true, 3, {}
+    for candidate in input:iter() do
+        if slots == 0 then
+            yield(candidate)
+        elseif first then
+            first = false
+            if utf8.len(candidate.text) == 1 then slots = 0 end
+            yield(candidate)
+        else
+            if utf8.len(candidate.text) == 1 and candidate:get_genuine():to_phrase() then
+                yield(candidate)
+                slots = slots - 1
+            else
+                waiting[#waiting + 1] = candidate
+            end
+            -- Bound lookahead for abbreviated input with many matching phrases.
+            if slots == 0 or #waiting >= 64 then
+                for _, item in ipairs(waiting) do yield(item) end
+                slots, waiting = 0, {}
+            end
+        end
+    end
+    for _, item in ipairs(waiting) do yield(item) end
+end
+
+return { init = init, fini = fini, filter = filter, shape_choices = shape_choices,
+    rear_choices = rear_choices, partial_key = partial_key }

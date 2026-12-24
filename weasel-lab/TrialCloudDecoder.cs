@@ -23,8 +23,38 @@ internal readonly record struct TrialTermHint(
     [property: JsonPropertyName("offset")] int Offset,
     [property: JsonPropertyName("text")] string Text);
 
+internal readonly record struct TrialEnglishSpan(
+    [property: JsonPropertyName("offset")] int Offset,
+    [property: JsonPropertyName("length")] int Length);
+
 public readonly record struct TrialCloudRequest(string Text, string[] Pinyin, string Before, string After)
 {
+    internal TrialEnglishSpan[] EnglishSpans { get; init; }
+
+    internal bool PreservesEnglish(string answer)
+    {
+        if (answer == null || EnglishSpans == null) return true;
+        int next = 0;
+        foreach (var span in EnglishSpans)
+        {
+            // A legitimate spelling repair can change the number of Han
+            // characters before a literal. Keep its order and exact casing.
+            var word = Text.AsSpan(span.Offset, span.Length);
+            int match = answer.Length == Text.Length
+                ? answer.AsSpan(span.Offset, span.Length).SequenceEqual(word) ? span.Offset - next : -1
+                : answer.AsSpan(next).IndexOf(word, StringComparison.Ordinal);
+            if (match < 0) return false;
+            int offset = next + match;
+            next = offset + span.Length;
+            if (offset > 0 && char.IsAsciiLetter(answer[offset - 1]) &&
+                    (span.Offset == 0 || !char.IsAsciiLetter(Text[span.Offset - 1])) ||
+                next < answer.Length && char.IsAsciiLetter(answer[next]) &&
+                    (span.Offset + span.Length == Text.Length || !char.IsAsciiLetter(Text[span.Offset + span.Length])))
+                return false;
+        }
+        return true;
+    }
+
     internal TrialReviewKind Kind { get; init; }
     internal bool Automatic => Kind is TrialReviewKind.AutoSentence or TrialReviewKind.AutoProofread;
     internal bool Proofreading => Kind is TrialReviewKind.ManualProofread or TrialReviewKind.AutoProofread;
@@ -255,6 +285,9 @@ public sealed class TrialCloudDecoder
             TrialReviewKind.ManualSelection => ManualSelectionInstructions,
             _ => throw new ArgumentOutOfRangeException(nameof(request))
         };
+        var english_spans = request.EnglishSpans;
+        if (english_spans != null)
+            instructions += "\nenglish_spans 标明已确认的英文单词。offset 和 length 按原文从 0 起的 UTF-16 位置和长度计。保持每个词的原文、顺序和大小写，不翻译、不当作拼音重解。";
         bool explicitCache = !claudeMessages && TrialCloudReasoning.SupportsExplicitPromptCache(endpoint, model) &&
             (!string.IsNullOrEmpty(request.Before) || !string.IsNullOrEmpty(request.After));
         var context = ReviewContext(request, explicitCache);
@@ -282,6 +315,7 @@ public sealed class TrialCloudDecoder
                 usage = CloudUsage.Combine(usage, second.Usage);
             }
         }
+        if (!request.PreservesEnglish(replacement)) replacement = null;
         if (replacement != null && TrialCloudTarget.ContainsUnfilledSlots(request.Text, replacement))
             throw new InvalidOperationException("模型没有完成这句的重选。");
         if (string.Equals(replacement, request.Text, StringComparison.Ordinal)) replacement = null;
@@ -291,6 +325,7 @@ public sealed class TrialCloudDecoder
         string RetryReason(string answer)
         {
             if (answer == null || TrialDraftSession.CloudReviewBodyLength(answer) == 0) return "empty";
+            if (!request.PreservesEnglish(answer)) return "english_changed";
             if (TrialCloudTarget.ContainsUnfilledSlots(request.Text, answer)) return "unfilled";
             // Closing punctuation is never applied to the editor.
             if (answer.AsSpan(0, TrialDraftSession.CloudReviewBodyLength(answer))
@@ -303,26 +338,26 @@ public sealed class TrialCloudDecoder
             cancellationToken.ThrowIfCancellationRequested();
             var term_hints = readTerms?.Invoke() is { Length: > 0 } terms ? terms : null;
             object target = repair != null
-                ? new { text = template, pinyin, pinyin_offsets = offsets, repair }
+                ? new { text = template, pinyin, pinyin_offsets = offsets, repair, english_spans }
                 : request.Kind switch
                 {
                     TrialReviewKind.AutoProofread or TrialReviewKind.ManualProofread => new
                     {
-                        text = request.Text, pinyin, pinyin_offsets = offsets, protected_offsets = request.ProtectedOffsets
+                        text = request.Text, pinyin, pinyin_offsets = offsets, protected_offsets = request.ProtectedOffsets, english_spans
                     },
                     TrialReviewKind.AutoSentence => new
                     {
-                        text = template, pinyin, pinyin_offsets = offsets
+                        text = template, pinyin, pinyin_offsets = offsets, english_spans
                     },
                     TrialReviewKind.ManualClause => new
                     {
                         text = retry == null ? template : request.Text, pinyin, pinyin_offsets = offsets,
-                        selection_hints, term_hints, retry
+                        selection_hints, term_hints, english_spans, retry
                     },
                     TrialReviewKind.ManualSelection => new
                     {
                         text = template, rejected = request.Text, pinyin, pinyin_offsets = offsets,
-                        selection_hints, term_hints, retry
+                        selection_hints, term_hints, english_spans, retry
                     },
                     _ => throw new ArgumentOutOfRangeException(nameof(request))
                 };

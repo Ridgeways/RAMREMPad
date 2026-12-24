@@ -90,6 +90,7 @@ public sealed partial class TypingWindow
         }
         var selected = InputOptionsFor(draftInputOptions, lab.CurrentInputScheme);
         englishSeparator = selected.EnglishSegments == true ? selected.EnglishTrigger[0] : null;
+        lab.SetOption("ramrempad_mixed_english", englishSeparator.HasValue && DraftUsesXiaohe);
         lab.SetDraftInputOptions(selected.ToneKeys, selected.ShapeCodes, selected.InlineShapeCodes,
             selected.ToneTriggers, selected.RearShapeTrigger, selected.InlineShapeTrigger);
     }
@@ -324,6 +325,10 @@ public sealed partial class TypingWindow
             PressLetters("wh-q:b");
             require(lab.Input() == "wh9/qb" && lab.Candidates().FirstOrDefault() == "网" && lab.Press(' ') &&
                 lab.TakeCommit() == "网" && lab.Input().Length == 0, "自定义间接辅和声调没有写入相同的规范键序");
+            foreach (char key in "yive-q:") require(DispatchEditorCharacter(key), "自定义声调锁字按键丢失");
+            require(inlineShapes.Fixed == ".者" && lab.Input() == "yive9/q" && SendNavigation(BackSpace) &&
+                lab.Input() == "yive/q" && pickingInlineGlyph, "自定义声调键未触发唯一锁字或退格未保留形码");
+            CancelComposition();
 
             ApplyDraftInputOptions(new Dictionary<string, DraftInputOptions>
             {
@@ -332,6 +337,9 @@ public sealed partial class TypingWindow
             require(lab.AuxiliaryShapeEnabled && !lab.InlineAuxiliaryShapeEnabled, "后辅筛和间接辅不能独立开启");
             PressLetters("ve=qc.");
             require(lab.TakeCommit() == "这。" && lab.Input().Length == 0, "只启用后辅筛时自定义入口未生效");
+            PressLetters("vewhlo=qc");
+            require(lab.Candidates() is [{ Length: > 1 }, "这", ..], "自定义后辅筛未同时提供词和首字");
+            lab.Clear();
             ApplyDraftInputOptions(null);
 
             VerifyDraftSupplementBackspace(require);

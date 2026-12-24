@@ -194,7 +194,7 @@ internal static class RAMREMPadProgram
             SynchronizationContext.SetSynchronizationContext(ui);
             RimeLab OpenEngine()
             {
-                PrepareUserProfile(originalProfile, user);
+                PrepareUserProfile(originalProfile, user, portable ? null : Path.Combine(labAssets, "auxCode_filter.lua"));
                 CopyFile(toneProcessor, Path.Combine(user, "lua", "xiaohe_tone.lua"));
                 CopyFile(inlineAuxiliary, Path.Combine(user, "lua", "xiaohe_inline_aux.lua"));
                 CopyFile(phoneticProcessor, Path.Combine(user, "lua", "ramrempad_pinyin.lua"));
@@ -322,7 +322,7 @@ internal static class RAMREMPadProgram
             await system.VerifyBackgroundInput();
         }
 
-        internal TypingWindow Create(TypingWindow source = null)
+        internal TypingWindow Create(TypingWindow source = null, Point? drop = null)
         {
             if (!smoke && editors.Count == 0) DraftMarkdownAssociation.MigrateLegacyName();
             var session = engine.CreateSession();
@@ -337,10 +337,10 @@ internal static class RAMREMPadProgram
                     window.Enabled = false;
                     window.Opacity = 0;
                 }
-                window.AttachDraftWindows(editors, parent => Create(parent));
+                window.AttachDraftWindows(editors, Create);
                 window.InitializeDraftPersistence(profile, confirmClose: !smoke, restoreDrafts: source == null);
                 window.UseOptionalDraftModel();
-                if (source != null) window.PlaceNewDraftWindow(source);
+                if (source != null) window.PlaceNewDraftWindow(source, drop);
                 window.Activated += (_, _) =>
                 {
                     active = window;
@@ -358,7 +358,6 @@ internal static class RAMREMPadProgram
                     if (!smoke && editors.Count == 0 && window.ClosingForUpdate) link.PrepareUpdate();
                     if (editors.Count == 0) ExitThread();
                 };
-                window.Disposed += (_, _) => session.Dispose();
                 editors.Add(window);
                 active = window;
                 window.Show();
@@ -439,9 +438,11 @@ internal static class RAMREMPadProgram
         }
     }
 
-    private static void PrepareUserProfile(string from, string to)
+    private static void PrepareUserProfile(string from, string to, string rearFilter)
     {
-        CopyDirectory(Path.Combine(from, "lua"), Path.Combine(to, "lua"));
+        // The portable build ships the filter in input-data. A development
+        // build uses its current source even with a previously staged schema.
+        CopyDirectory(Path.Combine(from, "lua"), Path.Combine(to, "lua"), rearFilter);
         CopyDirectory(Path.Combine(from, "opencc"), Path.Combine(to, "opencc"));
         string fromDictionaries = Path.Combine(from, "dicts");
         string toDictionaries = Path.Combine(to, "dicts");
@@ -452,7 +453,7 @@ internal static class RAMREMPadProgram
         CopyFile(Path.Combine(fromDictionaries, english), Path.Combine(toDictionaries, english));
     }
 
-    private static void CopyDirectory(string source, string destination)
+    private static void CopyDirectory(string source, string destination, string rearFilter = null)
     {
         CheckRegularPath(source);
         CheckRegularPath(destination);
@@ -461,7 +462,8 @@ internal static class RAMREMPadProgram
         {
             // Ignore optional input data left by an older installation.
             if (Path.GetFileNameWithoutExtension(file).Equals("fly_Chaifen", StringComparison.OrdinalIgnoreCase)) continue;
-            CopyFile(file, Path.Combine(destination, Path.GetFileName(file)));
+            string name = Path.GetFileName(file);
+            CopyFile(rearFilter != null && name == "auxCode_filter.lua" ? rearFilter : file, Path.Combine(destination, name));
         }
         foreach (string directory in Directory.EnumerateDirectories(source))
         {

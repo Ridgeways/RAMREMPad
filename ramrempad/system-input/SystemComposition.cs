@@ -362,6 +362,7 @@ public sealed partial class TypingWindow
             ClearSurroundings();
             rem?.Dispose();
             input.popup.Dispose();
+            input.ClearInputSegments();
             input.lab.Dispose();
             input.Dispose();
             surface.Dispose();

@@ -171,10 +171,6 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ShowCaret(IntPtr window);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetClientRect(IntPtr window, out NativeRectangle rectangle);
 
     [DllImport("user32.dll")]
@@ -858,7 +854,6 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     private bool changingZoom;
     private bool zoomPreview;
     private bool editFramePending;
-    private bool zoomCaretHidden;
 
     internal void SetZoomPreview(bool active)
     {
@@ -866,12 +861,11 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         zoomPreview = active;
         if (active)
         {
-            zoomCaretHidden = Focused && HideCaret(Handle);
+            ClearPaintedCaret();
             return;
         }
         ReleaseMotionFrame();
-        if (zoomCaretHidden && IsHandleCreated) ShowCaret(Handle);
-        zoomCaretHidden = false;
+        RestartCaretBlink();
         if (!Disposing) Invalidate();
     }
 
@@ -928,22 +922,11 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         finally { NativeEditRange = previous; }
     }
 
-    private Point? lastPaintedCaret;
-
-    private void RefreshPreviousCaret()
-    {
-        if (lastPaintedCaret is not Point point) return;
-        lastPaintedCaret = null;
-        int height = WritingLineHeight;
-        // A partial WM_PAINT can otherwise leave the old XOR line on the row
-        // above a new paragraph, especially when RichEdit reformats the break.
-        Invalidate(new Rectangle(point.X - 4, point.Y - height, 12, height * 3));
-    }
-
     protected override void OnGotFocus(EventArgs e)
     {
         base.OnGotFocus(e);
         UpdateInlineEditing();
+        RestartCaretBlink();
     }
 
     protected override void OnLostFocus(EventArgs e)
@@ -951,14 +934,14 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         motionViewport = null;
         base.OnLostFocus(e);
         UpdateInlineEditing();
-        RefreshPreviousCaret();
+        StopCaretBlink();
     }
 
     protected override void OnSelectionChanged(EventArgs e)
     {
         motionViewport = null;
         if (formatting || adjustingCaret) return;
-        RefreshPreviousCaret();
+        RestartCaretBlink();
         // A text edit can move the native selection before TextChanged updates the source snapshot.
         if (TextLength == lastDocument.Length)
         {
@@ -1400,9 +1383,6 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         // RichEdit may synchronously request another paint while resolving a
         // range for WM_PRINTCLIENT. The outer paint still owns the buffer DC.
         if (message.Msg == PaintMessage && paintingMotionFrame) return;
-        if (message.Msg == PaintMessage && Focused && !formatting && !WritingWheelActive &&
-            SelectionLength == 0 && GetCaretPos(out Point point) && ClientRectangle.Contains(point))
-            lastPaintedCaret = point;
         if (WritingWheelActive && message.Msg == 0x0100) StopWritingMotion();
         if (ScrollWritingWheel(message)) return;
         // Native idle paints can change a subset of the displayed text
@@ -1432,6 +1412,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                 paintingMotionFrame = true;
                 try { PaintMotionFrame(); }
                 finally { paintingMotionFrame = false; editFramePending = false; }
+                if (Focused && !WritingWheelActive) PaintEditorCaret();
                 return;
             }
         }
@@ -1485,30 +1466,24 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             if (!GetUpdateRect(Handle, out NativeRectangle updated, false)) paintCode = paintInlineCode = paintQuotes = false;
             dirty = Rectangle.FromLTRB(updated.Left, updated.Top, updated.Right, updated.Bottom);
         }
-        bool caretHidden = (paintEmoji || paintCode || paintInlineCode || paintQuotes) && message.Msg == PaintMessage && Focused && HideCaret(Handle);
-        try
-        {
-            base.WndProc(ref message);
-            if (paintQuotes) PaintQuotes(message.WParam, dirty);
-            if (paintCode) PaintCodeBlocks(message.WParam, dirty);
-            if (paintInlineCode) PaintInlineCode(message.WParam, dirty);
-            if (paintEmoji) PaintEmoji(message.WParam, dirty);
-            // Include the list gutter in the same offscreen strip as the text.
-            // The native click targets are stationary-only controls.
-            if (paint && message.Msg == PrintClientMessage && IsRendered && HasListMarkers &&
-                message.WParam != IntPtr.Zero)
-                PaintListMarkers?.Invoke(this, message.WParam, dirty);
-            if (paint && message.Msg == PrintClientMessage && HasBlockPreview && message.WParam != IntPtr.Zero)
-                PaintMarkdownBlocks(message.WParam, dirty);
-            if (paint && message.Msg == PrintClientMessage && HasParagraphWashes && message.WParam != IntPtr.Zero)
-                PaintParagraphWashes(message.WParam, dirty);
-            if (paint && message.Msg == PrintClientMessage && !paintingMotionFrame && message.WParam != IntPtr.Zero)
-                PaintParagraphDropLine(message.WParam);
-        }
-        finally
-        {
-            if (caretHidden) ShowCaret(Handle);
-        }
+        base.WndProc(ref message);
+        if (paintQuotes) PaintQuotes(message.WParam, dirty);
+        if (paintCode) PaintCodeBlocks(message.WParam, dirty);
+        if (paintInlineCode) PaintInlineCode(message.WParam, dirty);
+        if (paintEmoji) PaintEmoji(message.WParam, dirty);
+        // Include the list gutter in the same offscreen strip as the text.
+        // The native click targets are stationary-only controls.
+        if (paint && message.Msg == PrintClientMessage && IsRendered && HasListMarkers &&
+            message.WParam != IntPtr.Zero)
+            PaintListMarkers?.Invoke(this, message.WParam, dirty);
+        if (paint && message.Msg == PrintClientMessage && HasBlockPreview && message.WParam != IntPtr.Zero)
+            PaintMarkdownBlocks(message.WParam, dirty);
+        if (paint && message.Msg == PrintClientMessage && HasParagraphWashes && message.WParam != IntPtr.Zero)
+            PaintParagraphWashes(message.WParam, dirty);
+        if (paint && message.Msg == PrintClientMessage && !paintingMotionFrame && message.WParam != IntPtr.Zero)
+            PaintParagraphDropLine(message.WParam);
+        if (paint && message.Msg == PaintMessage && message.WParam == IntPtr.Zero && Focused)
+            PaintEditorCaret();
         // RichEdit can show or hide its native scrollbar without changing the WinForms control size.
         if (message.Msg is WindowPositionChangedMessage or NonClientPaintMessage or PaintMessage)
         {
@@ -1556,9 +1531,6 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     private void PaintMotionFrame()
     {
         IntPtr window = Handle;
-        // RichEdit moves its system caret while printing emoji and changing
-        // viewports. Keep it out of both the cached frame and the final blit.
-        bool hidden = Focused && !zoomCaretHidden && HideCaret(window);
         IntPtr target = BeginPaint(window, out NativePaint paint);
         try
         {
@@ -1585,7 +1557,6 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         finally
         {
             EndPaint(window, ref paint);
-            if (hidden && IsHandleCreated && Handle == window && Focused) ShowCaret(window);
         }
         if (WritingWheelActive && motionViewport is Point viewport) WritingFramePresented?.Invoke(viewport.Y);
     }
@@ -1789,6 +1760,9 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     {
         if (disposing)
         {
+            StopCaretBlink();
+            caretTimer?.Dispose();
+            caretTimer = null;
             SetZoomPreview(false);
             StopWritingFrames();
             ReleaseMotionFrame();

@@ -89,23 +89,24 @@ public sealed partial class TypingWindow
                 if (item.End > session.Text.Length || !session.Text.AsSpan(item.Start, item.Length).SequenceEqual(text)) continue;
                 var codes = session.CodesFor(item.Start, item.Length);
                 int[] locked = ProtectedAutoOffsets(codes, item.Start, true, session.Text);
-                var readings = DraftReviewReadings(codes, item.Start, text);
+                var readings = tab.Owner.DraftReviewReadings(codes, item.Start, text);
                 if (!readings.Any(entry => Array.BinarySearch(locked, entry.Offset) < 0)) continue;
                 var (before, stable) = AutoBefore(snapshot, batch.Start, batch.Before, batch.Length);
                 var request = new TrialCloudRequest(text, readings.Select(entry => entry.Pinyin).ToArray(), before,
                     TrialDraftSession.Around(snapshot, batch.Start, batch.Length, batch.After, false))
                 {
                     Kind = TrialReviewKind.ManualProofread,
+                    EnglishSpans = session.EnglishSpans(item.Start, item.Length),
                     CodeOffsets = readings.Select(entry => entry.Offset).ToArray(),
                     ProtectedOffsets = locked, StableBeforeLength = stable, BeforeStart = batch.Start - before.Length
                 };
                 item.LocalReview = local;
                 using var ticket = new CancellationTokenSource();
                 item.Request = ticket;
-                if (tab == activeDraftTab)
+                if (tab.Active)
                 {
-                    UpdateDraftCloudFooter();
-                    QueueDraftChrome();
+                    tab.Owner.UpdateDraftCloudFooter();
+                    tab.Owner.QueueDraftChrome();
                 }
                 string result;
                 try { result = await decode(request, ticket.Token); }
@@ -120,19 +121,19 @@ public sealed partial class TypingWindow
                     .ToDictionary(entry => entry.Offset, entry => entry.Pinyin);
                 tab.Replies.Add(new DraftReply(item, text, result, allowed, WaitForCommit: true));
                 unchanged = false;
-                if (tab == activeDraftTab) ApplyDraftReplies();
+                if (tab.Active) tab.Owner.ApplyDraftReplies();
             }
             if (!Running()) return;
-            if (completed == 0) SetDraftReviewNotice("选区已变化或没有可改的汉字", tab);
-            else if (unchanged) ShowDraftReviewMiss(tab, selection: true, repair: false);
-            else SetDraftReviewNotice("选区校对完成", tab);
+            if (completed == 0) tab.Owner.SetDraftReviewNotice("选区已变化或没有可改的汉字", tab);
+            else if (unchanged) tab.Owner.ShowDraftReviewMiss(tab, selection: true, repair: false);
+            else tab.Owner.SetDraftReviewNotice("选区校对完成", tab);
         }
         catch (Exception error)
         {
             if (Running())
             {
                 string detail = error is ArgumentException or InvalidOperationException ? error.Message : "请检查模型连接。";
-                SetDraftCloudStatus($"已完成 {completed}/{plan.Batches.Count} 批，后续校对已停止。{detail}", "校对中断", tab);
+                tab.Owner.SetDraftCloudStatus($"已完成 {completed}/{plan.Batches.Count} 批，后续校对已停止。{detail}", "校对中断", tab);
             }
         }
         finally
@@ -142,15 +143,15 @@ public sealed partial class TypingWindow
                 tab.Proofread = null;
                 var waiting = tab.Replies.Select(reply => reply.Review).ToHashSet();
                 session.Reviews.RemoveAll(item => item.SelectionProofread && !waiting.Contains(item));
-                if (!IsDisposed && !Disposing && tab == activeDraftTab)
+                if (tab.Active)
                 {
-                    UpdateDraftCloudFooter();
-                    QueueDraftChrome();
-                    QueueDraftInlineBar();
+                    tab.Owner.UpdateDraftCloudFooter();
+                    tab.Owner.QueueDraftChrome();
+                    tab.Owner.QueueDraftInlineBar();
                 }
             }
         }
 
-        bool Running() => !IsDisposed && !Disposing && tab.Proofread == plan && !tab.Document.IsDisposed && decode == draftDecoder;
+        bool Running() => tab.Open && tab.Proofread == plan && (tab.Owner != this || decode == draftDecoder);
     }
 }

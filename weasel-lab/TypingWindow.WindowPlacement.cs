@@ -13,6 +13,7 @@ public sealed partial class TypingWindow
     private DraftWindowPlacement savedDraftWindowPlacement;
     private bool draftWindowPlacementInitialized;
     private Rectangle? draftWindowOrigin;
+    private Point? draftWindowDrop;
     private IntPtr pendingDraftActivation;
     private IntPtr restoredDraftActivation;
 
@@ -71,14 +72,25 @@ public sealed partial class TypingWindow
             IsDraftRestoreCommand(message) && !IsIconic(message.HWnd);
     }
 
-    internal void PlaceNewDraftWindow(TypingWindow source)
+    internal void PlaceNewDraftWindow(TypingWindow source, Point? drop)
     {
         // A new window should be visible alongside the old one, even when the latter is maximized.
         Rectangle bounds = source.WindowState == FormWindowState.Normal ? source.Bounds : source.RestoreBounds;
         StartPosition = FormStartPosition.Manual;
-        Location = bounds.Location;
-        draftWindowOrigin = bounds;
+        Location = drop ?? bounds.Location;
+        draftWindowDrop = drop;
+        if (!drop.HasValue) draftWindowOrigin = bounds;
         draftWindowPlacement = source.draftWindowPlacement is { } size ? size with { Maximized = false } : null;
+    }
+
+    private static Rectangle DraftWindowAtDrop(Point point, Size size, int dpi)
+    {
+        Rectangle area = Screen.FromPoint(point).WorkingArea;
+        int width = Math.Min(size.Width, area.Width), height = Math.Min(size.Height, area.Height);
+        // Keep the first tab close to the pointer and the title bar reachable on the drop monitor.
+        int x = Math.Clamp(point.X - ScaleDraftWindowLength(68, dpi, 96), area.Left, area.Right - width);
+        int y = Math.Clamp(point.Y - ScaleDraftWindowLength(52, dpi, 96), area.Top, area.Bottom - height);
+        return new Rectangle(x, y, width, height);
     }
 
     internal void RestoreDraftWindowIfMinimized()
@@ -89,7 +101,8 @@ public sealed partial class TypingWindow
     private void ApplyDraftWindowPlacement()
     {
         bool maximize = draftWindowPlacement?.Maximized == true;
-        Rectangle work = (draftWindowOrigin is { } origin ? Screen.FromRectangle(origin) : Screen.FromControl(this)).WorkingArea;
+        Rectangle work = (draftWindowDrop is { } drop ? Screen.FromPoint(drop) :
+            draftWindowOrigin is { } origin ? Screen.FromRectangle(origin) : Screen.FromControl(this)).WorkingArea;
         if (work.Width <= 0 || work.Height <= 0) return;
         var minimum = new Size(Math.Min(MinimumSize.Width, work.Width), Math.Min(MinimumSize.Height, work.Height));
         Size preferred = ChooseDraftWindowSize(work.Size, minimum, draftWindowPlacement, DeviceDpi);
@@ -106,7 +119,9 @@ public sealed partial class TypingWindow
             if (x == previous.X && y == previous.Y) { x = work.Left; y = work.Top; }
             draftWindowOrigin = null;
         }
-        Bounds = new Rectangle(x, y, preferred.Width, preferred.Height);
+        Bounds = draftWindowDrop is { } point ? DraftWindowAtDrop(point, preferred, DeviceDpi) :
+            new Rectangle(x, y, preferred.Width, preferred.Height);
+        draftWindowDrop = null;
         draftWindowPlacementInitialized = true;
         CaptureDraftWindowPlacement();
         if (maximize) WindowState = FormWindowState.Maximized;

@@ -45,7 +45,7 @@ public sealed partial class TypingWindow
         SizeDraftInlineBar();
         DpiChanged += (_, _) => RefreshDraftPopupSizing();
         ClientSizeChanged += (_, _) => SizeDraftInlineBar();
-        BindDraftInlineEditor(DraftEditor);
+        BindDraftInlineEditor(activeDraftTab);
         Deactivate += (_, _) => draftInlineBar.Hide();
 
         void AddMark(DraftIcon icon, string name, string open, string close) =>
@@ -60,28 +60,31 @@ public sealed partial class TypingWindow
         }
     }
 
-    private void BindDraftInlineEditor(TrialDocumentEditor document)
+    private void ResetDraftInlineSelection()
     {
+        if (draftInlineSelection.Text == null) return;
+        // Surrounding Markdown can change even when the selection itself is identical.
+        draftInlineSelection = default;
+        QueueDraftInlineBar();
+    }
+
+    private static void BindDraftInlineEditor(DraftTab tab)
+    {
+        var document = tab.Document;
         document.WritingMotionChanged += () =>
         {
-            if (document != editor || IsDisposed || Disposing) return;
-            if (document.WritingWheelActive) HideDraftInlineForMotion();
-            else QueueDraftInlineBar();
+            if (!tab.Active) return;
+            if (document.WritingWheelActive) tab.Owner.HideDraftInlineForMotion();
+            else tab.Owner.QueueDraftInlineBar();
         };
-        document.TextChanged += (_, _) =>
+        document.TextChanged += (_, _) => { if (tab.Active) tab.Owner.ResetDraftInlineSelection(); };
+        document.SelectionChanged += (_, _) => tab.Owner.QueueDraftInlineBar();
+        document.MouseUp += (_, e) => { if (e.Button == MouseButtons.Left) tab.Owner.QueueDraftInlineBar(); };
+        document.VScroll += (_, _) => tab.Owner.QueueDraftInlineBar();
+        document.SizeChanged += (_, _) => tab.Owner.QueueDraftInlineBar();
+        document.LostFocus += (_, _) => tab.Owner.Post(() =>
         {
-            if (document != editor || draftInlineSelection.Text == null) return;
-            // Surrounding Markdown can change even when the selection itself is identical.
-            draftInlineSelection = default;
-            QueueDraftInlineBar();
-        };
-        document.SelectionChanged += (_, _) => QueueDraftInlineBar();
-        document.MouseUp += (_, e) => { if (e.Button == MouseButtons.Left) QueueDraftInlineBar(); };
-        document.VScroll += (_, _) => QueueDraftInlineBar();
-        document.SizeChanged += (_, _) => QueueDraftInlineBar();
-        document.LostFocus += (_, _) => Post(() =>
-        {
-            if (!DraftEditor.Focused && !draftInlineBar.ContainsFocus) draftInlineBar.Hide();
+            if (tab.Active && !document.Focused && !tab.Owner.draftInlineBar.ContainsFocus) tab.Owner.draftInlineBar.Hide();
         });
     }
 

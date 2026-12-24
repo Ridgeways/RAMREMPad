@@ -13,13 +13,14 @@ internal enum EngineOp
     Attach, Open, Close, Snapshot, Reset, Scheme, Clear, Key, Select, Delete, Option, SetOption,
     Triggers, Delimit, InlineSlot, Shape, WordMask, Spans, Preview, Terms, Mixed, Reverse, Pinyin,
     Learn, Respect, Forget, Review, Confirmed, Schemas, Replay,
-    StartInput, StopInput, Reload, Model, FinishUpdate, Smoke, ResolveReview, UserCommits, PinInline, RestoreSpelling
+    StartInput, StopInput, Reload, Model, FinishUpdate, Smoke, ResolveReview, UserCommits, PinInline, RestoreSpelling,
+    EnglishWords, CandidateCoverage
 }
 
 internal sealed record EngineRequest(EngineOp Op, int Id = 0, string Text = null, string Keys = null,
     string Scheme = null, int Index = 0, int Flags = 0, string[] Syllables = null, string[] Before = null,
     string[] After = null, long Deadline = 0, byte[] Shape = null, (int, string)[] Queries = null,
-    InputModel Model = null, long Ticket = 0);
+    InputModel Model = null, long Ticket = 0, string Pins = null, string Alternative = null);
 
 internal sealed record EngineReply(bool Success = true, string Text = null, int Index = 0,
     string[] Values = null, (int, string)[] Terms = null, (int, int)[] Spans = null,
@@ -35,16 +36,17 @@ internal sealed record EngineView(string Scheme, string Input, string Preedit, s
     internal static readonly string[] Names =
     {
         "ascii_mode", "ascii_punct", "full_shape", "emoji_suggestion", "transcription",
-        "ramrempad_no_tone_keys", "ramrempad_no_shape_codes", "ramrempad_no_inline_aux"
+        "ramrempad_no_tone_keys", "ramrempad_no_shape_codes", "ramrempad_no_inline_aux",
+        "private_mode", "ramrempad_mixed_english"
     };
 
     internal static EngineView Read(RimeLab lab)
     {
         int flags = 0;
         for (int i = 0; i < Names.Length; i++) if (lab.GetOption(Names[i])) flags |= 1 << i;
-        string preedit = lab.Preedit(out string selected, out int caret);
-        return new(lab.CurrentInputScheme, lab.Input(), preedit, selected, lab.Candidates(), lab.HighlightedIndex(),
-            lab.CaretAtEnd(), lab.TakeCommit(), flags, lab.ShapeTableCount, lab.ShapeTableRestartRequired, caret);
+        var page = lab.ReadCandidatePage();
+        return new(lab.CurrentInputScheme, lab.Input(), page.Preedit, page.Selected, page.Candidates, page.Highlight,
+            page.AtEnd, lab.TakeCommit(), flags, lab.ShapeTableCount, lab.ShapeTableRestartRequired, page.Caret);
     }
 }
 
@@ -100,6 +102,7 @@ internal sealed class EditorSessions(RimeLab engine) : IDisposable
             case EngineOp.Scheme: success = lab.SelectInputScheme(r.Scheme); break;
             case EngineOp.Clear: lab.Clear(); break;
             case EngineOp.RestoreSpelling: success = lab.RestoreSpelling(r.Keys); break;
+            case EngineOp.EnglishWords: return new(lab.ObserveEnglish(r.Before, r.After));
             case EngineOp.Key: success = lab.PressKey(r.Index, r.Flags); break;
             case EngineOp.Select: success = lab.SelectCandidate(r.Index); break;
             case EngineOp.Delete: success = lab.TryDeleteUserCandidate(r.Index, r.Text); break;
@@ -117,14 +120,14 @@ internal sealed class EditorSessions(RimeLab engine) : IDisposable
                     new[] { inline.ModelKeys, inline.RawLeft, inline.RawRight });
             case EngineOp.PinInline: success = lab.PinInlineCandidate(r.Index, r.Flags != 0); break;
             case EngineOp.Shape: lab.SaveShapeTable(r.Shape); break;
-            case EngineOp.WordMask: return new(Text: lab.LearnedWordMask(r.Text, r.Keys, r.Scheme));
+            case EngineOp.WordMask: return new(Text: lab.LearnedWordMask(r.Text, r.Keys, r.Scheme, r.Alternative));
             case EngineOp.Spans: return new(Spans: lab.LearnedPhraseSpans());
             case EngineOp.Preview: return new(Values: lab.PreviewCandidates(r.Keys, r.Index, r.Scheme));
             case EngineOp.Terms: return new(Terms: lab.LookupReviewTerms(r.Queries).ToArray());
             case EngineOp.Mixed: return new(Text: lab.PreviewMixedXiaohe(r.Keys, r.Flags != 0));
             case EngineOp.Reverse: return new(Values: lab.ReversePinyin(r.Text.EnumerateRunes().ToArray()));
             case EngineOp.Pinyin: return new(Text: lab.CloudPinyin(r.Keys, r.Scheme, r.Text));
-            case EngineOp.Learn: lab.LearnModelWords(r.Text, r.Keys, r.Syllables); break;
+            case EngineOp.Learn: lab.LearnCommittedWords(r.Text, r.Keys, r.Syllables, r.Pins); break;
             case EngineOp.Respect: lab.RespectExplicitWord(r.Keys, r.Text); break;
             case EngineOp.Forget:
                 if (owners.Remove(r.Index, out var owner)) lab.ForgetReviewPreference(owner);
@@ -138,6 +141,7 @@ internal sealed class EditorSessions(RimeLab engine) : IDisposable
                     lab.ResolveReviewWord(source, r.Ticket, r.Flags != 0);
                 break;
             case EngineOp.Confirmed: return new(Index: lab.ConfirmedKeyCount());
+            case EngineOp.CandidateCoverage: return new(Text: lab.CandidateCoverage(r.Index, r.Flags));
             case EngineOp.Schemas: return new(Values: lab.Schemas());
             case EngineOp.Replay: return new(Replay: lab.Replay(r.Keys, r.Index), View: EngineView.Read(lab));
             default: throw new InvalidDataException("未知的输入操作。");
@@ -260,6 +264,8 @@ public partial class RimeLab
         public override string[] Schemas() => Call(new(EngineOp.Schemas)).Values;
         public override void Clear() { pending = ""; Call(new(EngineOp.Clear)); }
         internal override bool RestoreSpelling(string keys) => Call(new(EngineOp.RestoreSpelling, Keys: keys)).Success;
+        internal override bool ObserveEnglish(string[] explicitWords, string[] accepted) =>
+            Call(new(EngineOp.EnglishWords, Before: explicitWords, After: accepted)).Success;
         public override bool PressKey(int key, int modifiers = 0) => Call(new(EngineOp.Key, Index: key, Flags: modifiers)).Success;
         public override bool SelectCandidate(int index) => Call(new(EngineOp.Select, Index: index)).Success;
         internal override bool TryDeleteUserCandidate(int index, string expectedText) =>
@@ -295,8 +301,9 @@ public partial class RimeLab
             Call(new(EngineOp.PinInline, Index: index, Flags: onlyIfUnique ? 1 : 0)).Success;
         internal override void SaveShapeTable(byte[] data) => Call(new(EngineOp.Shape, Shape: data));
         public override string Input() => view.Input;
-        internal override string LearnedWordMask(string text, string replayKeys = null, string scheme = null) =>
-            Call(new(EngineOp.WordMask, Text: text, Keys: replayKeys, Scheme: scheme)).Text;
+        internal override string LearnedWordMask(string text, string replayKeys = null, string scheme = null,
+            string alternative = null) =>
+            Call(new(EngineOp.WordMask, Text: text, Keys: replayKeys, Scheme: scheme, Alternative: alternative)).Text;
         internal override (int Start, int Length)[] LearnedPhraseSpans() => Call(new(EngineOp.Spans)).Spans;
         internal override string[] PreviewCandidates(string keys, int limit, string schema) =>
             Call(new(EngineOp.Preview, Keys: keys, Index: limit, Scheme: schema)).Values;
@@ -308,8 +315,8 @@ public partial class RimeLab
             Call(new(EngineOp.Reverse, Text: string.Concat(characters))).Values;
         internal override string CloudPinyin(string keys, string scheme, string recorded) =>
             Call(new(EngineOp.Pinyin, Keys: keys, Scheme: scheme, Text: recorded)).Text;
-        internal override void LearnModelWords(string baseline, string accepted, string[] syllableKeys) =>
-            Call(new(EngineOp.Learn, Text: baseline, Keys: accepted, Syllables: syllableKeys));
+        internal override void LearnCommittedWords(string baseline, string accepted, string[] syllableKeys, string pins = null) =>
+            Call(new(EngineOp.Learn, Text: baseline, Keys: accepted, Syllables: syllableKeys, Pins: pins));
         internal override bool HasReviewPreferredWords => link.Preferences.Count != 0;
         internal override int UserCommitCount(int index) => Call(new(EngineOp.UserCommits, Index: index)).Index;
         internal override string ReviewPreferredWord(string keys, string scheme) =>
@@ -339,6 +346,13 @@ public partial class RimeLab
             if (owner != null && link.Owners.TryGetValue(owner, out var token))
                 Call(new(EngineOp.ResolveReview, Index: token.Id, Ticket: ticket, Flags: keep ? 1 : 0));
         }
+        internal override CandidatePage ReadCandidatePage()
+        {
+            // Each reply owns a new array. The UI only reads it and replaces the
+            // whole page on the next edit.
+            string preedit = Preedit(out string selected, out int caret);
+            return new(preedit, selected, caret, view.Candidates, view.Highlight, view.AtEnd);
+        }
         public override bool CaretAtEnd() => view.AtEnd;
         public override int HighlightedIndex() => view.Highlight;
         internal override string Preedit(out string selected, out int caret)
@@ -348,6 +362,8 @@ public partial class RimeLab
             return view.Preedit;
         }
         internal override int ConfirmedKeyCount() => confirmed ??= Call(new(EngineOp.Confirmed)).Index;
+        internal override string CandidateCoverage(int count, int highlight) =>
+            Call(new(EngineOp.CandidateCoverage, Index: count, Flags: highlight)).Text ?? "";
         public override string TakeCommit() { string text = pending; pending = ""; return text; }
         public override string[] Candidates() => (string[])view.Candidates.Clone();
         public override void Dispose()

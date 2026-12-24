@@ -1,5 +1,15 @@
 local tones = '7890'
 
+-- Home and the arrow keys can park just before the first pending pair.
+-- Keep the code on that pair, outside any already selected prefix.
+local function pending_caret(ctx, input, caret)
+    if caret == #input then return caret end
+    local boundary = ctx.composition:toSegmentation():get_confirmed_position()
+    if caret > boundary or (boundary == 0 and not input:find(';', 2, true)) then return caret end
+    local next_pair = input:match('^[ `]*[a-z][a-z][7890]?', boundary + 1)
+    if next_pair then return boundary + #next_pair end
+end
+
 local function phonetic_slot(input, caret, widths)
     local separator = input:find(';', 1, true)
     if separator and caret >= separator then return end
@@ -162,8 +172,8 @@ local function process(key, env)
             local ctx = env.engine.context
             if ctx.input == tone.input and ctx.caret_pos == tone.caret and
                 ctx.composition:toSegmentation():get_confirmed_position() == tone.confirmed then
-                ctx.input = tone.input:sub(1, tone.pos - 1) .. tone.input:sub(tone.pos + 1)
-                ctx.caret_pos = tone.caret - 1
+                ctx.input = tone.before
+                ctx.caret_pos = tone.before_caret
                 ctx:confirm_previous_selection()
                 return 1
             end
@@ -200,6 +210,11 @@ local function process(key, env)
     local limit = env.engine.schema.config:get_int('codeLengthLimit_processor')
     local inline_enabled = not ctx:get_option('ramrempad_no_inline_aux')
     if inline_enabled and character == binding(ctx, 'ramrempad_inline_aux_trigger', '/') then
+        -- The suffix belongs to the whole input, never to the spelling.
+        local pos = input:find(';', 2, true)
+        if pos and caret >= pos then caret = pos - 1 end
+        caret = pending_caret(ctx, input, caret)
+        if not caret then return 1 end
         local widths = ctx:get_property('ramrempad_inline_widths') or ''
         local _, tone_end, slash, last = phonetic_slot(input, caret, widths)
         if slash and caret >= tone_end then
@@ -214,6 +229,7 @@ local function process(key, env)
             return 1
         end
         if tone_end == caret and not slash and (not limit or #input < limit) then
+            if caret ~= ctx.caret_pos then ctx.caret_pos = caret end
             insert_shape(ctx, input, caret)
             return 1
         end
@@ -221,6 +237,8 @@ local function process(key, env)
     local rear = binding(ctx, 'ramrempad_rear_aux_trigger', ';')
     local rear_enabled = not ctx:get_option('ramrempad_no_shape_codes')
     if rear_enabled and character == rear then
+        if caret < #input then ctx.caret_pos = #input end
+        if input:find(';', 2, true) then return 1 end
         if rear == ';' then return 2 end
         if limit and #input >= limit then return 0 end
         ctx:push_input(';')
@@ -240,21 +258,30 @@ local function process(key, env)
     local triggers = binding(ctx, 'ramrempad_tone_triggers', tones)
     local tone_index = not ctx:get_option('ramrempad_no_tone_keys') and triggers:find(character, 1, true)
     if tone_index then
+        caret = pending_caret(ctx, input, caret)
+        if not caret then return 1 end
         local pair_end, tone_end, slash = phonetic_slot(input, caret, ctx:get_property('ramrempad_inline_widths') or '')
         if pair_end then
             local extra = pair_end + 1 - tone_end
             if limit and #input + extra > limit then return 0 end
+            local digit = tones:sub(tone_index, tone_index)
+            if slash and extra == 0 and input:sub(tone_end, tone_end) == digit then
+                -- Key repeat is not a new edit. Keep the pin and its undo step.
+                env.last_inline_pin, env.last_inline_tone = pin, tone
+                return 1
+            end
             if slash then
                 local _, before = input:sub(1, pair_end):gsub('/', '')
                 require('xiaohe_inline_aux').edit_pin(ctx, before + 1)
             end
-            ctx.input = input:sub(1, pair_end) .. tones:sub(tone_index, tone_index) .. input:sub(tone_end + 1)
+            ctx.input = input:sub(1, pair_end) .. digit .. input:sub(tone_end + 1)
             ctx.caret_pos = caret + extra
             ctx:confirm_previous_selection()
             if slash and caret > tone_end then
                 local confirmed = ctx.composition:toSegmentation():get_confirmed_position()
                 if pair_end > confirmed then
-                    env.last_inline_tone = { input = ctx.input, pos = pair_end + 1, caret = ctx.caret_pos, confirmed = confirmed }
+                    env.last_inline_tone = { input = ctx.input, caret = ctx.caret_pos, confirmed = confirmed,
+                        before = input, before_caret = caret }
                 end
             end
             return 1

@@ -79,7 +79,10 @@ try {
         [Environment]::SetEnvironmentVariable($name, $scopedEnvironment[$name], 'Process')
     }
     if (-not ('RimeLab' -as [type])) {
-        Add-Type -Path (Join-Path $PSScriptRoot 'RimeLab.cs')
+        Add-Type -LiteralPath @(
+            (Join-Path $PSScriptRoot 'RimeLab.cs')
+            (Join-Path $PSScriptRoot 'RimeLab.English.cs')
+        )
     }
     $lab = [RimeLab]::new($dll, $shared, $user, $build, $logs, [bool] $Deploy)
     if ($PSBoundParameters.ContainsKey('Keys')) {

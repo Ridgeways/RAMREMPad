@@ -3,7 +3,7 @@ function Add-WeaselLearningFilter([string] $Schema) {
     $shapes = 'lua_filter@*ramrempad_learning*shape_choices'
     $emoji = [regex] '(?m)^(    - ("?)simplifier@emoji_suggestion\2[ \t]*(?:#[^\r\n]*)?)(\r?)$'
     if ($emoji.Matches($Schema).Count -ne 1) { throw '找不到小鹤方案的候选过滤器。' }
-    return $emoji.Replace($Schema, {
+    $Schema = $emoji.Replace($Schema, {
         param($match)
         $quote = $match.Groups[2].Value
         $line = $match.Groups[1].Value
@@ -11,6 +11,15 @@ function Add-WeaselLearningFilter([string] $Schema) {
         if (!$Schema.Contains($learning)) { $line = "    - $quote$learning$quote$eol$line" }
         if (!$Schema.Contains($shapes)) { $line += "$eol    - $quote$shapes$quote" }
         $line + $match.Groups[3].Value
+    })
+    $rear = 'lua_filter@*ramrempad_learning*rear_choices'
+    if ($Schema.Contains($rear)) { return $Schema }
+    $dedup = [regex] '(?m)^(    - ("?)uniquifier\2[ \t]*(?:#[^\r\n]*)?)(\r?)$'
+    if ($dedup.Matches($Schema).Count -ne 1) { throw '找不到小鹤方案的候选去重器。' }
+    return $dedup.Replace($Schema, {
+        param($match)
+        $quote = $match.Groups[2].Value
+        $match.Value + "`n    - $quote$rear$quote" + $match.Groups[3].Value
     })
 }
 
@@ -22,36 +31,6 @@ function Remove-WeaselChaifenFilter([string] $Schema) {
     $schema = [regex]::Replace($schema, '(?m)^(?:# 鹤形拆字辅助滤镜\r?\n)?chaifen_cc:\r?\n(?:  [^\r\n]*\r?\n)+', '')
     if ($schema -match 'chaifen') { throw '小鹤方案仍引用拆字滤镜，请检查上游配置。' }
     return $schema
-}
-
-function Set-WeaselOptionalAuxiliaryFilter([string] $Path) {
-    $filter = [IO.File]::ReadAllText($Path)
-    if ($filter.Contains('-- RAMREMPad: optional user dictionary')) { return }
-    $openFile = [regex] "(?ms)^    local defaultFile = .*?(?=^    local auxCodes = \{\})"
-    $initialize = '    AuxFilter.aux_code = AuxFilter.readAuxTxt(env.name_space)'
-    $condition = 'if not string.find(inputCode, env.trigger_key_string) and env.show_aux_notice ~= "always" then'
-    if ($openFile.Matches($filter).Count -ne 1 -or !$filter.Contains($initialize) -or !$filter.Contains($condition)) {
-        throw '薄荷辅助码滤镜与预期不符。'
-    }
-    $filter = $openFile.Replace($filter, @'
-    -- RAMREMPad: optional user dictionary, with no shared or alternate fallback.
-    local path = rime_api.get_user_data_dir() .. "/lua/aux_code/" .. txtpath .. ".txt"
-    local file = io.open(path, "r")
-    if not file then return {} end
-
-'@)
-    $filter = $filter.Replace($initialize, @'
-    AuxFilter.aux_code = AuxFilter.readAuxTxt(env.name_space)
-    if not next(AuxFilter.aux_code) then
-        env.engine.context:set_option("ramrempad_no_shape_codes", true)
-        env.engine.context:set_option("ramrempad_no_inline_aux", true)
-        return
-    end
-'@)
-    $filter = $filter.Replace($condition, 'if not env.trigger_key or (not string.find(inputCode, env.trigger_key_string) and env.show_aux_notice ~= "always") then')
-    $filter = $filter.Replace('    env.notifier:disconnect()', '    if env.notifier then env.notifier:disconnect() end')
-    $filter = $filter.Replace('clean_line:match(', '(clean_line or ""):match(')
-    [IO.File]::WriteAllText($Path, $filter)
 }
 
 function Enable-WeaselTone([string] $SchemaPath) {

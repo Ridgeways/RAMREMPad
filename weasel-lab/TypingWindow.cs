@@ -16,7 +16,7 @@ public sealed partial class TypingWindow : Form
     private const int DraftContextCharacters = 192;
     private const int ToneModeNumberedChoices = 6;
 
-    private readonly RimeLab lab;
+    private RimeLab lab;
     // The TSF host uses this same composition path without a document, tab or editor.
     private readonly Action<string> externalCommit = null;
     private bool IsSystemInput => externalCommit != null;
@@ -27,7 +27,8 @@ public sealed partial class TypingWindow : Form
     private readonly CheckBox enableModel;
     private readonly Label status;
     private readonly Timer timer;
-    private string[] nativeCandidates = Array.Empty<string>();
+    private RimeLab.CandidatePage nativePage = RimeLab.CandidatePage.Empty;
+    private string[] nativeCandidates => nativePage.Candidates;
     private bool writingEditor;
     private bool renderingCandidates;
     private bool compositionHidden;
@@ -49,6 +50,9 @@ public sealed partial class TypingWindow : Form
     internal TypingWindow(RimeLab lab)
     {
         this.lab = lab;
+        // A detached page can take the active Rime session to a new window.
+        // Dispose the session this window owns at close, not the one it opened with.
+        Disposed += (_, _) => { ClearInputSegments(); this.lab.Dispose(); };
         useDraftTitleBar = true;
         toneMode = true;
         Text = "未命名";
@@ -109,7 +113,8 @@ public sealed partial class TypingWindow : Form
             if (!showingDraftSettings) RenderCandidates();
             if (HasDraftReviewHints()) QueueDraftChrome();
         };
-        BindEditorInput(editor);
+        if (activeDraftTab != null) BindEditorInput(activeDraftTab);
+        else BindEditorInput(editor, () => this);
         enableModel.CheckedChanged += (_, _) => ChangeAutomaticMode();
         timer = new Timer { Interval = 15 };
         timer.Tick += (_, _) => ProcessBackground();
@@ -117,29 +122,32 @@ public sealed partial class TypingWindow : Form
         RenderStatus();
     }
 
-    private void BindEditorInput(TextBoxBase document)
+    private static void BindEditorInput(DraftTab tab) => BindEditorInput(tab.Document, () => tab.Owner);
+
+    private static void BindEditorInput(TextBoxBase document, Func<TypingWindow> host)
     {
         if (document is TrialDocumentEditor writing)
         {
-            writing.ActivateWithoutMovingCaret = () => compositionHidden && document == editor && HasComposition;
-            writing.GotFocus += (_, _) => { if (document == editor) ResumeDraftComposition(); };
+            writing.ActivateWithoutMovingCaret = () => host().compositionHidden && document == host().editor && host().HasComposition;
+            writing.GotFocus += (_, _) => { if (document == host().editor) host().ResumeDraftComposition(); };
         }
-        document.MouseDown += (_, _) => LeaveEditorPosition();
+        document.MouseDown += (_, _) => host().LeaveEditorPosition();
         document.TextChanged += (_, _) =>
         {
-            if (document == editor && !writingEditor)
+            var window = host();
+            if (document == window.editor && !window.writingEditor)
             {
-                UpdateDraftDocument();
-                CancelComposition();
+                window.UpdateDraftDocument();
+                window.CancelComposition();
                 if (document is TrialDocumentEditor draftDocument && document.Focused)
-                    Post(() =>
+                    window.Post(() =>
                     {
-                        if (draftDocument == editor && draftDocument.Focused) draftDocument.RevealWritingCaret();
+                        if (draftDocument == window.editor && draftDocument.Focused) draftDocument.RevealWritingCaret();
                     });
             }
         };
-        document.KeyPress += (_, e) => { if (!char.IsControl(e.KeyChar)) e.Handled = TypeCharacter(e.KeyChar); };
-        document.KeyDown += EditorKeyDown;
+        document.KeyPress += (_, e) => { if (!char.IsControl(e.KeyChar)) e.Handled = host().TypeCharacter(e.KeyChar); };
+        document.KeyDown += (sender, e) => host().EditorKeyDown(sender, e);
     }
 
     internal void UseOptionalDraftModel()
@@ -253,9 +261,9 @@ public sealed partial class TypingWindow : Form
         if (nativeCandidates.Length == 0 || !lab.PressKey(forward ? PageDownKey : PageUpKey)) return false;
         // Rime can consume a page key at either boundary without changing
         // pages. Keep the current prediction and pending ranking in that case.
-        string[] page = lab.Candidates();
-        if (page.SequenceEqual(nativeCandidates)) return false;
-        draftShowAllCandidates = true;
+        var page = lab.ReadCandidatePage();
+        if (page.Candidates.SequenceEqual(nativeCandidates)) return false;
+        if (!filteringRearShapes) draftShowAllCandidates = true;
         modelSuspended = true;
         InvalidateRanking();
         RefreshComposition(page: page);
@@ -266,8 +274,8 @@ public sealed partial class TypingWindow : Form
     {
         if (key == EscapeKey) queuedConfirmation = null;
         else FlushConfirmation();
-        if (NavigateInputSegments(key)) return true;
-        if (UsesPadCandidates && (key is UpKey or DownKey or PageUpKey or PageDownKey) && lab.Input().Length > 0)
+        if (NavigateInputSegments(key, modifiers)) return true;
+        if (UsesPadCandidates && !filteringRearShapes && (key is UpKey or DownKey or PageUpKey or PageDownKey) && lab.Input().Length > 0)
             draftShowAllCandidates = true;
         bool toFirstNative = key == DownKey && modifiers == 0 && correction != null;
         bool editing = key == BackSpace || key == DeleteKey;
@@ -320,6 +328,7 @@ public sealed partial class TypingWindow : Form
     private bool PrepareConfirmation(char key)
     {
         if (!IsConfirmationKey(key)) return false;
+        if (enteringEnglish || AtSegmentBoundary) return false;
         // The user is confirming a visible glyph. Do not wait for another
         // prediction that could change the highlighted character on Space.
         if (pickingInlineGlyph && key == ' ') return false;
@@ -363,12 +372,10 @@ public sealed partial class TypingWindow : Form
 
     private bool HandleCharacter(char key)
     {
-        if (UsesPadCandidates && key == englishSeparator && TrySeparateEnglish()) return true;
-        if (AtSegmentBoundary && key == ' ')
-        {
-            CommitInputSegments();
-            return true;
-        }
+        if (UsesPadCandidates && HandleEnglishKey(key)) return true;
+        // With no match the native speller would commit the raw suffix.
+        // Keep it editable. Enter is still the explicit raw-input command.
+        if (filteringRearShapes && nativeCandidates.Length == 0 && IsConfirmationKey(key)) return true;
         if (pickingInlineGlyph && IsConfirmationKey(key) && key != ' ') return true;
         if (pickingInlineGlyph && (key == ' ' || key >= '1' && key < '1' + ToneModeNumberedChoices))
         {
@@ -409,6 +416,10 @@ public sealed partial class TypingWindow : Form
         modelSuspended = key < 'a' || key > 'z';
         if (!modelSuspended) draftShowAllCandidates = false;
         var input = CaptureDraftInput(modelSuspended);
+        // A third letter would make the suffix look like another syllable.
+        if (filteringRearShapes && char.IsAsciiLetterLower(key) &&
+            input.Keys.Length - RimeLab.AuxiliaryShapeStart(input.Keys, lab.CurrentInputScheme) == 3)
+            return true;
         InvalidateRanking();
         bool handled = lab.Press(key);
         string committed = lab.TakeCommit();
@@ -418,14 +429,11 @@ public sealed partial class TypingWindow : Form
             CommitInputSegments();
             return false;
         }
-        // Only an actual filter keystroke may auto-pick. Repainting, paging,
-        // opening the picker and backspacing must all leave the menu editable.
-        bool pinned = handled && committed.Length == 0 && pickingInlineGlyph &&
-            char.IsAsciiLetterLower(key) && lab.Input().Length == input.Keys.Length + 1 &&
-            RimeLab.UniqueInlineChoice(lab.Candidates(), inlineShapes.Slot) is { } single &&
-            PinInlineGlyph(single.Index, onlyIfUnique: true);
-        bool adapterInputChanged = optionalDraftModel && handled && committed.Length == 0 &&
-            lab.Input() is { Length: > 0 } pending && pending != input.Keys;
+        string pending = handled && committed.Length == 0 && (optionalDraftModel || UsesPadCandidates)
+            ? lab.Input() : null;
+        bool changed = !string.IsNullOrEmpty(pending) && pending != input.Keys;
+        bool pinned = changed && UsesPadCandidates && TryAutoPinInlineGlyph(key, input.Keys, pending);
+        bool adapterInputChanged = optionalDraftModel && changed;
         if (adapterInputChanged) modelSuspended = false;
         var choice = key is >= '1' and <= '9' ? DraftSelection.Number : DraftSelection.None;
         InsertCommit(committed, ConsumedDraftCodes(input.Keys, committed), choice, input.Preedit);
@@ -440,7 +448,7 @@ public sealed partial class TypingWindow : Form
         var input = CaptureDraftInput();
         int originalIndex = Array.IndexOf(nativeCandidates, text);
         string nativeFirst = UsesPadCandidates && correction == text ? nativeCandidates.FirstOrDefault() : null;
-        int start = IsSystemInput ? 0 : editor.SelectionStart + segmentPrefix.Length;
+        int start = IsSystemInput ? 0 : editor.SelectionStart + MixedContext().Length;
         InvalidateRanking();
         string accepted = text;
         string prefix = selectedPreeditPrefix;
@@ -468,14 +476,38 @@ public sealed partial class TypingWindow : Form
         }
         var usedKeys = ConsumedDraftCodes(input.Keys, text);
         InsertCommit(text, usedKeys, choice, input.Preedit);
-        if (!committedByRime && nativeFirst != null && nativeFirst != accepted)
+        if (!committedByRime && nativeFirst != null && nativeFirst != accepted &&
+            input.Preedit?.Contains('‘') != true &&
+            inlineShapes.Fixed is not { Length: > 4 })
         {
             using var mapping = IsSystemInput ? new TrialDraftSession() : null;
             mapping?.RecordCommit(0, text, lab.DelimitInlineShapes(usedKeys), choice, input.Preedit, lab.CurrentInputScheme);
             string[] syllables = (mapping ?? draft).CodesFor(start + prefix.Length, accepted.Length).Select(code => code.Keys).ToArray();
-            lab.LearnModelWords(nativeFirst, accepted, syllables);
+            lab.LearnCommittedWords(nativeFirst, accepted, syllables);
         }
         RefreshComposition();
+    }
+
+    private bool TryAutoPinInlineGlyph(char key, string before, string after)
+    {
+        int slot = inlineShapes.Slot;
+        if (char.IsAsciiLetterLower(key))
+        {
+            if (!pickingInlineGlyph || after.Length != before.Length + 1) return false;
+        }
+        else
+        {
+            // Rime stores a tone before the slash even when typed last. Inspect
+            // the normalized edit so remapped tones and same-length changes work.
+            if (!pickingInlineGlyph && inlineShapes.Fixed == null) return false;
+            int pos = before.AsSpan().CommonPrefixLength(after.AsSpan());
+            if (pos + 2 >= after.Length || !RimeLab.DefaultToneTriggers.Contains(after[pos]) ||
+                after[pos + 1] != '/' || !char.IsAsciiLetterLower(after[pos + 2])) return false;
+            // Adding a tone to an already pinned tail reopens that syllable.
+            if (!pickingInlineGlyph) slot = lab.InlineShapes(after).Slot;
+        }
+        return slot >= 0 && RimeLab.UniqueInlineChoice(lab.Candidates(), slot) is { } single &&
+            PinInlineGlyph(single.Index, onlyIfUnique: true);
     }
 
     private bool PinInlineGlyph(int index, bool onlyIfUnique = false)
@@ -504,6 +536,11 @@ public sealed partial class TypingWindow : Form
 
     private void Choose(CandidateEntry entry, DraftSelection choice)
     {
+        if (entry.NativeIndex == -2)
+        {
+            CommitInputSegments();
+            return;
+        }
         if (pickingInlineGlyph)
         {
             ConfirmInlineGlyph(entry);
@@ -524,17 +561,39 @@ public sealed partial class TypingWindow : Form
         if (!IsSystemInput) editor.Focus();
     }
 
+    private void LearnPinnedWords(string text, string keys)
+    {
+        if (string.IsNullOrEmpty(keys) || !keys.Contains('/') || string.IsNullOrEmpty(text) ||
+            inlineShapes.Fixed is not { Length: > 4 } pins || inlineShapes.ModelKeys is not { Length: > 0 } phonetic ||
+            !text.StartsWith(selectedPreeditPrefix, StringComparison.Ordinal)) return;
+
+        // The mask covers just the pending suffix, not earlier selections or the confirming punctuation.
+        int end = text.Length;
+        while (end > selectedPreeditPrefix.Length && (char.IsPunctuation(text[end - 1]) || char.IsWhiteSpace(text[end - 1]))) end--;
+        string accepted = text[selectedPreeditPrefix.Length..end];
+        if (!HanText.TryHanOffsets(accepted, pins.EnumerateRunes().Count(), out _)) return;
+        using var mapping = new TrialDraftSession();
+        int rear = RimeLab.AuxiliaryShapeStart(keys, lab.CurrentInputScheme);
+        if (rear > 0) phonetic += keys[rear..];
+        mapping.RecordCommit(0, accepted, phonetic, DraftSelection.None, null);
+        string[] syllables = mapping.CodesFor(0, accepted.Length).Select(code => code.Keys).ToArray();
+        lab.LearnCommittedWords(null, accepted, syllables, pins);
+    }
+
     private void InsertCommit(string text, string keys = null, DraftSelection choice = DraftSelection.None,
         string preedit = null, bool confirmPrefix = false)
     {
         if (string.IsNullOrEmpty(text) && !(confirmPrefix && AtSegmentBoundary)) return;
-        string output = segmentPrefix + text;
+        TrialDraftSession.Code[] combined = null;
+        string output = MixedComposition ? CompleteMixedInput(text, keys, choice, preedit, out combined) : text;
         syllableTab = SyllableTabState.None;
+        LearnPinnedWords(text, keys);
         if (IsSystemInput)
         {
             if (choice is DraftSelection.Number or DraftSelection.Pointer) lab.RespectExplicitWord(keys, text);
-            ClearInputSegments();
             externalCommit(output);
+            ObserveEnglishCommit(output);
+            ClearInputSegments();
             return;
         }
         int start = editor.SelectionStart;
@@ -543,19 +602,20 @@ public sealed partial class TypingWindow : Form
         try { editor.SelectedText = output; }
         finally { writingEditor = false; }
         UpdateDraftDocument(start, replaced);
-        if (segmentPrefix.Length > 0)
+        if (draft != null) ObserveEnglishCommit(output);
+        if (combined != null)
         {
-            RecordSegmentCodes(start);
-            start += segmentPrefix.Length;
+            draft?.RestoreCodes(start, combined);
+            keys ??= combined.FirstOrDefault(c => !c.LiteralEnglish)?.Keys;
             ClearInputSegments();
         }
-        draft?.RecordCommit(start, text, lab.DelimitInlineShapes(keys), choice, preedit, lab.CurrentInputScheme, inlineShapes.Fixed);
+        else draft?.RecordCommit(start, text, lab.DelimitInlineShapes(keys), choice, preedit, lab.CurrentInputScheme, inlineShapes.Fixed);
         if (draft != null && (choice is DraftSelection.Number or DraftSelection.Pointer))
             lab.RespectExplicitWord(keys, text);
         draft?.Learning?.ContinueWriting(output);
         if (draft != null && (DraftAutoOptions.Enabled && AutoReviewConfigured ||
             DraftSentenceOptions.Enabled && SentenceReviewConfigured))
-            TrackAutoCommit(start, text, keys, choice);
+            TrackAutoCommit(start, output, keys, choice);
         if (editor is TrialDocumentEditor document) document.RevealWritingCaret();
     }
 
@@ -574,8 +634,8 @@ public sealed partial class TypingWindow : Form
     {
         queuedConfirmation = null;
         InvalidateRanking();
-        ClearInputSegments();
-        lab.Clear();
+        if (MixedComposition) ClearInputSegments();
+        else lab.Clear();
         RefreshComposition();
     }
 
@@ -599,6 +659,9 @@ public sealed partial class TypingWindow : Form
     private string EligibleKeys()
     {
         if (!CanUseModel() || nativeCandidates.Length == 0) return null;
+        // A literal word is already resolved. Only its Chinese continuation
+        // can require another prediction.
+        if (preeditText.Contains('‘') && englishContinuation == null) return null;
         if (inlineShapes.Fixed != null && inlineShapes.ModelKeys == null) return null;
         string keys = lab.Input();
         return keys.Length != 0 ? keys : null;
@@ -613,6 +676,7 @@ public sealed partial class TypingWindow : Form
     {
         requestAt = Environment.TickCount64 + DebounceMs;
         if (EligibleKeys() is not { } pendingKeys) return;
+        pendingKeys = englishContinuation?.Keys ?? pendingKeys;
         requestPending = true;
         // Sustained typing can keep resetting the debounce until space. Give
         // the local worker an intermediate prefix even without a typing pause.
@@ -642,12 +706,15 @@ public sealed partial class TypingWindow : Form
         catch (InvalidOperationException) when (!IsHandleCreated || IsDisposed || Disposing) { }
     }
 
-    private void RefreshComposition(string keysBeforeEdit = null, bool afterPin = false, string[] page = null)
+    private void RefreshComposition(string keysBeforeEdit = null, bool afterPin = false, RimeLab.CandidatePage? page = null)
     {
-        nativeCandidates = page ?? lab.Candidates();
+        nativePage = page ?? lab.ReadCandidatePage();
+        segmentCoverage = null;
         string keys = lab.Input();
         string previousPrefix = selectedPreeditPrefix;
-        string preedit = lab.Preedit(out selectedPreeditPrefix, out preeditCaret);
+        string preedit = nativePage.Preedit;
+        selectedPreeditPrefix = nativePage.Selected;
+        preeditCaret = nativePage.Caret;
         if (syllableTab != SyllableTabState.None)
         {
             if (keys.Length == 0 || previousPrefix != selectedPreeditPrefix)
@@ -657,15 +724,18 @@ public sealed partial class TypingWindow : Form
         }
         preeditText = string.IsNullOrEmpty(preedit) ? keys : preedit;
         if (string.IsNullOrEmpty(preedit)) preeditCaret = keys.Length;
+        englishContinuation = EnglishTail(keys);
         if (optionalDraftModel) TrackDraftCandidateKeys(keys);
         if (UsesPadCandidates)
         {
             inlineShapes = keys.Contains('/') && lab.InlineAuxiliaryShapeEnabled ? lab.InlineShapes(keys) : new(-1);
-            pickingInlineGlyph = inlineShapes.Slot >= 0 && RimeLab.AuxiliaryShapeStart(keys, lab.CurrentInputScheme) < 0;
+            pickingInlineGlyph = inlineShapes.Slot >= 0;
+            filteringRearShapes = !pickingInlineGlyph && nativePage.AtEnd &&
+                RimeLab.AuxiliaryShapeStart(keys, lab.CurrentInputScheme) > 0 && lab.AuxiliaryShapeEnabled;
             // Only a positive selection may finish composition. Removing the
             // unselected tail, paging or refocusing must never write text.
             if (afterPin && !pickingInlineGlyph && inlineShapes.ModelKeys is { Length: > 0 } &&
-                inlineShapes.Fixed is { Length: > 0 } fixedText && !fixedText.Contains('.') && lab.CaretAtEnd())
+                inlineShapes.Fixed is { Length: > 0 } fixedText && !fixedText.Contains('.') && nativePage.AtEnd)
             {
                 int exact = Array.IndexOf(nativeCandidates, fixedText);
                 if (exact >= 0)
@@ -677,16 +747,17 @@ public sealed partial class TypingWindow : Form
             if (keys.Length == 0) draftShowAllCandidates = false;
             if (draftReviewMarkers.Count > 0 && popup.IsShowing != HasComposition) QueueDraftChrome();
             int syllables = preeditText.Split(DraftSyllableSeparators, StringSplitOptions.RemoveEmptyEntries).Length;
-            draftLongComposition = keys.Length != 0 && (syllables >= DraftLongCompositionSyllables ||
-                draftLongComposition && syllables >= DraftLongCompositionSyllables - 2);
+            int length = CompositionLength(syllables);
+            draftLongComposition = (keys.Length != 0 || MixedComposition) && (length >= DraftLongCompositionSyllables ||
+                draftLongComposition && length >= DraftLongCompositionSyllables - 2);
             if (!IsSystemInput && nativeCandidates.Length == 0 && correction == null && selectedPreeditPrefix.Length == 0 &&
                 !modelSuspended && DraftUsesXiaohe && keys.Length >= 5 && char.IsAsciiLetterUpper(keys[0]))
                 correction = MixedXiaoheCandidate(keys);
             // A recent F8/F9 correction should be available before any model
             // returns, even if older native counts still favour another word.
-            if (!modelSuspended && correction == null && lab.HasReviewPreferredWords &&
+            if (!modelSuspended && correction == null && !preeditText.Contains('‘') && lab.HasReviewPreferredWords &&
                 selectedPreeditPrefix.Length == 0 && nativeCandidates.Length > 0 && syllables >= 2 &&
-                !lab.GetOption("ascii_mode") && !lab.GetOption("transcription") && lab.CaretAtEnd())
+                !lab.GetOption("ascii_mode") && !lab.GetOption("transcription") && nativePage.AtEnd)
             {
                 var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys, preeditText, "", nativeCandidates);
                 correction = RespectInlineChoices(ProtectLocalWords(request, nativeCandidates[0], null));
@@ -699,14 +770,15 @@ public sealed partial class TypingWindow : Form
     {
         if (correction != null) return correction;
         if (nativeCandidates.Length == 0) return null;
-        return nativeCandidates[Math.Clamp(lab.HighlightedIndex(), 0, nativeCandidates.Length - 1)];
+        return nativeCandidates[Math.Clamp(nativePage.Highlight, 0, nativeCandidates.Length - 1)];
     }
 
-    // A single-glyph label is a view of a full translation. Keep the original
-    // phrase even when the local model supplied it without a native row.
-    private readonly record struct CandidateEntry(string Phrase, int NativeIndex, string Glyph = null)
+    // A picker may abbreviate the visible label. Keep the original phrase
+    // and native selection range, including any already locked letters.
+    private readonly record struct CandidateEntry(string Phrase, int NativeIndex, string Glyph = null, bool ShowPhrase = false)
     {
-        internal string Text => Glyph ?? Phrase;
+        internal string Mixed { get; init; }
+        internal string Text => Mixed ?? (ShowPhrase ? Phrase : Glyph ?? Phrase);
     }
 
     private List<CandidateEntry> CandidateEntries()
@@ -729,6 +801,23 @@ public sealed partial class TypingWindow : Form
         if (correction != null) entries.Add(new(correction, Array.IndexOf(nativeCandidates, correction)));
         for (int i = 0; i < nativeCandidates.Length; i++)
             if (nativeCandidates[i] != correction) entries.Add(new(nativeCandidates[i], i));
+        if (filteringRearShapes && inlineShapes.Fixed is string mask && mask.IndexOf('.') > 0)
+        {
+            // A partial choice consumes any locked prefix with the next word.
+            // At the last syllable keep the whole first choice on screen and
+            // show shape hints for the one letter which can still change.
+            string prefix = mask[..mask.IndexOf('.')];
+            bool lastOnly = prefix.Length == mask.Length - 1;
+            int count = mask.EnumerateRunes().Count();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                string phrase = entries[i].Phrase;
+                if (phrase.Length > prefix.Length && phrase.StartsWith(prefix, StringComparison.Ordinal) &&
+                    (lastOnly || phrase.EnumerateRunes().Count() < count))
+                    entries[i] = entries[i] with { Glyph = phrase[prefix.Length..], ShowPhrase = lastOnly && i == 0 };
+            }
+        }
+        if (MixedComposition) ComposeEntries(entries);
         if (DraftCompactCandidates && entries.Count > 1)
         {
             int highlighted = CandidateHighlight(entries);
@@ -740,8 +829,8 @@ public sealed partial class TypingWindow : Form
 
     private int CandidateHighlight(List<CandidateEntry> entries)
     {
-        if (correction != null) return 0;
-        int index = lab.HighlightedIndex();
+        if (correction != null || AtSegmentBoundary && entries.Count > 0) return 0;
+        int index = nativePage.Highlight;
         if (pickingInlineGlyph && entries.Count > 0)
         {
             int match = entries.FindIndex(entry => entry.NativeIndex >= index);
@@ -752,18 +841,7 @@ public sealed partial class TypingWindow : Form
 
     private string CandidatePreedit() => CandidatePreedit(out _);
 
-    private string CandidatePreedit(out int caret)
-    {
-        string live = LivePreedit(out caret);
-        if (segmentPrefix.Length == 0) return live;
-        if (live.Length == 0)
-        {
-            caret = segmentPrefix.Length;
-            return segmentPrefix;
-        }
-        caret += segmentPrefix.Length + 1;
-        return segmentPrefix + " " + live;
-    }
+    private string CandidatePreedit(out int caret) => MixedComposition ? MixedPreedit(out caret) : LivePreedit(out caret);
 
     private string LivePreedit(out int caret)
     {
@@ -788,7 +866,11 @@ public sealed partial class TypingWindow : Form
             foreach (var glyph in inlineShapes.Fixed.EnumerateRunes())
             {
                 if (index >= parts.Length) break;
-                if (glyph.Value != '.' && index != inlineShapes.Slot) parts[index] = glyph.ToString();
+                if (glyph.Value != '.' && index != inlineShapes.Slot)
+                {
+                    int rear = RimeLab.AuxiliaryShapeStart(parts[index], lab.CurrentInputScheme);
+                    parts[index] = glyph.ToString() + (rear >= 0 ? parts[index][rear..] : "");
+                }
                 index++;
             }
             left = selectedPreeditPrefix + string.Join(" ", parts);
@@ -827,17 +909,17 @@ public sealed partial class TypingWindow : Form
         var entries = CandidateEntries();
         int highlight = CandidateHighlight(entries);
         string snapshotKeys = lab.Input();
-        string snapshotPrefix = segmentPrefix;
+        int snapshotRevision = segmentRevision;
         string[] shapeHints = null;
         if (UsesPadCandidates)
         {
-            if (pickingInlineGlyph || RimeLab.AuxiliaryShapeStart(snapshotKeys, lab.CurrentInputScheme) >= 0 && lab.AuxiliaryShapeEnabled)
-                shapeHints = entries.Select(entry => lab.AuxiliaryShapeCode(entry.Text)).ToArray();
+            if (pickingInlineGlyph || filteringRearShapes)
+                shapeHints = entries.Select(entry => lab.AuxiliaryShapeCode(entry.Glyph ?? entry.Phrase)).ToArray();
         }
-        if (compositionHidden || (snapshotKeys.Length == 0 && snapshotPrefix.Length == 0)) popup.Hide();
+        if (compositionHidden || !HasComposition) popup.Hide();
         else popup.Present(CandidatePreedit(out int caret), entries.Select(entry => entry.Text).ToArray(), highlight, index =>
         {
-            if (index < 0 || index >= entries.Count || segmentPrefix != snapshotPrefix || lab.Input() != snapshotKeys) return;
+            if (index < 0 || index >= entries.Count || segmentRevision != snapshotRevision || lab.Input() != snapshotKeys) return;
             var chosen = entries[index];
             queuedConfirmation = null;
             Choose(chosen, DraftSelection.Pointer);

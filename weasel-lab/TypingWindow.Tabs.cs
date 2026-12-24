@@ -8,8 +8,23 @@ using System.Windows.Forms;
 
 public sealed partial class TypingWindow
 {
-    private sealed class DraftTab(TrialDocumentEditor document, TrialDraftSession session, int number)
+    private sealed class DraftTab(TypingWindow owner, TrialDocumentEditor document, TrialDraftSession session, int number)
     {
+        // The live editor and its session survive a move. Event handlers resolve
+        // the current window at dispatch time so closing the old window is safe.
+        internal TypingWindow Owner { get; private set; } = owner;
+        internal bool Open => !Document.IsDisposed && !Owner.IsDisposed && !Owner.Disposing;
+        internal bool Active => Open && Owner.activeDraftTab == this;
+
+        internal void MoveTo(TypingWindow window)
+        {
+            window.draftCloudNoticeSequence = Math.Max(window.draftCloudNoticeSequence, Owner.draftCloudNoticeSequence);
+            window.draftProposalSequence = Math.Max(window.draftProposalSequence, Owner.draftProposalSequence);
+            Document.RequestContextMenu = window.DraftEditor.RequestContextMenu;
+            Session.Learning?.AttachInputSession(window.lab);
+            Owner = window;
+        }
+
         internal TrialDocumentEditor Document { get; } = document;
         internal TrialDraftSession Session { get; } = session;
         internal List<DraftReply> Replies { get; } = new();
@@ -40,11 +55,11 @@ public sealed partial class TypingWindow
 
     private readonly List<DraftTab> draftTabs = new();
     private IReadOnlyList<TypingWindow> draftWindows = Array.Empty<TypingWindow>();
-    private Action<TypingWindow> createDraftWindow;
+    private Func<TypingWindow, Point?, TypingWindow> createDraftWindow;
     private IEnumerable<TypingWindow> OtherDraftWindows =>
         draftWindows.Where(window => window != this && !window.IsDisposed && !window.Disposing);
 
-    internal void AttachDraftWindows(IReadOnlyList<TypingWindow> windows, Action<TypingWindow> create)
+    internal void AttachDraftWindows(IReadOnlyList<TypingWindow> windows, Func<TypingWindow, Point?, TypingWindow> create)
     {
         draftWindows = windows;
         createDraftWindow = create;
@@ -53,7 +68,7 @@ public sealed partial class TypingWindow
     private void NewDraftWindow()
     {
         FinishDraftComposition();
-        createDraftWindow(this);
+        createDraftWindow(this, null);
     }
 
     private DraftTab activeDraftTab;
@@ -128,7 +143,6 @@ public sealed partial class TypingWindow
         draftTabsStrip.Resize += (_, _) => SizeDraftTabs();
         DpiChanged += (_, _) => SizeDraftTabs();
 
-        activeDraftTab = new DraftTab(DraftEditor, draft, 1);
         AddDraftTabButton(activeDraftTab);
         UpdateDraftTabTitle(activeDraftTab);
     }
@@ -154,12 +168,12 @@ public sealed partial class TypingWindow
             var usedNumbers = draftTabs.Where(tab => tab.Path == null).Select(tab => tab.UntitledNumber).ToHashSet();
             while (usedNumbers.Contains(untitledNumber)) untitledNumber++;
         }
-        var tab = new DraftTab(document, new TrialDraftSession(), untitledNumber);
+        var tab = new DraftTab(this, document, new TrialDraftSession(), untitledNumber);
         LoadDraftTab(tab, path, file);
-        BindDraftEditor(document);
-        BindEditorInput(document);
-        BindDraftInlineEditor(document);
-        BindDraftCharacterCount(document);
+        BindDraftEditor(tab);
+        BindEditorInput(tab);
+        BindDraftInlineEditor(tab);
+        BindDraftCharacterCount(tab);
         AddDraftTabButton(tab);
         ActivateDraftTab(tab);
         return tab;
@@ -187,15 +201,18 @@ public sealed partial class TypingWindow
         }
     }
 
-    private void ActivateDraftTab(DraftTab tab)
+    private void ActivateDraftTab(DraftTab tab, bool movingComposition = false)
     {
         EndDraftTabDrag();
         draftTabMouseActivation = null;
         HideDraftTabPath();
         if (tab == null || tab == activeDraftTab) { editor.Focus(); return; }
         ApplyPendingDraftZoom();
-        FinishDraftComposition();
-        CancelComposition();
+        if (!movingComposition)
+        {
+            FinishDraftComposition();
+            CancelComposition();
+        }
         DraftTab previous = activeDraftTab;
         SaveDraftsOnLeave();
         previous.Viewport = previous.Document.GetViewport();
@@ -230,7 +247,7 @@ public sealed partial class TypingWindow
         tab.Document.RestoreViewport(tab.Viewport);
         draftTabsFlow.ScrollControlIntoView(tab.View);
         QueueDraftChrome();
-        ApplyDraftReplies();
+        if (!movingComposition) ApplyDraftReplies();
     }
 
     private void HideDraftTabPath()
@@ -260,50 +277,55 @@ public sealed partial class TypingWindow
             Text = "×", IconKind = DraftCommandIcon.TabClose, Margin = Padding.Empty,
             TabStop = false, TabPeer = tab.SelectButton
         };
+        BindDraftTabButtons(tab);
+        draftTabs.Add(tab);
+        draftTabsFlow.Controls.Add(tab.View);
+        UpdateDraftTabTitle(tab);
+    }
+
+    private static void BindDraftTabButtons(DraftTab tab)
+    {
         tab.SelectButton.TabPeer = tab.CloseButton;
-        tab.SelectButton.GotFocus += (_, _) => draftTabsFlow.ScrollControlIntoView(tab.View);
+        tab.SelectButton.GotFocus += (_, _) => tab.Owner.draftTabsFlow.ScrollControlIntoView(tab.View);
         tab.SelectButton.MouseEnter += (_, _) =>
         {
-            HideDraftTabPath();
-            if (draftTabDrag != null || tab.Path == null) return;
-            draftTabPathTarget = tab;
-            draftTabPathDelay.Start();
+            tab.Owner.HideDraftTabPath();
+            if (tab.Owner.draftTabDrag != null || tab.Path == null) return;
+            tab.Owner.draftTabPathTarget = tab;
+            tab.Owner.draftTabPathDelay.Start();
         };
-        tab.SelectButton.MouseLeave += (_, _) => { if (draftTabPathTarget == tab) HideDraftTabPath(); };
+        tab.SelectButton.MouseLeave += (_, _) => { if (tab.Owner.draftTabPathTarget == tab) tab.Owner.HideDraftTabPath(); };
         BindDraftTabDrag(tab);
-        tab.CloseButton.MouseEnter += (_, _) => HideDraftTabPath();
+        tab.CloseButton.MouseEnter += (_, _) => tab.Owner.HideDraftTabPath();
         tab.SelectButton.Click += (_, e) =>
         {
-            if (draftTabDrag != null) return;
+            if (tab.Owner.draftTabDrag != null) return;
             // Activation may scroll the strip and put a different HWND under the pointer.
-            (Point Screen, int Time)? click = tab != activeDraftTab && e is MouseEventArgs { Button: MouseButtons.Left } mouse
+            (Point Screen, int Time)? click = tab != tab.Owner.activeDraftTab && e is MouseEventArgs { Button: MouseButtons.Left } mouse
                 ? (tab.SelectButton.PointToScreen(mouse.Location), GetMessageTime()) : null;
-            ActivateDraftTab(tab);
-            draftTabMouseActivation = click;
+            tab.Owner.ActivateDraftTab(tab);
+            tab.Owner.draftTabMouseActivation = click;
         };
         tab.CloseButton.Click += (_, e) =>
         {
-            if (tab != activeDraftTab) return;
-            var first = draftTabMouseActivation;
-            draftTabMouseActivation = null;
+            if (tab != tab.Owner.activeDraftTab) return;
+            var first = tab.Owner.draftTabMouseActivation;
+            tab.Owner.draftTabMouseActivation = null;
             if (first.HasValue && e is MouseEventArgs { Button: MouseButtons.Left } mouse &&
                 IsDraftTabDoubleClick(first.Value, tab.CloseButton.PointToScreen(mouse.Location), GetMessageTime()))
             {
-                editor.Focus();
+                tab.Owner.editor.Focus();
                 return;
             }
-            CloseDraftTab(tab);
+            tab.Owner.CloseDraftTab(tab);
         };
         tab.View.Controls.Add(tab.CloseButton);
         tab.View.Controls.Add(tab.SelectButton);
-        draftTabs.Add(tab);
-        draftTabsFlow.Controls.Add(tab.View);
         tab.Document.TextChanged += (_, _) =>
         {
-            if (!tab.LoadingFile) QueueDraftSave();
-            if (tab == activeDraftTab) RefreshDraftFileTitle();
+            if (!tab.LoadingFile) tab.Owner.QueueDraftSave();
+            if (tab == tab.Owner.activeDraftTab) tab.Owner.RefreshDraftFileTitle();
         };
-        UpdateDraftTabTitle(tab);
     }
 
     private void UpdateDraftTabTitle(DraftTab tab)

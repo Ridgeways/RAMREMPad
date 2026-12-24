@@ -129,6 +129,7 @@ public sealed partial class TypingWindow
             int length = index - first;
             if (length is < 2 or > 64) continue;
             int position = start + first;
+            if (codes.Any(c => c.LiteralEnglish && c.End > position && c.Start < start + index)) continue;
             bool literal = position > 0 && char.IsAsciiLetterUpper(draft.Text[position - 1]);
             if (JoinedToSpelling(position - (literal ? 2 : 1), -1) || JoinedToSpelling(start + index, 1)) continue;
             var code = codes.FirstOrDefault(c => c.RawLetters && c.Start == position && c.Length == length);

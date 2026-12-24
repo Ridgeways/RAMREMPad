@@ -22,6 +22,8 @@ public sealed partial class TypingWindow
     private CancellationTokenSource draftCandidateRequest;
     private int draftCandidateRevision;
     private string draftCandidateKeys = "";
+    private sealed record EnglishContinuation(string Before, string Keys, string Spelling, string Candidate);
+    private EnglishContinuation englishContinuation;
     private int draftSubmittedSyllables;
     private string draftCompositionId;
     private (TrialDraftSession Session, string Scheme, string Prefix, string Context, int WholeSyllables) draftCompositionScope;
@@ -67,6 +69,25 @@ public sealed partial class TypingWindow
             draftSubmittedSyllables = 0;
         }
         draftCandidateKeys = keys;
+    }
+
+    // A mixed candidate keeps its native keys. Resolve the Chinese suffix
+    // before scheduling work so a half syllable cannot make Space wait for
+    // a prediction that will never be sent.
+    private EnglishContinuation EnglishTail(string keys)
+    {
+        int closing = preeditText.LastIndexOf('’');
+        if (closing < 0 || closing == preeditText.Length - 1 || !DraftUsesXiaohe ||
+            !nativePage.AtEnd || nativeCandidates.Length == 0) return null;
+        int selected = selectedPreeditPrefix.Length == 0 ? 0 : lab.ConfirmedKeyCount();
+        if (selected < 0 || selected >= keys.Length) return null;
+        string native = nativeCandidates[Math.Clamp(nativePage.Highlight, 0, nativeCandidates.Length - 1)];
+        var words = TrialDraftSession.MixedWords(native, keys[selected..]);
+        if (words == null) return null;
+        var word = words[^1];
+        int start = selected + word.Key + word.Last - word.First;
+        if (start >= keys.Length || (keys.Length - start) % 2 != 0) return null;
+        return new(native[..word.Last], keys[start..], preeditText[(closing + 1)..].TrimStart(), native[word.Last..]);
     }
 
     // Count only complete pairs. A tone and an optional shape belong to the
@@ -127,14 +148,17 @@ public sealed partial class TypingWindow
         int offset = prefix.Length == 0 ? 0 : lab.ConfirmedKeyCount();
         if (offset >= keys.Length || (prefix.Length != 0 && (offset <= 0 ||
             !preeditText.StartsWith(prefix, StringComparison.Ordinal) || prefix.Length == preeditText.Length))) return;
-        var scope = (draft, lab.CurrentInputScheme, prefix, context, DraftWholeSyllables);
+        var tail = englishContinuation;
+        string before = context + MixedContext() + prefix + tail?.Before;
+        var scope = (draft, lab.CurrentInputScheme, prefix, before, DraftWholeSyllables);
         if (draftCompositionId == null || draftCompositionScope != scope)
         {
             draftCompositionId = Guid.NewGuid().ToString("N");
             draftCompositionScope = scope;
         }
-        var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, keys[offset..],
-            preeditText[prefix.Length..], context + prefix, nativeCandidates, DraftWholeSyllables, draftCompositionId);
+        var request = new TrialModelCandidateRequest(lab.CurrentInputScheme, tail?.Keys ?? keys[offset..],
+            tail?.Spelling ?? preeditText[prefix.Length..], before, tail == null ? nativeCandidates : [tail.Candidate],
+            DraftWholeSyllables, draftCompositionId);
         var prediction = request;
         if (inlineShapes.Fixed != null)
         {
@@ -160,14 +184,18 @@ public sealed partial class TypingWindow
             draftCandidateError = null;
             string candidate = result.Candidate;
             // Ignore whole-word echoes (e.g. 公益 for pending yi0 after selecting 公).
-            if (candidate != null && prefix.Length > 0 &&
+            if (candidate != null && (prefix.Length > 0 || tail != null) &&
                 !HanText.TryHanOffsets(candidate, request.Preedit.Split(DraftSyllableSeparators,
                     StringSplitOptions.RemoveEmptyEntries).Length, out _)) candidate = null;
             // A local model can reorder candidates but must honor explicitly entered inline shape codes.
             if (candidate != null && RimeLab.UsesInlineAuxiliary(request.Keys, request.Scheme) &&
                 !lab.MatchesInlineAuxiliary(lab.DelimitInlineShapes(keys, offset)[offset..], candidate)) candidate = null;
-            string native = nativeCandidates[Math.Clamp(lab.HighlightedIndex(), 0, nativeCandidates.Length - 1)];
-            candidate = RespectInlineChoices(ProtectLocalWords(request, native, candidate));
+            string native = nativeCandidates[Math.Clamp(nativePage.Highlight, 0, nativeCandidates.Length - 1)];
+            if (tail != null)
+            {
+                if (!string.IsNullOrEmpty(candidate)) candidate = tail.Before + candidate;
+            }
+            else candidate = RespectInlineChoices(ProtectLocalWords(request, native, candidate, evaluated: result.Evaluated == true));
             draftCandidateEvaluated = result.Evaluated;
             checkedMode = candidate == null ? "skip" : "whole";
             checkedMs = Environment.TickCount64 - started;
@@ -207,7 +235,7 @@ public sealed partial class TypingWindow
     // Only the unselected suffix reaches here. Preserve whole learned words but
     // still allow the local model to improve the rest of the sentence.
     private string ProtectLocalWords(TrialModelCandidateRequest request, string original, string candidate,
-        TrialDraftSession.Code[] replay = null)
+        TrialDraftSession.Code[] replay = null, bool evaluated = false)
     {
         string keys = request.Keys, scheme = request.Scheme;
         bool inline = RimeLab.UsesInlineAuxiliary(keys, scheme);
@@ -218,7 +246,8 @@ public sealed partial class TypingWindow
         bool constrained = inline || keys.Any(char.IsAsciiDigit);
         bool preferences = lab.HasReviewPreferredWords && (!constrained || replay == null);
         string mask = candidate == null || candidate == original ? "" :
-            lab.LearnedWordMask(original, replay == null ? null : keys, scheme);
+            lab.LearnedWordMask(original, replay == null ? null : keys, scheme,
+                evaluated && replay == null && !constrained ? candidate : null);
         if (mask.Length == 0 && !preferences) return candidate;
 
         int count = original.EnumerateRunes().Count();

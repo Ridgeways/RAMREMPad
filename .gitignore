@@ -10,6 +10,7 @@ local-service-launch.json
 *.userdb
 *.userdb.*
 *.userdb/
+english-words.txt*
 *.custom.yaml
 flypy_full.txt*
 fly_Chaifen.*

@@ -173,7 +173,6 @@ public sealed partial class TrialDocumentEditor
         // let WM_PAINT present text, selection and decorations together.
         IntPtr window = IsHandleCreated && Visible && !formatting ? Handle : IntPtr.Zero;
         Point after;
-        bool hidden = window != IntPtr.Zero && Focused && HideCaret(window);
         if (window != IntPtr.Zero) SendMessage(window, SetRedraw, IntPtr.Zero, IntPtr.Zero);
         try { after = SetWritingViewport(new Point(before.X, y), before); }
         finally
@@ -181,7 +180,6 @@ public sealed partial class TrialDocumentEditor
             if (window != IntPtr.Zero && IsHandleCreated && Handle == window)
             {
                 SendMessage(window, SetRedraw, new IntPtr(1), IntPtr.Zero);
-                if (hidden && Focused) ShowCaret(window);
                 Invalidate();
             }
         }
@@ -232,6 +230,7 @@ public sealed partial class TrialDocumentEditor
         if (motionViewport is Point cached && (cached.Y != from || GetUpdateRect(Handle, out _, false)))
             motionViewport = null;
         writingWheelTimer.Start();
+        ClearPaintedCaret();
         // Remove the floating selection bar before RichEdit copies any pixels.
         WritingMotionChanged?.Invoke();
     }
@@ -268,6 +267,7 @@ public sealed partial class TrialDocumentEditor
             if (!hasEmoji && !HasBlockPreview) ReleaseMotionFrame();
             if (IsHandleCreated && Visible && Focused) Invalidate();
         }
+        if (keepFrame && Focused) PaintEditorCaret();
         WritingMotionChanged?.Invoke();
     }
 
@@ -320,6 +320,7 @@ public sealed partial class TrialDocumentEditor
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
+        StopCaretBlink();
         StopWritingMotion();
         ReleaseMotionFrame();
         base.OnHandleDestroyed(e);
@@ -730,6 +731,11 @@ public sealed partial class TrialDocumentEditor
 
     internal bool TryGetCompositionCaret(out Rectangle caret)
     {
+        // A rendered line can be taller than Font.GetHeight (headings,
+        // paragraph spacing, fallback fonts). Place the popup outside the
+        // actual insertion line, including at a fractional zoom.
+        caret = EditorCaretBounds();
+        if (caret.Height > 0 && caret.Left < NativeTextClientWidth) return true;
         if (TryGetWritingCaretBounds(out caret) && caret.Right > 0 && caret.Left < NativeTextClientWidth &&
             caret.Bottom > 0 && caret.Top < ClientSize.Height) return true;
 

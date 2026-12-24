@@ -176,6 +176,7 @@ internal static class RAMREMPadInputAssets
                 - simplifier@transcription_cc
                 - lua_filter@*auxCode_filter@flypy_full
                 - uniquifier
+                - lua_filter@*ramrempad_learning*rear_choices
             ramrempad_full_pinyin: {{(fullPinyin ? "true" : "false")}}
             aux_code:
               trigger_word: "{{shapeTrigger}}"

@@ -34,25 +34,26 @@ public sealed partial class TypingWindow
         draftSelectionCountTimer = new System.Windows.Forms.Timer { Interval = 50 };
         draftSelectionCountTimer.Tick += (_, _) => UpdateDraftCharacterCount();
         draftCharacterCount.Disposed += (_, _) => draftSelectionCountTimer.Dispose();
-        BindDraftCharacterCount(DraftEditor);
+        BindDraftCharacterCount(activeDraftTab);
         RefreshDraftCharacterCount();
         return draftCharacterCount;
     }
 
-    private void BindDraftCharacterCount(TrialDocumentEditor document)
+    private static void BindDraftCharacterCount(DraftTab tab)
     {
-        document.TextChanged += (_, _) => { if (document == editor) RefreshDraftCharacterCount(); };
+        var document = tab.Document;
+        document.TextChanged += (_, _) => { if (tab.Active) tab.Owner.RefreshDraftCharacterCount(); };
         document.SelectionChanged += (_, _) =>
         {
-            if (document != editor) return;
+            if (!tab.Active) return;
             // Coalesce drag events without postponing the final count or keyboard selections.
-            if ((Control.MouseButtons & MouseButtons.Left) != 0) draftSelectionCountTimer.Start();
-            else UpdateDraftCharacterCount();
+            if ((Control.MouseButtons & MouseButtons.Left) != 0) tab.Owner.draftSelectionCountTimer.Start();
+            else tab.Owner.UpdateDraftCharacterCount();
         };
         document.MouseUp += (_, e) =>
         {
-            if (document == editor && e.Button == MouseButtons.Left && draftSelectionCountTimer.Enabled)
-                UpdateDraftCharacterCount();
+            if (tab.Active && e.Button == MouseButtons.Left && tab.Owner.draftSelectionCountTimer.Enabled)
+                tab.Owner.UpdateDraftCharacterCount();
         };
     }
 

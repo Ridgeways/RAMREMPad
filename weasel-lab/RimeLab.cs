@@ -278,6 +278,9 @@ public partial class RimeLab : IDisposable
     internal bool ShapeTableRestartRequired => root.shapeTableRestartRequired;
     private readonly HashSet<string> availableSchemes;
     private readonly Dictionary<(string Scheme, string Input), string> cloudReadings = new();
+    // Rime stores the count but not whether a first use was explicitly corrected.
+    // Keep that distinction briefly within this engine, without another on-disk vocabulary.
+    private readonly List<(string Keys, string Text)> recentPinnedWords = new();
     private UIntPtr session;
     private bool initialized;
     private bool disposed;
@@ -386,6 +389,7 @@ public partial class RimeLab : IDisposable
                 }
             }
 
+            englishWords = new EnglishWords(Path.Combine(user, "english-words.txt"));
             ResetSession();
         }
         catch
@@ -423,6 +427,7 @@ public partial class RimeLab : IDisposable
             if (session == UIntPtr.Zero || RimeSelectSchema(session, CurrentInputScheme) == 0)
                 throw new InvalidOperationException("无法启动已选择的 Rime 输入方案。");
             DisableMissingShapeTable();
+            SetEnglishWords();
         }
         catch
         {
@@ -444,6 +449,7 @@ public partial class RimeLab : IDisposable
         CurrentInputScheme = id;
         for (int i = 0; i < sharedOptions.Length; i++) SetOption(sharedOptions[i], options[i]);
         DisableMissingShapeTable();
+        SetEnglishWords();
         return true;
     }
 
@@ -577,6 +583,10 @@ public partial class RimeLab : IDisposable
             RimeFreeContext(ref context);
         }
 
+        if (!automatic && expectedText.All(char.IsAsciiLetter) &&
+            string.Equals(expectedText, Input(), StringComparison.OrdinalIgnoreCase))
+            return ForgetEnglish(expectedText);
+
         // The native delete API also removes user ranking for built-in words.
         // Check the candidate's source before calling it.
         const string resultProperty = "ramrempad_user_candidate";
@@ -585,6 +595,7 @@ public partial class RimeLab : IDisposable
         var result = new byte[2];
         if (RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) == 0 ||
             result[0] != (byte)'1' || RimeDeleteCandidateOnCurrentPage(Session, (UIntPtr)(uint)index) == 0) return false;
+        root.recentPinnedWords.RemoveAll(pair => pair.Text == expectedText);
         if (!automatic)
             foreach (var key in root.reviewPreferences.Where(p => p.Value.Text == expectedText).Select(p => p.Key).ToArray())
                 root.reviewPreferences.Remove(key);
@@ -623,6 +634,10 @@ public partial class RimeLab : IDisposable
         !string.IsNullOrEmpty(candidate) && Rune.TryGetRuneAt(candidate, 0, out Rune character) &&
         character.Utf16SequenceLength == candidate.Length
             ? auxiliaryShapeCodes.GetValueOrDefault(candidate) : null;
+
+    private bool MatchesShape(Rune glyph, string shape) =>
+        AuxiliaryShapeCode(glyph.ToString())?.Split(',').Any(code =>
+            code.Length == 2 && code.StartsWith(shape, StringComparison.Ordinal)) == true;
 
     // A short shape inserted mid-composition abuts the next spelling. Use
     // separators only for parsing, never in Rime's input or the document.
@@ -716,12 +731,17 @@ public partial class RimeLab : IDisposable
         }
         if (!input.IsEmpty)
         {
-            if (display.Length > 0) display.Append(' ');
+            if (display.Length > 0 && input[0] != ';') display.Append(' ');
             display.Append(input);
         }
         if (caret == keys.Length) displayCaret = display.Length;
         string raw = display.ToString();
-        return new(slot, mask.ToString(), input.IsEmpty ? model.ToString() : null,
+        // A complete rear suffix is not an unfinished spelling. Keep the
+        // phonetic keys available for learning after confirmation. The rear
+        // predicate is validated separately and never sent to the predictor.
+        bool complete = input.IsEmpty || input[0] == ';' && input.Length <= 3 &&
+            input[1..].IndexOfAnyExceptInRange('a', 'z') < 0;
+        return new(slot, mask.ToString(), complete ? model.ToString() : null,
             displayCaret < 0 ? null : raw[..displayCaret],
             displayCaret < 0 || displayCaret == raw.Length ? null : raw[displayCaret..].TrimStart());
     }
@@ -819,9 +839,7 @@ public partial class RimeLab : IDisposable
             if (length > 1)
             {
                 string auxiliary = keys.Substring(index + 1, length - 1);
-                string options = AuxiliaryShapeCode(characters.Current.ToString());
-                if (options == null || !options.Split(',').Any(option => option.Length == 2 &&
-                    option.StartsWith(auxiliary, StringComparison.Ordinal))) return false;
+                if (!MatchesShape(characters.Current, auxiliary)) return false;
             }
             index += length;
         }
@@ -945,7 +963,8 @@ public partial class RimeLab : IDisposable
 
     // Native per-character protection, relative to the unconfirmed candidate.
     // A replay must use its own session so a delayed local review cannot affect typing.
-    internal virtual string LearnedWordMask(string text, string replayKeys = null, string scheme = null)
+    internal virtual string LearnedWordMask(string text, string replayKeys = null, string scheme = null,
+        string alternative = null)
     {
         if (replayKeys == null) return ReadMask();
         return Preview("", scheme, "", () => RimeSetInput(Session, replayKeys) != 0 ? ReadMask() : "");
@@ -954,7 +973,23 @@ public partial class RimeLab : IDisposable
         {
             const string property = "ramrempad_learned_word_mask";
             RimeSetProperty(Session, property, "");
-            RimeSetProperty(Session, "ramrempad_probe_learned_words", text);
+            const string choice = "ramrempad_context_choice", recent = "ramrempad_recent_pins";
+            string confirmed = "";
+            if (replayKeys == null && CurrentInputScheme == XiaoheSchema && root.recentPinnedWords.Count > 0 &&
+                !GetOption("private_mode"))
+                foreach (var word in root.recentPinnedWords)
+                    if (text.Contains(word.Text, StringComparison.Ordinal)) confirmed += " " + word.Keys + word.Text + " ";
+            try
+            {
+                if (alternative != null) RimeSetProperty(Session, choice, alternative);
+                if (confirmed.Length != 0) RimeSetProperty(Session, recent, confirmed);
+                RimeSetProperty(Session, "ramrempad_probe_learned_words", text);
+            }
+            finally
+            {
+                if (alternative != null) RimeSetProperty(Session, choice, "");
+                if (confirmed.Length != 0) RimeSetProperty(Session, recent, "");
+            }
             byte[] value = new byte[text.Length + 1];
             if (RimeGetProperty(Session, property, value, (UIntPtr)value.Length) == 0) return "";
             int end = Array.IndexOf(value, (byte)0);
@@ -1146,14 +1181,26 @@ public partial class RimeLab : IDisposable
         return spelling.Length is >= 1 and <= 6 ? spelling.ToString() : null;
     }
 
-    internal virtual void LearnModelWords(string baseline, string accepted, string[] syllableKeys)
+    internal virtual void LearnCommittedWords(string baseline, string accepted, string[] syllableKeys, string pins = null)
     {
-        if (string.IsNullOrEmpty(baseline) || string.IsNullOrEmpty(accepted) || baseline == accepted ||
-            syllableKeys == null || syllableKeys.Any(string.IsNullOrEmpty)) return;
-        var original = baseline.EnumerateRunes().ToArray();
+        if (string.IsNullOrEmpty(accepted) || syllableKeys == null || syllableKeys.Length == 0 ||
+            syllableKeys.Any(string.IsNullOrEmpty) || GetOption("private_mode")) return;
+        if (pins == null && (string.IsNullOrEmpty(baseline) || baseline == accepted)) return;
+        var original = (pins ?? baseline).EnumerateRunes().ToArray();
         var output = accepted.EnumerateRunes().ToArray();
         if (original.Length != output.Length || output.Length != syllableKeys.Length ||
-            !original.All(IsPhoneticCandidateLetter) || !output.All(IsPhoneticCandidateLetter)) return;
+            !output.All(IsPhoneticCandidateLetter)) return;
+        if (pins == null)
+        {
+            if (!original.All(IsPhoneticCandidateLetter)) return;
+        }
+        else
+        {
+            // The inline translator already emits a learnable phrase for up to four syllables.
+            if (output.Length <= 4 || original.All(r => r.Value == '.')) return;
+            for (int i = 0; i < output.Length; i++)
+                if (original[i].Value != '.' && original[i] != output[i]) return;
+        }
 
         string scheme = CurrentInputScheme;
         // Keep the boundary after single-letter shapes when validating learned words.
@@ -1164,12 +1211,9 @@ public partial class RimeLab : IDisposable
         if (rear >= 0)
         {
             string shape = phonetic[^1][(rear + 1)..];
-            for (int position = 0; position < shape.Length; position++)
-            {
-                int index = position;
-                if (position == 2 || !output.Any(character => AuxiliaryShapeCode(character.ToString())?
-                    .Split(',').Any(code => code.Length > index && code[index] == shape[index]) == true)) return;
-            }
+            // Both letters must match one code of one still-pending glyph.
+            if (shape.Length > 0 && !output.Where((_, i) => pins == null || original[i].Value == '.')
+                .Any(glyph => MatchesShape(glyph, shape))) return;
             phonetic[^1] = phonetic[^1][..rear];
         }
         if (UsesInlineAuxiliary(raw, scheme))
@@ -1191,16 +1235,25 @@ public partial class RimeLab : IDisposable
         {
             SetOption("transcription", traditional);
             SetOption("emoji_suggestion", false);
+            var starts = pins == null ? null : ReadWordStarts(phonetic, separator);
             int first = 0;
             for (int changed = 0; changed < characters.Length && Stopwatch.GetTimestamp() < deadline; changed++)
             {
-                if (original[changed] == output[changed]) continue;
-                var word = FindModelWord(changed, first, characters, phonetic, separator, deadline);
+                if (pins != null ? original[changed].Value == '.' : original[changed] == output[changed]) continue;
+                var word = FindModelWord(changed, first, characters, phonetic, separator, deadline, starts);
                 if (word == null) continue;
                 int row = FindLexicalCandidate(word.Value.Input, word.Value.Text, deadline);
                 if (row < 0 || RimeSelectCandidate(Session, (UIntPtr)(uint)row) == 0) continue;
-                _ = TakeCommit();
+                if (TakeCommit() != word.Value.Text) { Clear(); continue; }
                 Clear();
+                if (pins != null)
+                {
+                    string keys = string.Concat(word.Value.Input.Where(char.IsAsciiLetterLower));
+                    var recent = root.recentPinnedWords;
+                    recent.RemoveAll(previous => previous.Keys == keys);
+                    if (recent.Count >= 32) recent.RemoveAt(0);
+                    recent.Add((keys, word.Value.Text));
+                }
                 first = word.Value.End;
                 changed = first - 1;
             }
@@ -1471,11 +1524,38 @@ public partial class RimeLab : IDisposable
         finally { Clear(); }
     }
 
+    // Let the native sentence translator supply the most likely boundaries before
+    // looking at overlapping words. Its spelling can differ from the pinned text.
+    private string ReadWordStarts(string[] phonetic, string separator)
+    {
+        if (phonetic.Length > 64 || RimeSetInput(Session, string.Join(separator, phonetic)) == 0) return "";
+        const string resultProperty = "ramrempad_word_starts";
+        RimeSetProperty(Session, resultProperty, "");
+        RimeSetProperty(Session, "ramrempad_probe_word_starts", "1");
+        var result = new byte[phonetic.Length + 1];
+        if (RimeGetProperty(Session, resultProperty, result, (UIntPtr)result.Length) == 0 ||
+            Array.IndexOf(result, (byte)0) != phonetic.Length || result[0] != '1') return "";
+        return Encoding.ASCII.GetString(result, 0, phonetic.Length);
+    }
+
     private (string Input, string Text, int End)? FindModelWord(int changed, int first,
-        string[] characters, string[] phonetic, string separator, long deadline)
+        string[] characters, string[] phonetic, string separator, long deadline, string wordStarts = null)
     {
         const int maximumWordLength = 4;
-        for (int length = Math.Min(maximumWordLength, characters.Length - first); length > 0; length--)
+        int minimumLength = wordStarts == null ? 1 : 2;
+        if (!string.IsNullOrEmpty(wordStarts))
+        {
+            int start = wordStarts.LastIndexOf('1', changed);
+            int end = wordStarts.IndexOf('1', changed + 1);
+            if (end < 0) end = characters.Length;
+            if (start >= first && end - start is >= 2 and <= maximumWordLength)
+            {
+                string input = string.Join(separator, phonetic, start, end - start);
+                string text = string.Join("", characters, start, end - start);
+                if (FindLexicalCandidate(input, text, deadline) >= 0) return (input, text, end);
+            }
+        }
+        for (int length = Math.Min(maximumWordLength, characters.Length - first); length >= minimumLength; length--)
         {
             (string Input, string Text, int End)? match = null;
             int earliest = Math.Max(first, changed - length + 1);
@@ -1550,6 +1630,28 @@ public partial class RimeLab : IDisposable
         }
     }
 
+    // This is a value snapshot for one render or IPC reply. No native pointer
+    // or cached session state survives RimeFreeContext.
+    internal readonly record struct CandidatePage(string Preedit, string Selected, int Caret,
+        string[] Candidates, int Highlight, bool AtEnd)
+    {
+        internal static readonly CandidatePage Empty = new("", "", 0, Array.Empty<string>(), -1, false);
+    }
+
+    internal virtual CandidatePage ReadCandidatePage()
+    {
+        var context = new Context { DataSize = DataSize<Context>() };
+        if (RimeGetContext(Session, ref context) == 0) return CandidatePage.Empty;
+        try
+        {
+            var composition = context.Composition;
+            string preedit = ReadPreedit(composition, out string selected, out int caret);
+            return new(preedit, selected, caret, ReadCandidates(context.Menu),
+                context.Menu.Count > 0 ? context.Menu.Highlight : -1, composition.Cursor == composition.Length);
+        }
+        finally { RimeFreeContext(ref context); }
+    }
+
     public virtual bool CaretAtEnd()
     {
         var context = new Context { DataSize = DataSize<Context>() };
@@ -1574,26 +1676,41 @@ public partial class RimeLab : IDisposable
 
     internal virtual string Preedit(out string selected, out int caret)
     {
-        selected = "";
-        caret = 0;
         var context = new Context { DataSize = DataSize<Context>() };
         if (RimeGetContext(Session, ref context) == 0)
-            return "";
-        try
         {
-            var composition = context.Composition;
-            if (composition.Preedit != IntPtr.Zero && composition.SelectionStart > 0 &&
-                composition.SelectionStart <= composition.Length)
-                selected = Marshal.PtrToStringUTF8(composition.Preedit, composition.SelectionStart);
-            string text = ReadText(composition.Preedit);
-            // Rime indexes UTF-8 bytes. The displayed text can already contain
-            // confirmed Chinese characters, including supplementary ideographs.
-            caret = composition.Cursor >= composition.Length ? text.Length :
-                composition.Cursor <= 0 || text.Length == 0 ? 0 :
-                Marshal.PtrToStringUTF8(composition.Preedit, composition.Cursor).Length;
-            return text;
+            selected = "";
+            caret = 0;
+            return "";
         }
+        try { return ReadPreedit(context.Composition, out selected, out caret); }
         finally { RimeFreeContext(ref context); }
+    }
+
+    private static string ReadPreedit(Composition composition, out string selected, out int caret)
+    {
+        selected = "";
+        if (composition.Preedit != IntPtr.Zero && composition.SelectionStart > 0 &&
+            composition.SelectionStart <= composition.Length)
+            selected = Marshal.PtrToStringUTF8(composition.Preedit, composition.SelectionStart);
+        string text = ReadText(composition.Preedit);
+        // Rime indexes UTF-8 bytes. The displayed text can already contain
+        // confirmed Chinese characters, including supplementary ideographs.
+        caret = composition.Cursor >= composition.Length ? text.Length :
+            composition.Cursor <= 0 || text.Length == 0 ? 0 :
+            Marshal.PtrToStringUTF8(composition.Preedit, composition.Cursor).Length;
+        return text;
+    }
+
+    internal virtual string CandidateCoverage(int count, int highlight)
+    {
+        if (count is < 1 or > 128 || highlight < 0 || highlight >= count) return "";
+        const string property = "ramrempad_coverage";
+        RimeSetProperty(Session, property, "");
+        RimeSetProperty(Session, "ramrempad_probe_coverage", FormattableString.Invariant($"{count}:{highlight}"));
+        byte[] value = new byte[count + 1];
+        return RimeGetProperty(Session, property, value, (UIntPtr)value.Length) != 0
+            ? Encoding.ASCII.GetString(value, 0, count) : "";
     }
 
     internal virtual int ConfirmedKeyCount()
@@ -1632,22 +1749,21 @@ public partial class RimeLab : IDisposable
         var context = new Context { DataSize = DataSize<Context>() };
         if (RimeGetContext(Session, ref context) == 0)
             return Array.Empty<string>();
-        try
+        try { return ReadCandidates(context.Menu); }
+        finally { RimeFreeContext(ref context); }
+    }
+
+    private static string[] ReadCandidates(Menu menu)
+    {
+        if (menu.Count == 0) return Array.Empty<string>();
+        int size = Marshal.SizeOf<Candidate>();
+        var result = new string[menu.Count];
+        for (int i = 0; i < menu.Count; i++)
         {
-            int count = context.Menu.Count;
-            int size = Marshal.SizeOf<Candidate>();
-            var result = new string[count];
-            for (int i = 0; i < count; i++)
-            {
-                Candidate candidate = Marshal.PtrToStructure<Candidate>(context.Menu.Candidates + i * size);
-                result[i] = ReadText(candidate.Text);
-            }
-            return result;
+            Candidate candidate = Marshal.PtrToStructure<Candidate>(menu.Candidates + i * size);
+            result[i] = ReadText(candidate.Text);
         }
-        finally
-        {
-            RimeFreeContext(ref context);
-        }
+        return result;
     }
 
     private string[] FirstCandidates(int count) => CandidateTexts().Take(count).ToArray();
@@ -1673,6 +1789,7 @@ public partial class RimeLab : IDisposable
         disposed = true;
         if (root == this)
         {
+            englishWords?.Save();
             foreach (var child in children.ToArray()) child.Dispose();
         }
         else

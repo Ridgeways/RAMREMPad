@@ -528,7 +528,10 @@ public sealed partial class TypingWindow
             await Confirm('.', sentence + "。");
             await ShapeFirst("lowfti");
             await Type(";qb");
-            Require(input.CurrentCandidate() == sentence, "同串间接辅和后辅筛冲突 · " + input.CurrentCandidate());
+            Require(input.CurrentCandidate() == null && (await Send(' ')) is { Composing: true, Commit.Length: 0 },
+                "后辅筛匹配了已锁定的字或上屏了未匹配的原码");
+            Require((await Send(BackSpace)).Handled && (await Send(BackSpace)).Handled &&
+                input.CurrentCandidate() == sentence, "删除后辅码后未保留间接辅选字");
             await Confirm('1', sentence);
             report($"无编辑器 · 数字与 Tab 透传 · 声调、标点、后辅筛、间接辅同句、Tab 双向切分 · {sentence}");
 

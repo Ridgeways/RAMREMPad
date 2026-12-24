@@ -489,6 +489,7 @@ public sealed partial class CandidatePopup : IDisposable
 
     internal string ShapeHintAt(int index) => current?.ShapeHintAt(index);
     internal (string Text, int Caret) DisplayedPreedit => (current?.Preedit, current?.PreeditCaret ?? -1);
+    internal int DisplayedHighlight => trayChoices.FindIndex(cell => cell.Visible && cell.Active);
 
     internal void ApplyCurrentTheme()
     {
@@ -771,6 +772,29 @@ public sealed partial class CandidatePopup : IDisposable
         finally { surface.ResumeLayout(); }
     }
 
+    private void UpdateTrayFocus(Menu previous, Menu menu)
+    {
+        if (previous.Highlight != menu.Highlight)
+        {
+            SetActive(previous.Highlight, false);
+            SetActive(menu.Highlight, true);
+        }
+        if (previous.PreeditCaret != menu.PreeditCaret || !caretBlink.Enabled)
+        {
+            trayHeader.PreeditCaret = menu.PreeditCaret;
+            ResetPreeditCaret();
+            trayHeader.Invalidate();
+        }
+
+        void SetActive(int index, bool active)
+        {
+            if ((uint)index >= (uint)menu.Candidates.Length) return;
+            var cell = trayChoices[index];
+            cell.Active = active;
+            cell.Invalidate();
+        }
+    }
+
     private void DrawTray(Menu menu, Menu previous)
     {
         if (!TryGetTrayPlacement(out var visible, out var caret))
@@ -778,6 +802,20 @@ public sealed partial class CandidatePopup : IDisposable
             caretBlink.Stop();
             surface.Hide();
             if (owner is Floating) owner.Hide();
+            return;
+        }
+        bool sameText = previous != null && previous.Preedit == menu.Preedit;
+        bool sameSpelling = sameText && previous.PreeditCaret == menu.PreeditCaret;
+        if (!sameSpelling) wheelRemainder = 0;
+        bool sameLabels = sameText && previous.Candidates.SequenceEqual(menu.Candidates) &&
+            previous.ShapeHints.SequenceEqual(menu.ShapeHints);
+        // Draw has already replaced the click handler. If the whole page fits,
+        // moving the highlight or caret cannot change any measured bounds.
+        if (sameLabels && reservedTrayWidth > 0 && surface.Visible && owner is not Floating { ClientPainted: true } &&
+            lastTrayScale == PixelScale && lastTrayCaret == caret && lastTrayViewport == visible &&
+            trayRows.AutoScrollMinSize.Height <= trayViewport.Height)
+        {
+            UpdateTrayFocus(previous, menu);
             return;
         }
         // A search flyout may replace a bottom field with an upper one
@@ -788,10 +826,7 @@ public sealed partial class CandidatePopup : IDisposable
         lastTrayCaret = caret;
         lastTrayViewport = visible;
         int edge = Pixels(6);
-        bool sameSpelling = previous != null && previous.Preedit == menu.Preedit && previous.PreeditCaret == menu.PreeditCaret;
-        if (!sameSpelling) wheelRemainder = 0;
-        bool sameContent = sameSpelling && previous.Highlight == menu.Highlight
-            && previous.Candidates.SequenceEqual(menu.Candidates) && previous.ShapeHints.SequenceEqual(menu.ShapeHints);
+        bool sameContent = sameSpelling && sameLabels && previous.Highlight == menu.Highlight;
         int scrollOffset = -trayRows.AutoScrollPosition.Y;
         Size previousViewport = trayViewport.Size;
         Font oldChoiceFont = null, oldPreeditFont = null;

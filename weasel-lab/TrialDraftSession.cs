@@ -24,6 +24,7 @@ internal sealed partial class TrialDraftSession : IDisposable
     {
         public int End => Start + Length;
         public bool RawLetters { get; init; }
+        internal bool LiteralEnglish { get; init; }
         public int ConvertedPrefixLength { get; init; }
         public bool Locked => Choice != Selection.None;
         internal bool AutoProtected { get; init; }
@@ -427,6 +428,62 @@ internal sealed partial class TrialDraftSession : IDisposable
             sample.SelectParagraphs(ids[index], extend, ids[3]);
     }
 
+    internal void RecordEnglish(int start, int length, string scheme)
+    {
+        codes.Add(new Code(start, length, "", Selection.None, null, scheme) { LiteralEnglish = true });
+    }
+
+    // Align the actual mixed candidate, not an old highlighted row. A Han
+    // glyph consumes one pair, a literal consumes its exact letters.
+    internal static List<(int First, int Last, int Key)> MixedWords(string text, string keys)
+    {
+        var words = new List<(int First, int Last, int Key)>();
+        int position = 0, key = 0;
+        while (position < text.Length)
+        {
+            if (char.IsAsciiLetter(text[position]))
+            {
+                int first = position++;
+                while (position < text.Length && char.IsAsciiLetter(text[position])) position++;
+                int width = position - first;
+                if (width < 2 || key + width > keys.Length ||
+                    !keys.AsSpan(key, width).Equals(text.AsSpan(first, width), StringComparison.OrdinalIgnoreCase))
+                    return null;
+                words.Add((first, position, key));
+                key += width;
+            }
+            else
+            {
+                if (!Rune.TryGetRuneAt(text, position, out var glyph) || !HanText.IsHan(glyph.Value)) return null;
+                position += glyph.Utf16SequenceLength;
+                key += 2;
+            }
+        }
+        if (words.Count == 0 || !keys.All(char.IsAsciiLetter)) return null;
+        // The final initial can already have a candidate, but no complete
+        // pronunciation. Do not attribute its guessed vowel to the user.
+        return key == keys.Length || key == keys.Length + 1 && words[^1].Last < text.Length ? words : null;
+    }
+
+    private bool RecordMixedWord(int start, string text, string keys, Selection choice)
+    {
+        var words = MixedWords(text, keys);
+        if (words == null) return false;
+        int position = 0, key = 0;
+        foreach (var word in words)
+        {
+            if (position < word.First)
+                RecordCommit(start + position, text[position..word.First], keys[key..word.Key], choice, null);
+            RecordEnglish(start + word.First, word.Last - word.First, RimeLab.XiaoheSchema);
+            position = word.Last;
+            key = word.Key + word.Last - word.First;
+        }
+        int end = text.Length;
+        int remaining = keys.Length - key;
+        if (remaining % 2 != 0) end -= char.IsLowSurrogate(text[^1]) ? 2 : 1;
+        if (position < end) RecordCommit(start + position, text[position..end], keys[key..(keys.Length - remaining % 2)], choice, null);
+        return true;
+    }
     public void RecordCommit(int start, string text, string keys, Selection choice, string preedit,
         string scheme = RimeLab.XiaoheSchema, string fixedCharacters = null)
     {
@@ -435,6 +492,10 @@ internal sealed partial class TrialDraftSession : IDisposable
         // a converted prefix. Keep the source scheme with this range across edits.
         int end = text.Length;
         while (end > 0 && (char.IsPunctuation(text[end - 1]) || char.IsWhiteSpace(text[end - 1]))) end--;
+        if (scheme == RimeLab.XiaoheSchema && (preedit?.Contains('‘') == true ||
+            (choice is Selection.Number or Selection.Pointer && text[..end].Any(c => !char.IsAsciiLetter(c)))) &&
+            text.Any(char.IsAsciiLetter) &&
+            RecordMixedWord(start, text[..end], keys, choice)) return;
         int raw = end;
         while (raw > 0 && char.IsAsciiLetterLower(text[raw - 1])) raw--;
         if (end - raw is >= 2 and <= 64 &&
@@ -570,6 +631,15 @@ internal sealed partial class TrialDraftSession : IDisposable
 
     public Code[] CodesFor(int start, int length) => codes
         .Where(item => item.Start >= start && item.End <= start + length).OrderBy(item => item.Start).ToArray();
+
+    internal TrialEnglishSpan[] EnglishSpans(int start, int length)
+    {
+        var ranges = codes.Where(c => c.LiteralEnglish && c.Start < start + length && c.End > start)
+            .Select(c => new TrialEnglishSpan(Math.Max(0, c.Start - start),
+                Math.Min(start + length, c.End) - Math.Max(start, c.Start)))
+            .OrderBy(span => span.Offset).ToArray();
+        return ranges.Length == 0 ? null : ranges;
+    }
 
     public void RestoreCodes(int start, IEnumerable<Code> relative) =>
         codes.AddRange(relative.Select(code => code with { Start = start + code.Start }));

@@ -27,7 +27,7 @@ $mintFiles = @(
     'dicts/rime_mint.ext.dict.yaml', 'dicts/other_kaomoji.dict.yaml', 'dicts/rime_ice.others.dict.yaml',
     'dicts/rime_ice.en.dict.yaml', 'dicts/rime_ice.en_ext.dict.yaml', 'dicts/rime_ice.cn_en_flypy.txt',
     'dicts/wubi98_base.dict.yaml',
-    'lua/auxCode_filter.lua', 'lua/autocap_filter.lua',
+    'lua/autocap_filter.lua',
     'lua/chineseLunarCalendar_translator.lua', 'lua/codeLengthLimit_processor.lua', 'lua/corrector_filter.lua',
     'lua/force_gc.lua', 'lua/mint_calculator_translator.lua', 'lua/number_translator.lua',
     'lua/reduce_english_filter.lua', 'lua/select_character.lua', 'lua/shijian.lua', 'lua/super_preedit.lua',
@@ -164,7 +164,7 @@ patch:
   "reverse_lookup/prism": double_pinyin_flypy
 '@
     Enable-WeaselTone (Join-Path $user 'double_pinyin_flypy.schema.yaml')
-    Set-WeaselOptionalAuxiliaryFilter (Join-Path $user 'lua/auxCode_filter.lua')
+    Copy-Item -LiteralPath (Join-Path $lab 'auxCode_filter.lua') -Destination (Join-Path $user 'lua')
     Copy-Item -LiteralPath (Join-Path $lab 'xiaohe_tone.lua') -Destination (Join-Path $user 'lua')
     Copy-Item -LiteralPath (Join-Path $lab 'xiaohe_inline_aux.lua') -Destination (Join-Path $user 'lua')
     Copy-Item -LiteralPath (Join-Path $lab 'ramrempad_learning.lua') -Destination (Join-Path $user 'lua')

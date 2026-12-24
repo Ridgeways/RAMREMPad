@@ -146,6 +146,7 @@ public sealed partial class TypingWindow
         var request = new TrialCloudRequest(text, readings.Select(entry => entry.Pinyin).ToArray(), before, after)
         {
             Kind = sentence ? TrialReviewKind.AutoSentence : TrialReviewKind.AutoProofread,
+            EnglishSpans = draft.EnglishSpans(start, length),
             ProtectedOffsets = locked, BeforeStart = start - before.Length, StableBeforeLength = stable,
             CodeOffsets = readings.Select(entry => entry.Offset).ToArray()
         };
@@ -201,11 +202,11 @@ public sealed partial class TypingWindow
             string result = candidate != null
                 ? await ReviewWithLocalCandidatesAsync(candidate, request, tab.Session.CodesFor(start, body.Length), start, ticket.Token)
                 : await decoder(request, ticket.Token);
-            if (ticket.IsCancellationRequested || Disposing || IsDisposed || item.Stale) return;
+            if (ticket.IsCancellationRequested || !tab.Open || item.Stale) return;
             if (sentence && (result == null || TrialDraftSession.CloudReviewBodyLength(result) == body.Length &&
                 result.AsSpan(0, body.Length).SequenceEqual(body)))
             {
-                if (!tab.Session.AutoQueue.Empty && DraftAutoOptions.Enabled && AutoReviewConfigured && SameAutomaticModel())
+                if (!tab.Session.AutoQueue.Empty && tab.Owner.DraftAutoOptions.Enabled && tab.Owner.AutoReviewConfigured && tab.Owner.SameAutomaticModel())
                     tab.Session.AutoQueue.RememberSentence(item.Start, item.Length, request.Before, request.After);
                 return;
             }
@@ -228,18 +229,18 @@ public sealed partial class TypingWindow
         catch (OperationCanceledException) when (ticket.IsCancellationRequested) { }
         catch (Exception error)
         {
-            if (!ticket.IsCancellationRequested && !Disposing && !IsDisposed)
+            if (!ticket.IsCancellationRequested && tab.Open)
             {
                 string title = sentence ? "自动改句失败" : "自动校对失败";
                 string detail = error is InvalidOperationException ? error.Message : sentence ? "本句已跳过。" : "本批已跳过。";
-                SetDraftCloudStatus($"{title} · {detail}", title, tab);
+                tab.Owner.SetDraftCloudStatus($"{title} · {detail}", title, tab);
             }
         }
         finally
         {
             item.Request = null;
             if (!queued) tab.Session.Reviews.Remove(item);
-            if (!Disposing && !IsDisposed && tab == activeDraftTab) UpdateDraftCloudFooter();
+            if (tab.Active) tab.Owner.UpdateDraftCloudFooter();
         }
     }
 

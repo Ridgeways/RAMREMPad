@@ -16,7 +16,7 @@ public sealed partial class TypingWindow
     private int? draftPendingZoom;
     private int draftZoomPreview;
     private long draftZoomInputTime;
-    private (int Index, int Y, bool AtEnd)? draftZoomAnchor;
+    private DraftReadingPosition? draftZoomAnchor;
     private Timer draftZoomTimer;
     private Font draftBaseUiFont;
     private Font draftScaledUiFont;
@@ -72,16 +72,34 @@ public sealed partial class TypingWindow
         return true;
     }
 
+    // Reflow changes the pixel offset of every following line. Anchor zoom and
+    // window moves to the first visible source character, or to the document end.
+    private readonly record struct DraftReadingPosition(int Index, int Y, bool AtEnd)
+    {
+        internal static DraftReadingPosition? Capture(TrialDocumentEditor document)
+        {
+            if (!document.IsHandleCreated || document.ClientSize.Height <= 0) return null;
+            int first = document.GetCharIndexFromPosition(Point.Empty);
+            int scroll = document.GetViewport().Y;
+            return new(first, document.GetPositionFromSourceIndex(first).Y,
+                scroll > 0 && scroll >= document.WritingScrollMaximum - 1);
+        }
+
+        internal void Restore(TrialDocumentEditor document)
+        {
+            Point viewport = document.GetViewport();
+            int after = document.GetPositionFromSourceIndex(Index).Y;
+            int y = AtEnd ? document.WritingScrollMaximum : Math.Max(0, viewport.Y + after - Y);
+            if (y != viewport.Y) document.RestoreViewport(new Point(viewport.X, y));
+        }
+    }
+
     private void AnchorDraftZoom()
     {
         var document = DraftEditor;
         document.StopWritingMotion();
         HideDraftInlineForMotion();
-        if (!document.IsHandleCreated || document.ClientSize.Height <= 0) return;
-        int first = document.GetCharIndexFromPosition(Point.Empty);
-        int scroll = document.GetViewport().Y;
-        draftZoomAnchor = (first, document.GetPositionFromSourceIndex(first).Y,
-            scroll > 0 && scroll >= document.WritingScrollMaximum - 1);
+        draftZoomAnchor = DraftReadingPosition.Capture(document);
     }
 
     private void SetDraftUiZoom(int percent, bool persist = true, bool preview = false)
@@ -134,7 +152,7 @@ public sealed partial class TypingWindow
             }
             finally { document.EndZoomLayout(); }
 
-            RestoreDraftZoomAnchor(document);
+            draftZoomAnchor?.Restore(document);
         }
         finally
         {
@@ -148,22 +166,13 @@ public sealed partial class TypingWindow
             // RichEdit may move an unselected caret into view inside its first
             // WM_PAINT after a resize. Finish that paint before settling the anchor.
             document.Update();
-            RestoreDraftZoomAnchor(document);
+            draftZoomAnchor?.Restore(document);
         }
         QueueDraftChrome();
         if (preview) return;
         draftZoomAnchor = null;
         QueueDraftInlineBar();
         popup.RefreshScale();
-    }
-
-    private void RestoreDraftZoomAnchor(TrialDocumentEditor document)
-    {
-        if (draftZoomAnchor is not { } anchor) return;
-        Point viewport = document.GetViewport();
-        int after = document.GetPositionFromSourceIndex(anchor.Index).Y;
-        int y = anchor.AtEnd ? document.WritingScrollMaximum : Math.Max(0, viewport.Y + after - anchor.Y);
-        if (y != viewport.Y) document.RestoreViewport(new Point(viewport.X, y));
     }
 
     private void ResizeDraftWindowContent(int percent)

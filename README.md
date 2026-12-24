@@ -42,7 +42,7 @@ RAMREMPad 是一款面向长文写作和大模型交互的 Windows Markdown 编�
 
 - **复制一段**　点左侧图标，或按 `Ctrl+Shift+C`。选多段时在顶部勾段号，按原文顺序一次复制。
 - **管理提示词**　把任务标为待办，做完一项勾一项。复制单条待办时可自动去掉方框，保留正文。
-- **整理长文**　拖动整段调整顺序，按 `Ctrl+E` 在 Markdown 渲染和源码视图间切换。双击段号可跳到长文中的对应位置。
+- **整理长文**　拖动整段调整顺序，双击段号跳到对应位置。按 `Ctrl+E` 切换 Markdown 渲染和源码视图。把标签页拖出窗口，就能并排对照两份文档。
 
 这些操作无需接入模型。复制只写入剪贴板，粘贴到哪里、何时发送都由你决定。[查看段落操作](docs/guide.md#段落复制)
 
@@ -50,7 +50,7 @@ RAMREMPad 是一款面向长文写作和大模型交互的 Windows Markdown 编�
 
 需要 64 位 Windows 和 [.NET 8 Desktop Runtime（x64）](https://dotnet.microsoft.com/zh-cn/download/dotnet/8.0)。在[最新正式版](https://github.com/Ridgeways/RAMREMPad/releases/latest)选择文件名以 `windows-x64.msi` 结尾的安装包，或完整解压以 `windows-x64.zip` 结尾的便携包，打开 `RAMREMPad.exe`。
 
-- **直接使用**　内置 Rime，支持全拼和八种双拼。打字、写 Markdown 和按段复制都无需配置模型或安装系统输入法。个人形码表按需导入。
+- **直接使用**　内置 Rime，支持全拼和八种双拼。小鹤双拼还支持[中英混输和英文学习](docs/guide.md#中英混输与英文学习)。个人形码表按需导入。打字、写 Markdown 和按段复制都无需配置模型或安装系统输入法。
 - **接入模型**　[手动改句](docs/guide.md#上屏并改句)与[本地预测](docs/guide.md#在新电脑配置本地预测)可以单独配置。云端请求可能含正文、拼音、上下文和最多 12 条匹配的个人短词。开启云端自动校对可能发送整篇可校对正文。[查看发送范围](docs/privacy.md#按操作查看发送范围)
 - **在其他应用中打字**　[Windows 系统输入法 RAMREM](docs/guide.md#windows-系统输入法)是默认关闭的可选组件，安装需管理员授权。可用 Rime 和符合条件的本地预测，**暂不支持云端异步改句**。
 

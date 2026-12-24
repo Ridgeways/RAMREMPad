@@ -272,7 +272,9 @@ static void run(bool withModel) {
     type("wh9lowfti");
     key(VK_TAB);
     type("/qb;qb");
+    key(VK_SPACE);  // The only matching position is pinned. No raw fallback.
     check(store->text.empty(), "preedit must not write into the document");
+    key(VK_BACK); key(VK_BACK);
     key(VK_SPACE);
     check(store->text==L"网络问题", "mixed-shape commit");
     type("xkma9;qa.");

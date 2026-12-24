@@ -21,6 +21,9 @@ internal sealed class DraftReviewLearning(RimeLab lab) : IDisposable
     internal bool HasMarkers => HasPending || retained.Count > 0;
     internal bool Ready => HasPending && words[0].Sequence < sequence && Environment.TickCount64 >= words[0].Due;
 
+    // A tab can outlive the input session of its original window.
+    internal void AttachInputSession(RimeLab session) => lab = session;
+
     internal void Track(TrialDraftSession.Review owner, RimeLab.ReviewWord word, int start, bool defer)
     {
         var item = new Tracked(owner, word, start, Environment.TickCount64 + DelayMs, sequence);
@@ -220,12 +223,12 @@ public sealed partial class TypingWindow
         {
             var first = codes[i];
             if (protectSelections && (first.Locked || first.AutoProtected)) locked.Add(first.Start - start);
-            if (!lab.HasReviewPreferredWords || first.RawLetters) continue;
+            if (!lab.HasReviewPreferredWords || first.RawLetters || first.LiteralEnglish) continue;
             string keys = first.Keys;
             for (int j = i + 1; j < codes.Length && j < i + 4; j++)
             {
                 var next = codes[j];
-                if (next.RawLetters || next.Start != codes[j - 1].End || first.Scheme != next.Scheme) break;
+                if (next.RawLetters || next.LiteralEnglish || next.Start != codes[j - 1].End || first.Scheme != next.Scheme) break;
                 keys += first.Scheme == RimeLab.FullPinyinSchema ? "'" + next.Keys : next.Keys;
                 string term = lab.ReviewPreferredWord(keys, first.Scheme);
                 if (term == null || !(source ?? draft.Text).AsSpan(first.Start, next.End - first.Start).SequenceEqual(term)) continue;
