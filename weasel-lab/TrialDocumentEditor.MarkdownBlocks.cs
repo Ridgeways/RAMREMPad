@@ -10,7 +10,7 @@ public sealed partial class TrialDocumentEditor
     private int editingBlock = -1;
     private bool hadBlockSelection;
     private bool hasRules;
-    private bool HasBlockPreview => IsRendered && (hasRules || tables.Count != 0);
+    private bool HasBlockPreview => IsRendered && (hasRules || tables.Count != 0 || imageLines.Count != 0);
 
     private int FirstMathAfter(int position)
     {
@@ -62,7 +62,9 @@ public sealed partial class TrialDocumentEditor
     internal bool InTable(int position) => TableAt(position) != null;
 
     internal bool IsLiteralPosition(int position) =>
-        IsCodeBlockPosition(position) || InMath(position) || InTable(position);
+        IsCodeBlockPosition(position) || InMath(position) || InTable(position) ||
+        (imageLines.Count != 0 && (uint)position <= (uint)lastDocument.Length &&
+            imageLines.ContainsKey(LineStart(lastDocument, position)));
 
     // Inserting or removing a closing delimiter can change the interpretation
     // of earlier lines as well. Invalidate the old and new spans together.
@@ -117,7 +119,7 @@ public sealed partial class TrialDocumentEditor
 
     private void UpdateBlockEditing()
     {
-        if (replacingDocument || (!hasRules && tables.Count == 0)) return;
+        if (replacingDocument || (!hasRules && tables.Count == 0 && imageLines.Count == 0)) return;
         bool selected = SelectionLength != 0;
         bool selectionChanged = selected || hadBlockSelection;
         hadBlockSelection = selected;
@@ -217,10 +219,18 @@ public sealed partial class TrialDocumentEditor
 
     private bool BeginBlockEdit(Point point)
     {
-        if (lastDocument.Length == 0 || !ClientRectangle.Contains(point)) return false;
+        if (lastDocument.Length == 0 || TextLength != lastDocument.Length || !ClientRectangle.Contains(point)) return false;
         int hit = GetCharIndexFromPosition(point);
         int line = LineStart(lastDocument, hit);
         int end = LineEnd(lastDocument, line);
+        if (imageLines.ContainsKey(line) && point.Y >= GetPositionFromSourceIndex(line).Y && point.Y < AfterBlockLine(end))
+        {
+            StopWritingMotion();
+            Focus();
+            SetSourceSelection(line, end - line);
+            Invalidate();
+            return true;
+        }
         DraftTable table = TableAt(hit);
         int row = 0, column = 0;
         if (table != null)

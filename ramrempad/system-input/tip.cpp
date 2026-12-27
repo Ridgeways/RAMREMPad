@@ -1,14 +1,17 @@
 #include "client.h"
 #include "keys.h"
 #include "field.h"
+#include "document.h"
 #include "languagebar.h"
 #include "searchview.h"
+#include "candidateui.h"
 
 namespace rrp {
-static LONG live = 0;
 #ifdef RRP_TEST_CLIENT
 static Ptr<ITfKeyEventSink> testKeys;
 static bool testSearch = false;
+static bool testInserting = false;
+static bool testBeforeEditSink = false;
 static SearchView* testView = nullptr;
 #endif
 static constexpr GUID extended = {0x6e4e2102,0xf9cd,0x433d,{0xb4,0x96,0x30,0x3c,0xe0,0x3a,0x65,0x07}};
@@ -20,15 +23,6 @@ struct ProcessorEx : ITfTextInputProcessor {
 static constexpr GUID layoutSinkId = {0x2af2d06a,0xdd5b,0x4927,{0xa0,0xb4,0x54,0xf1,0x9c,0x91,0xfa,0xde}};
 struct LayoutSink : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE OnLayoutChange(ITfContext*, int, ITfContextView*) = 0;
-};
-
-class Counted {
-    LONG refs = 1;
-protected:
-    Counted() { InterlockedIncrement(&live); }
-    virtual ~Counted() { InterlockedDecrement(&live); }
-    ULONG retain() { return InterlockedIncrement(&refs); }
-    ULONG drop() { ULONG n = InterlockedDecrement(&refs); if (!n) delete this; return n; }
 };
 
 class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEventSink, public ITfThreadMgrEventSink,
@@ -70,7 +64,11 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
     HWND timerWindow = nullptr, field = nullptr;
     uint64_t generation = 1;
     Client pipe;
+    // No span, retained range or selection lookup until a link is negotiated.
+    std::unique_ptr<DocumentSpan> document;
     SearchView searchView;
+    Ptr<CandidateUI> candidates;
+    bool uiOnly = false;
     bool advised = false, composing = false, busy = false;
     HWND shiftField = nullptr;
     Ptr<ITfContext> shiftContext;
@@ -108,14 +106,31 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         shiftContext.reset();
     }
 
-    void cancel() {
+    void endUI() {
+        if (!candidates) return;
+        Ptr<CandidateUI> closing;
+        closing.reset(candidates.get());
+        candidates.reset();
+        closing->end();
+    }
+    void updateUI(Response& response) {
+        if (!composing) { endUI(); return; }
+        if (!candidates || !response.page) return;
+        Ptr<CandidateUI> updating;
+        updating.reset(candidates.get()); // the sink may change focus synchronously
+        updating->update(response.page);
+    }
+    bool delegated() const { return candidates && candidates->delegated(); }
+
+    void cancel(bool declined = false) {
         ++generation;
         clearShift();
         composing = false;
         watch(false);
         searchView.destroy();
         field = nullptr;
-        pipe.close(); // host discards the uncommitted suffix on disconnect
+        pipe.discardSession(declined); // host discards the uncommitted suffix on disconnect
+        if (document) document->clear();
         selection.reset();
         DWORD cookie = editCookie, layout = layoutCookie;
         editCookie = layoutCookie = TF_INVALID_COOKIE;
@@ -125,6 +140,7 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
             if (layout != TF_INVALID_COOKIE) source->UnadviseSink(layout);
         }
         active.reset();
+        endUI();
     }
 
     bool current(ITfContext* ctx, const Packet& packet) const {
@@ -159,30 +175,70 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         }
         Ptr<ITfInsertAtSelection> insert;
         if (!insert.query(ctx)) return S_FALSE;
+        if (!candidates && packet.command == Command::Key) {
+            Ptr<CandidateUI> opening;
+            *opening.put() = new(std::nothrow) CandidateUI;
+            if (opening && opening->begin(manager.get(), ctx)) {
+                if (!current(ctx, packet)) { opening->end(); return S_FALSE; }
+                candidates.reset(opening.get());
+            } else if (uiOnly) return S_FALSE;
+        }
         if (packet.command != Command::Pick) locate(ctx, cookie, caret.get(), field, packet);
         bool displayHere = pipe.inContainer();
 #ifdef RRP_TEST_CLIENT
         displayHere = testSearch;
         testView = &searchView;
 #endif
-        if (displayHere && searchView.prepare(ctx, field)) packet.modifiers |= withPopup;
+        packet.modifiers &= ~(withPopup | withCandidatePage);
+        if (delegated()) {
+            searchView.destroy();
+            packet.modifiers |= withCandidatePage;
+        } else if (displayHere && searchView.prepare(ctx, field)) packet.modifiers |= withPopup;
         origin = {};
         ClientToScreen(field, &origin);
         moved = false;
         if (!current(ctx, packet)) return S_FALSE;
         Response response{};
         Surroundings nearby;
+        auto eligible = [&] {
+            return !console && !displayHere && !selected.style.fInterimChar && linkedField(access);
+        };
+        DocumentPosition* position = nullptr;
+        if (document && pipe.linked() && eligible()) {
+            bool unchanged = selection && editCookie != TF_INVALID_COOKIE &&
+                packet.command == Command::Key && packet.key >= 'a' && packet.key <= 'z' && !packet.modifiers;
+            position = document->position(pipe, ctx, cookie, range.get(), unchanged);
+        }
         BOOL collapsed = FALSE;
         bool include = composing && selection && !console && !selected.style.fInterimChar &&
             access == FieldAccess::Text && pipe.mayRead(packet) &&
             range->IsEqualStart(cookie, range.get(), TF_ANCHOR_END, &collapsed) == S_OK && collapsed &&
             readSurroundings(ctx, cookie, caret.get(), nearby);
-        if (!current(ctx, packet) || !pipe.send(packet, response, include ? &nearby : nullptr) ||
+        if (!current(ctx, packet) || !pipe.send(packet, response, include ? &nearby : nullptr, position) ||
             !current(ctx, packet)) return S_FALSE;
+        if (pipe.linked() && eligible()) {
+            if (!document) document.reset(new(std::nothrow) DocumentSpan);
+            else if (!position || (response.flags & 64)) { document->clear(); position = nullptr; }
+        } else if (document) {
+            document.reset();
+            position = nullptr;
+        }
         if (response.length) {
             Ptr<ITfRange> inserted;
+#ifdef RRP_TEST_CLIENT
+            testInserting = true;
+#endif
             HRESULT hr = insert->InsertTextAtSelection(cookie, 0, response.text, (LONG)response.length, inserted.put());
+#ifdef RRP_TEST_CLIENT
+            testInserting = false;
+#endif
             if (FAILED(hr)) return hr;
+            if (document) {
+                if (hr == S_OK && response.eaten() && generation == packet.context)
+                    document->inserted(pipe, ctx, cookie, inserted.get(), packet, response,
+                        position ? *position : DocumentPosition{});
+                else document->clear();
+            }
             if (inserted && SUCCEEDED(inserted->Collapse(cookie, TF_ANCHOR_END))) {
                 TF_SELECTION after{inserted.get(), {TF_AE_END, FALSE}};
                 ctx->SetSelection(cookie, 1, &after);
@@ -195,6 +251,7 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         if (searchView.available()) searchView.present(response);
         watch(composing);
         if (packet.command == Command::Toggle && eaten) setEnglish(response.english());
+        updateUI(response);
         return S_OK;
     }
 
@@ -226,7 +283,7 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
 #endif
         bool eaten = ok && edit->eaten;
         edit->Release();
-        if (!ok) cancel();
+        if (!ok) cancel(hr == S_OK && result == S_FALSE);
         return eaten;
     }
 
@@ -234,11 +291,13 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         if (!composing || busy || !active) return;
         if (GetFocus() != field) { cancel(); return; }
         Packet p;
-        if (searchView.takePointer(p)) { execute(active.get(), p); return; }
+        if (delegated()) searchView.destroy();
+        else if (searchView.takePointer(p)) { execute(active.get(), p); return; }
         p.command = Command::Check;
         p.context = generation;
         p.window = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(field));
-        if (searchView.available()) {
+        if (delegated()) p.modifiers |= withCandidatePage;
+        else if (searchView.available()) {
             p.modifiers |= withPopup;
             p.key = searchView.revision();
         }
@@ -247,6 +306,8 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         // A pointer commit stays queued until its original field is checked.
         if (!pipe.send(p, state) || (!state.eaten() && !state.composing())) { cancel(); return; }
         if (searchView.available()) searchView.present(state);
+        updateUI(state);
+        if (generation != p.context || !active) return;
         POINT now{};
         ClientToScreen(field, &now);
         if (!state.eaten() && !moved && now.x == origin.x && now.y == origin.y) return;
@@ -263,6 +324,7 @@ class Service final : public ProcessorEx, public LanguageBar, public ITfKeyEvent
         if (restricted || busy || !manager) return false;
         HWND hwnd = GetFocus();
         if (active && (active.get() != ctx || field != hwnd)) cancel();
+        if (document && document->active()) document->key(vk, composing, down(VK_CONTROL));
         if (shiftKey(vk)) {
             if (!(flags & (1u << 30))) {
                 clearShift();
@@ -345,6 +407,7 @@ public:
         if (!mgr) return E_INVALIDARG;
         if (manager) Deactivate();
         restricted = (flags & TF_TMAE_SECUREMODE) != 0;
+        uiOnly = (flags & TF_TMAE_UIELEMENTENABLEDONLY) != 0;
         console = (flags & TF_TMAE_CONSOLE) != 0;
         if (restricted) return S_OK;
         manager.reset(mgr);
@@ -416,8 +479,21 @@ public:
         if (active.get() == ctx) moved = true;
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* ctx, TfEditCookie, ITfEditRecord* record) override {
+    HRESULT STDMETHODCALLTYPE OnEndEdit(ITfContext* ctx, TfEditCookie cookie, ITfEditRecord* record) override {
+#ifdef RRP_TEST_CLIENT
+        testBeforeEditSink = false;
+#endif
         BOOL changed = FALSE;
+        // A browser can switch fields without replacing its window or TSF
+        // context. Drop the prior session if it has become a protected field.
+        if (!busy && ctx == active.get() && (composing || (document && document->active())) &&
+            (field != GetFocus() || !usable(ctx, field) ||
+             (selection && fieldAccess(ctx, cookie, selection.get()) == FieldAccess::Blocked))) {
+            cancel();
+            return S_OK;
+        }
+        if (document && document->active() && !busy && ctx == active.get() && record && field == GetFocus())
+            document->changed(pipe, ctx, cookie, record);
         if (!busy && composing && ctx == active.get() && record &&
             SUCCEEDED(record->GetSelectionStatus(&changed)) && changed) cancel();
         return S_OK;

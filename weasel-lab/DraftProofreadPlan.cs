@@ -50,6 +50,7 @@ internal sealed class DraftProofreadPlan
         string text = session.Text;
         int end = start + length;
         var barriers = session.CodeBlocks.Select(block => (block.Start, block.End))
+            .Concat(DraftImageText.Ranges(text))
             .Concat(DraftMath.Parse(text, session.CodeBlocks).Select(span => (span.Start, span.End)))
             .Concat(InlineBarriers(text))
             .Concat(protectedReviews.Select(item => (item.Start, item.End)));

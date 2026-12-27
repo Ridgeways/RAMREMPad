@@ -306,11 +306,13 @@ public sealed partial class TrialDocumentEditor
         return image;
     }
 
-    private void DrawWritingFrame(Graphics graphics)
+    private void DrawWritingFrame(Graphics graphics, IntPtr window = default)
     {
+        if (!IsHandleCreated || Disposing || exiting) return;
+        if (window == IntPtr.Zero) window = Handle;
         graphics.Clear(BackColor);
         IntPtr dc = graphics.GetHdc();
-        try { SendMessage(Handle, 0x0318, dc, new IntPtr(4)); } // WM_PRINTCLIENT / PRF_CLIENT
+        try { SendMessage(window, 0x0318, dc, new IntPtr(4)); } // WM_PRINTCLIENT / PRF_CLIENT
         finally { graphics.ReleaseHdc(dc); }
     }
 }

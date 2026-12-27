@@ -1,5 +1,6 @@
 using System;
 using System.Drawing;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 public sealed partial class TypingWindow
@@ -43,20 +44,26 @@ public sealed partial class TypingWindow
         if (draftTabDrag is not { } drag) return;
         draftTabDrag = null;
         Point? detach = drop && drag.Target < 0 && createDraftWindow != null ? drag.DropLocation : null;
+        var receiver = detach is { } screen ? DraftTabReceiver(screen) : null;
+        int slot = drag.ReceiverSlot(receiver);
         drag.Dispose();
         if (draftTabsFlow.IsDisposed || Disposing) return;
         if (!drop || drag.Target < 0)
         {
             draftTabsFlow.AutoScrollPosition = new Point(drag.InitialScroll, 0);
-            if (detach is { } point) DetachDraftTab(drag.Tab, point);
+            if (detach is { } point)
+            {
+                if (receiver == null) DetachDraftTab(drag.Tab, point);
+                else if (slot >= 0 && slot <= receiver.draftTabs.Count)
+                    MoveDraftTabTo(drag.Tab, receiver, slot, false);
+            }
             return;
         }
         int from = draftTabs.IndexOf(drag.Tab);
         if (from < 0 || drag.Target >= draftTabs.Count) return;
         if (from != drag.Target)
         {
-            // Move the existing document and its view together. Switching tabs
-            // here would commit the editor's unfinished composition.
+            // Keep the active editor and its live input unchanged while sorting.
             draftTabs.RemoveAt(from);
             draftTabs.Insert(drag.Target, drag.Tab);
             if (draftTabs.Exists(tab => tab.RecoveryFile != null)) QueueDraftSave();
@@ -67,18 +74,41 @@ public sealed partial class TypingWindow
                 SizeDraftTabs();
             }
             finally { draftTabsFlow.ResumeLayout(true); }
+            openTabs?.Save();
         }
         draftTabsFlow.ScrollControlIntoView(drag.Tab.View);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(Point point);
+
+    // Use the topmost window both during the drag and at release. A strip
+    // behind another window must never advertise or accept a drop.
+    private TypingWindow DraftTabReceiver(Point point)
+    {
+        var other = Control.FromChildHandle(WindowFromPoint(point))?.FindForm() as TypingWindow;
+        return other != null && other != this && other.draftWindows == draftWindows &&
+            other.Enabled && other.Visible && !other.Disposing && other.WindowState != FormWindowState.Minimized &&
+            other.draftTabsStrip is { Visible: true, Enabled: true } strip &&
+            strip.ClientRectangle.Contains(strip.PointToClient(point)) ? other : null;
+    }
+
+    private int DraftDropNumber(DraftTab tab)
+    {
+        int number = tab.UntitledNumber;
+        if (tab.Path == null && tab.RecoveredName == null)
+            while (draftTabs.Exists(other => other.Path == null && other.UntitledNumber == number)) number++;
+        return number;
     }
 
     private void DetachDraftTab(DraftTab tab, Point point)
     {
         int index = draftTabs.IndexOf(tab);
         if (index < 0) return;
-        tab.Document.StopWritingMotion();
-        var reading = DraftReadingPosition.Capture(tab.Document);
         if (draftTabs.Count == 1)
         {
+            tab.Document.StopWritingMotion();
+            var reading = DraftReadingPosition.Capture(tab.Document);
             // With only one tab this is already the requested independent window.
             WindowState = FormWindowState.Normal;
             Bounds = DraftWindowAtDrop(point, Size, DeviceDpi);
@@ -96,81 +126,79 @@ public sealed partial class TypingWindow
             return;
         }
 
-        var empty = destination.activeDraftTab;
+        MoveDraftTabTo(tab, destination, 0, true);
+    }
+
+    private void MoveDraftTabTo(DraftTab tab, TypingWindow destination, int target, bool newWindow)
+    {
+        int index = draftTabs.IndexOf(tab);
+        if (index < 0 || destination == this || destination.IsDisposed) return;
+        var prior = destination.activeDraftTab;
+        bool last = draftTabs.Count == 1;
         bool wasActive = tab == activeDraftTab;
-        if (wasActive) FlushConfirmation();
-        bool carryInput = wasActive && HasComposition;
+        tab.Document.StopWritingMotion();
+        var reading = wasActive ? DraftReadingPosition.Capture(tab.Document) : null;
+        int number = tab.UntitledNumber;
         try
         {
-            if (wasActive) ActivateDraftTab(draftTabs[index == draftTabs.Count - 1 ? index - 1 : index + 1], movingComposition: carryInput);
+            if (last)
+            {
+                tab.Viewport = tab.Document.GetViewport();
+                SwitchDraftInput(null);
+                tab.Document.Hide();
+            }
+            else if (wasActive) ActivateDraftTab(draftTabs[index == draftTabs.Count - 1 ? index - 1 : index + 1]);
             draftTabs.RemoveAt(index);
             tab.MoveTo(destination);
-            destination.draftTabs.Add(tab);
+            if (!newWindow) tab.UntitledNumber = destination.DraftDropNumber(tab);
+            destination.draftTabs.Insert(target, tab);
             destination.draftTabsFlow.Controls.Add(tab.View);
-            destination.ActivateDraftTab(tab, movingComposition: carryInput);
+            destination.draftTabsFlow.Controls.SetChildIndex(tab.View, target);
+            destination.ActivateDraftTab(tab);
         }
         catch
         {
             // Never dispose a transferred editor along with a failed destination.
-            if (destination.activeDraftTab == tab) destination.ActivateDraftTab(empty);
+            if (destination.activeDraftTab == tab) destination.ActivateDraftTab(prior);
             destination.draftTabs.Remove(tab);
+            tab.UntitledNumber = number;
             tab.MoveTo(this);
             if (!draftTabs.Contains(tab)) draftTabs.Insert(index, tab);
             draftTabsFlow.Controls.Add(tab.View);
             draftTabsFlow.Controls.SetChildIndex(tab.View, index);
             draftChrome.EditorHost.Controls.Add(tab.Document);
-            if (wasActive) ActivateDraftTab(tab, movingComposition: carryInput);
-            destination.Close();
+            if (last)
+            {
+                if (tab.Pending != null) SwitchDraftInput(tab);
+                tab.Document.Show();
+                tab.Document.RestoreViewport(tab.Viewport);
+                RefreshComposition();
+            }
+            else if (wasActive) ActivateDraftTab(tab);
+            if (newWindow) destination.Close();
+            else destination.SizeDraftTabs();
             SizeDraftTabs();
             SetDraftStatus("无法移出标签页，已恢复原位置");
+            openTabs?.Save();
             return;
         }
 
         // Only the new window's empty placeholder is closed. Keep the original
         // RichEdit handle, undo stack, file encoding and recovery identity together.
-        if (carryInput) MoveDraftCompositionTo(destination);
-        destination.CloseDraftTabCore(empty);
-        SizeDraftTabs();
-        RefreshDraftFileTitle();
-        if (draftTabs.Exists(other => other.RecoveryFile != null)) QueueDraftSave();
+        if (newWindow) destination.CloseDraftTabCore(prior);
+        else destination.SizeDraftTabs();
+        if (!last)
+        {
+            SizeDraftTabs();
+            RefreshDraftFileTitle();
+            if (draftTabs.Exists(other => other.RecoveryFile != null)) QueueDraftSave();
+        }
         if (tab.Changed || tab.RecoveryFile != null) destination.QueueDraftSave();
+        if (last) Close();
         destination.Activate();
         destination.editor.Focus();
         destination.RestoreMovedDraftPosition(tab, reading);
-    }
-
-    private void MoveDraftCompositionTo(TypingWindow destination)
-    {
-        // Both windows run on the same UI thread. Hand off the live session only
-        // after the editor has moved. Replaying keystrokes would lose choices,
-        // caret and page, and could teach the dictionary a second time.
-        bool refining = requestPending || draftCandidateRequest != null;
-        CancelDraftCandidateRequest();
-        (lab, destination.lab) = (destination.lab, lab);
-        (englishSeparator, destination.englishSeparator) = (destination.englishSeparator, englishSeparator);
-        (draftInputOptions, destination.draftInputOptions) = (destination.draftInputOptions, draftInputOptions);
-        foreach (var other in draftTabs) other.Session.Learning?.AttachInputSession(lab);
-        destination.draft.Learning?.AttachInputSession(MixedComposition ? inputSegments[0].Session : destination.lab);
-        destination.inputSegments.AddRange(inputSegments);
-        destination.segmentIndex = segmentIndex;
-        destination.enteringEnglish = enteringEnglish;
-        destination.segmentRevision++;
-        destination.selectedPreeditPrefix = selectedPreeditPrefix;
-        destination.syllableTab = syllableTab;
-        destination.draftShowAllCandidates = draftShowAllCandidates;
-        destination.modelSuspended = modelSuspended;
-        destination.correction = correction;
-        destination.checkedMode = checkedMode;
-        destination.checkedMs = checkedMs;
-        inputSegments.Clear();
-        segmentIndex = 0;
-        enteringEnglish = false;
-        segmentRevision++;
-        modelSuspended = false;
-        InvalidateRanking();
-        RefreshComposition();
-        destination.RefreshComposition();
-        if (refining && !destination.modelSuspended) destination.EnqueueRefinement();
+        destination.openTabs?.Save();
     }
 
     private void RestoreMovedDraftPosition(DraftTab tab, DraftReadingPosition? reading)
@@ -201,10 +229,17 @@ public sealed partial class TypingWindow
         private Point pointer;
         private int step;
         private DragPreview preview;
+        private DraftTabDropMark dropMark;
         internal Point DropLocation => PointToScreen(pointer);
         internal DraftTab Tab { get; }
         internal int InitialScroll { get; }
         internal int Target { get; private set; }
+
+        // Track also runs on button-up. Commit the gap shown under that final
+        // position only if the same unoccluded window can still accept it.
+        internal int ReceiverSlot(TypingWindow receiver) =>
+            receiver != null && dropMark is { IsDisposed: false } && dropMark.Parent == receiver.draftTabsStrip
+                ? dropMark.Slot : -1;
 
         internal DraftTabDrag(TypingWindow window, DraftTab tab, int grab)
         {
@@ -237,13 +272,25 @@ public sealed partial class TypingWindow
             strip.Inflate(owner.DraftPopupPixels(8), owner.DraftPopupPixels(8));
             bool inside = strip.Contains(Left + point.X, Top + point.Y);
             Cursor = inside || owner.createDraftWindow != null ? Tab.SelectButton.Cursor : Cursors.No;
+            bool wasInside = Target >= 0;
             Target = inside ? source : -1;
-            if (inside) preview?.Hide();
+            if (inside)
+            {
+                preview?.Hide();
+                MarkReceiver(null, default);
+            }
             else if (owner.createDraftWindow != null)
             {
-                preview ??= new DragPreview(Tab);
-                preview.Location = DropLocation - new Size(grabX, Height / 2);
-                if (!preview.Visible) preview.Show(owner);
+                var screen = DropLocation;
+                var receiver = owner.DraftTabReceiver(screen);
+                MarkReceiver(receiver, screen);
+                if (receiver != null) preview?.Hide();
+                else
+                {
+                    preview ??= new DragPreview(Tab);
+                    preview.Location = screen - new Size(grabX, Height / 2);
+                    if (!preview.Visible) preview.Show(owner);
+                }
             }
             var tabs = owner.draftTabs;
             int left = point.X - grabX, right = left + Tab.View.Width;
@@ -257,9 +304,21 @@ public sealed partial class TypingWindow
             step = !inside ? 0 : point.X < edge && tabs[0].View.Left < 0 ? -speed :
                 point.X >= Width - edge && tabs[^1].View.Right > Width ? speed : 0;
             scroll.Enabled = step != 0;
-            Invalidate();
+            if (inside || wasInside) Invalidate();
 
             static int Middle(DraftTab tab) => tab.View.Left + tab.View.Width / 2;
+        }
+
+        private void MarkReceiver(TypingWindow receiver, Point screen)
+        {
+            if (dropMark != null && (dropMark.IsDisposed || dropMark.Parent != receiver?.draftTabsStrip))
+            {
+                dropMark.Dispose();
+                dropMark = null;
+            }
+            if (receiver == null) return;
+            dropMark ??= new DraftTabDropMark(receiver, Tab, grabX);
+            dropMark.Position(receiver.draftTabsStrip.PointToClient(screen).X);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -353,6 +412,12 @@ public sealed partial class TypingWindow
                 }
             }
 
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == 0x0084) { m.Result = (IntPtr)(-1); return; } // WM_NCHITTEST, HTTRANSPARENT
+                base.WndProc(ref m);
+            }
+
             protected override void OnPaint(PaintEventArgs e) => PaintTab(e.Graphics, tab, 0, true);
         }
 
@@ -361,6 +426,7 @@ public sealed partial class TypingWindow
             if (disposing)
             {
                 scroll.Dispose();
+                dropMark?.Dispose();
                 preview?.Dispose();
             }
             base.Dispose(disposing);

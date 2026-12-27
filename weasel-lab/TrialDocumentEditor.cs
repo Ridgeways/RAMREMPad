@@ -234,6 +234,11 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         appliedPalette = DraftPalette.Current;
     }
 
+    // A process exit can pump WM_PAINT while WinForms is releasing native
+    // handles on another thread, without first disposing the form.
+    private static volatile bool exiting;
+    static TrialDocumentEditor() => AppDomain.CurrentDomain.ProcessExit += (_, _) => exiting = true;
+
     public TrialDocumentEditor()
     {
         DetectUrls = false;
@@ -278,7 +283,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     internal string SourceForCopy(int start, int length)
     {
         string source = lastDocument;
-        if (!IsRendered || length == 0) return source.Substring(start, length);
+        if (!IsRendered || length == 0) return ImagePathsForCopy(source.Substring(start, length));
 
         int end = start + length;
         // Include a following line break when the selection ends on its hidden marker.
@@ -293,11 +298,13 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             (prepared ??= new StringBuilder(length)).Append(source, copiedFrom, marker - copiedFrom);
             copiedFrom = newline;
         }
-        return prepared == null ? source.Substring(start, length) : prepared.Append(source, copiedFrom, end - copiedFrom).ToString();
+        return ImagePathsForCopy(prepared == null ? source.Substring(start, length) :
+            prepared.Append(source, copiedFrom, end - copiedFrom).ToString());
     }
 
     public bool IsRendered { get; private set; } = true;
     internal Func<Keys, bool> TrialShortcut { get; set; }
+    internal Func<bool> PasteImages { get; set; }
     internal Func<Keys, bool> IsSinglePressShortcut { get; set; }
     internal Func<Point?, bool> RequestContextMenu { get; set; }
     internal Func<bool> ActivateWithoutMovingCaret { get; set; }
@@ -370,6 +377,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
     // RichEdit's 32-bit character offsets directly, including past 64K.
     public override int GetCharIndexFromPosition(Point point)
     {
+        if (exiting || Disposing || IsDisposed) return 0;
         if (!IsHandleCreated) return base.GetCharIndexFromPosition(point);
         var native = new NativePoint { X = point.X, Y = point.Y };
         int index = (int)SendMessage(Handle, CharFromPosition, IntPtr.Zero, ref native);
@@ -378,6 +386,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     public override Point GetPositionFromCharIndex(int index)
     {
+        if (exiting || Disposing || IsDisposed) return Point.Empty;
         if (!IsHandleCreated || index < 0 || index > TextLength) return base.GetPositionFromCharIndex(index);
         var point = new NativePoint();
         SendMessage(Handle, PositionFromChar, ref point, new IntPtr(index));
@@ -846,6 +855,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         int margin = EditorMargin(zoom);
         int rightMargin = margin + previewMargin;
         SendMessage(Handle, SetMargins, new IntPtr(3), new IntPtr(margin | (rightMargin << 16)));
+        ResizeImageLines();
     }
 
     private int EditorMargin(float zoom) => Math.Min((int)(ClientSize.Width / (12 * zoom)),
@@ -1347,6 +1357,18 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         const int PrintClientMessage = 0x0318;
         const int WindowPositionChangedMessage = 0x0047;
         const int NonClientPaintMessage = 0x0085;
+        // A final native paint can arrive while RichEdit is tearing down.
+        // Accessing Control.Handle at that point attempts to create a new HWND.
+        if (message.Msg is PaintMessage or PrintClientMessage &&
+            (exiting || Disposing || IsDisposed || !IsHandleCreated))
+        {
+            if (message.Msg == PaintMessage && message.WParam == IntPtr.Zero)
+            {
+                BeginPaint(message.HWnd, out var closing);
+                EndPaint(message.HWnd, ref closing);
+            }
+            return;
+        }
         // WM_MOUSEACTIVATE precedes the mouse-down that would move the insertion point.
         if (message.Msg == 0x0021 && ((message.LParam.ToInt64() >> 16) & 0xffff) == 0x0201 &&
             ActivateWithoutMovingCaret?.Invoke() == true)
@@ -1383,6 +1405,20 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         // RichEdit may synchronously request another paint while resolving a
         // range for WM_PRINTCLIENT. The outer paint still owns the buffer DC.
         if (message.Msg == PaintMessage && paintingMotionFrame) return;
+        // RichEdit can scroll and paint the inserted text before EN_CHANGE.
+        // Its live offsets do not yet address the Markdown snapshot. The
+        // completed edit invalidates the view in WithFormattingPaused.
+        bool paint = !formatting && (message.Msg is PaintMessage or PrintClientMessage);
+        if (paint && TextLength != lastDocument.Length)
+        {
+            if (message.Msg == PaintMessage && message.WParam == IntPtr.Zero)
+            {
+                BeginPaint(Handle, out var pending);
+                EndPaint(Handle, ref pending);
+            }
+            else base.WndProc(ref message);
+            return;
+        }
         if (WritingWheelActive && message.Msg == 0x0100) StopWritingMotion();
         if (ScrollWritingWheel(message)) return;
         // Native idle paints can change a subset of the displayed text
@@ -1410,7 +1446,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                     return;
                 }
                 paintingMotionFrame = true;
-                try { PaintMotionFrame(); }
+                try { PaintMotionFrame(message.HWnd); }
                 finally { paintingMotionFrame = false; editFramePending = false; }
                 if (Focused && !WritingWheelActive) PaintEditorCaret();
                 return;
@@ -1448,13 +1484,14 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             try
             {
                 if (message.Msg == PasteMessage && !ReadOnly)
-                    Paste(DataFormats.GetFormat(DataFormats.UnicodeText));
+                {
+                    if (PasteImages?.Invoke() != true) Paste(DataFormats.GetFormat(DataFormats.UnicodeText));
+                }
                 else base.WndProc(ref message);
             }
             finally { nativeEditSelection = previous; }
             return;
         }
-        bool paint = !formatting && (message.Msg is PaintMessage or PrintClientMessage);
         bool paintEmoji = paint && hasEmoji;
         bool paintCode = paint && IsRendered && codeBlocks.Count > 0;
         bool paintInlineCode = paint && IsRendered && mayHaveInlineCode;
@@ -1466,7 +1503,11 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             if (!GetUpdateRect(Handle, out NativeRectangle updated, false)) paintCode = paintInlineCode = paintQuotes = false;
             dirty = Rectangle.FromLTRB(updated.Left, updated.Top, updated.Right, updated.Bottom);
         }
+        string paintSource = lastDocument;
         base.WndProc(ref message);
+        // Native painting may itself dispatch a document change.
+        if (paint && (exiting || Disposing || !IsHandleCreated || !ReferenceEquals(paintSource, lastDocument) ||
+            TextLength != paintSource.Length)) return;
         if (paintQuotes) PaintQuotes(message.WParam, dirty);
         if (paintCode) PaintCodeBlocks(message.WParam, dirty);
         if (paintInlineCode) PaintInlineCode(message.WParam, dirty);
@@ -1528,13 +1569,12 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         motionBuffer = null;
     }
 
-    private void PaintMotionFrame()
+    private void PaintMotionFrame(IntPtr window)
     {
-        IntPtr window = Handle;
         IntPtr target = BeginPaint(window, out NativePaint paint);
         try
         {
-            if (target == IntPtr.Zero || paint.Bounds.Left >= paint.Bounds.Right) return;
+            if (target == IntPtr.Zero || paint.Bounds.Left >= paint.Bounds.Right || !IsHandleCreated || Disposing) return;
             if (motionFrame == null || motionBuffer.MaximumBuffer != ClientSize)
             {
                 ReleaseMotionFrame();
@@ -1546,7 +1586,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             {
                 motionViewport = null;
                 motionTop = 0;
-                DrawWritingFrame(motionFrame.Graphics);
+                DrawWritingFrame(motionFrame.Graphics, window);
+                if (exiting || !IsHandleCreated || Disposing || motionFrame == null) return;
                 // A completed idle frame already contains the entire document
                 // viewport, even if Windows requested a smaller update region.
                 if ((hasEmoji || HasBlockPreview || HasParagraphWashes) && !zoomPreview) motionViewport = GetViewport();
@@ -1769,6 +1810,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             writingWheelTimer?.Dispose();
             writingWheelTimer = null;
             ClearEmojiImages();
+            ClearImageBitmaps();
         }
         base.Dispose(disposing);
     }
@@ -1816,6 +1858,7 @@ public sealed partial class TrialDocumentEditor : RichTextBox
         }
         int start = SelectionStart;
         int length = SelectionLength;
+        ReadImageLines(document);
         int nextBlankLine = EditableBlankLine(document, start, length);
         if (editableBlankLine >= 0 && nextBlankLine != editableBlankLine) localEdit = false;
         editableBlankLine = nextBlankLine;
@@ -1856,6 +1899,10 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             }
         }
         int affectedLength = affected.end - affected.start;
+        // Unfreezing RichEdit can paint synchronously, before the viewport
+        // and custom Markdown layers are restored. Present the completed
+        // edit once, including key repeats and deletions spanning lines.
+        if (document != previous && !replacingDocument && Visible) editFramePending = true;
         WithFormattingPaused(start, length, () =>
         {
             if (applyTheme) SetThemeColors();
@@ -1988,7 +2035,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
             int stop = document.IndexOf('\n', offset);
             DraftCodeBlock? code = IsRendered ? CodeBlockAt(offset) : null;
             DraftTable table = IsRendered ? TableAt(offset) : null;
-            bool literal = code != null || table != null || InMath(offset);
+            int imageSpacing = ImageSpacing(offset);
+            bool literal = code != null || table != null || InMath(offset) || imageSpacing != 0;
             bool quote = IsRendered && !literal && QuotePrefixAt(document, offset) > 0;
             hasQuotes |= quote;
             bool separator = IsRendered && !literal && offset != editableBlankLine && stop >= 0 &&
@@ -2035,8 +2083,8 @@ public sealed partial class TrialDocumentEditor : RichTextBox
                 Mask = 0x00000100 | 0x00000001 | 0x00000002 | 0x00000004,
                 // Native paragraphs keep their line break. Empty delimiter lines in the rendered view
                 // work as compact paragraph spacing, while source uses a full-height blank line.
-                LineSpacingRule = (byte)(separator || opening || closing ? 4 : 5),
-                LineSpacing = opening || closing ? fenceHeight : separator ? spacing :
+                LineSpacingRule = (byte)(separator || opening || closing || imageSpacing != 0 ? 4 : 5),
+                LineSpacing = imageSpacing != 0 ? imageSpacing : opening || closing ? fenceHeight : separator ? spacing :
                     table != null && offset > table.SeparatorEnd ? 32 : 20,
                 StartIndent = separator ? gapIndent : code != null ? CodeInsetTwips : quote ? TextHeight :
                     continuation ? ListIndentTwips : 0,
@@ -2170,6 +2218,14 @@ public sealed partial class TrialDocumentEditor : RichTextBox
 
     private void FormatMarkdownLine(string document, int end, int offset, int caret, bool endsWithNewline)
     {
+        if (imageLines.ContainsKey(offset))
+        {
+            // Preserve a native line box and an addressable source position.
+            Select(offset, 1);
+            SetFormat(FormatSelection, AutomaticColor, 0, foreground: BackColor);
+            HideMarkdown(offset + 1, end - offset - 1);
+            return;
+        }
         if (TableAt(offset) != null) return;
         // A whitespace-only separator can also match an ordered continuation.
         // Leave its spacing and indent to SpaceParagraphs.

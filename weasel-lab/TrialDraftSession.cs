@@ -892,6 +892,7 @@ internal sealed partial class TrialDraftSession : IDisposable
     {
         int from = before ? Math.Max(0, start - limit) : start + length;
         int to = before ? start : Math.Min(source.Length, from + limit);
+        DraftImageText.Clip(source, ref from, ref to, before);
         if (from < to && char.IsLowSurrogate(source[from])) from++;
         if (to > from && char.IsHighSurrogate(source[to - 1])) to--;
         return source[from..to];

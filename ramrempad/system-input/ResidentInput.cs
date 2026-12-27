@@ -43,7 +43,7 @@ internal sealed class ResidentInput : ApplicationContext
         };
         if (startInput)
         {
-            system.Start();
+            system.Start(editorConnected: false);
             if (!system.Running) throw new InvalidOperationException(system.StartupError);
             SchedulePreparation();
         }
@@ -145,7 +145,9 @@ internal sealed class ResidentInput : ApplicationContext
             }
             idle.Stop();
             sessions = new(engine);
-            return sessions.Execute(request) with { Index = system.Running ? 1 : 0 };
+            var reply = sessions.Execute(request);
+            if (reply.Success && system.HasApplicationFiles) system.EditorConnected();
+            return reply with { Index = system.Running ? 1 : 0 };
         }
         if (sessions == null) throw new InvalidOperationException("尚未连接编辑器。");
         switch (request.Op)
@@ -161,6 +163,8 @@ internal sealed class ResidentInput : ApplicationContext
                 return new();
             case EngineOp.Reload: system.SettingsChanged(); SchedulePreparation(); return new();
             case EngineOp.Model: system.BorrowModel(request.Model); return new();
+            case EngineOp.ApplicationDocuments:
+                return new(Text: system.DocumentMessage(request.Text));
             case EngineOp.FinishUpdate: updating = true; return new();
             case EngineOp.Smoke when isolated: return system.TestResident(request);
             default:
@@ -171,6 +175,7 @@ internal sealed class ResidentInput : ApplicationContext
 
     private void Detach()
     {
+        system.EditorDisconnected();
         system.BorrowModel(null);
         sessions?.Dispose();
         sessions = null;

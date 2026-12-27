@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <string>
 #include <cstring>
+#include <algorithm>
+#include <vector>
 
 using namespace rrp;
 static void check(bool pass, const char* desc, HRESULT hr = S_OK) {
@@ -29,9 +31,45 @@ public:
     }
     std::wstring text;
     unsigned locks = 0, inserts = 0, reads = 0;
-    bool exposeScope = false, rejectRead = false, transitory = false;
+    unsigned insertionReads = 0, notificationReads = 0;
+    bool exposeScope = false, rejectRead = false, transitory = false, mixedScope = false;
     InputScope scope = IS_DEFAULT;
-    bool readOnly = false;
+    bool readOnly = false, rejectInsert = false;
+    void notifyText(TS_TEXTCHANGE change) {
+        // Windows can query its text store before invoking our OnEndEdit.
+        // End that accounting window at entry to the TIP, even for nested calls.
+        testBeforeEditSink = true;
+        HRESULT result = sink->OnTextChange(0, &change);
+        testBeforeEditSink = false;
+        VERIFY(result);
+    }
+    bool refusedHostReads() const {
+        return rejectRead && !contextReadAttempts && reads == insertionReads + notificationReads;
+    }
+    void selectOwned(LONG a, LONG b) {
+        select.acpStart = a;
+        select.acpEnd = b;
+        VERIFY(sink->OnSelectionChange());
+    }
+    void eraseOwned(LONG a, LONG b, bool reportText = true, bool reportSelection = true) {
+        text.erase(a,b-a);
+        select.acpStart = select.acpEnd = a;
+        if (reportText) notifyText({a,b,a});
+        if (reportSelection) VERIFY(sink->OnSelectionChange());
+    }
+    void echoInsertion(LONG a, LONG b) {
+        notifyText({a,a,b});
+        VERIFY(sink->OnSelectionChange());
+    }
+    // Simulate an application applying its clipboard. No test touches the
+    // user's clipboard. A context-menu paste does not generate any Ctrl+V.
+    void paste(const std::wstring& value) {
+        LONG a = select.acpStart, b = select.acpEnd;
+        text.replace(a, b - a, value);
+        select.acpStart = select.acpEnd = a + (LONG)value.size();
+        notifyText({a,b,select.acpEnd});
+        VERIFY(sink->OnSelectionChange());
+    }
     explicit Store(HWND w) : hwnd(w) {}
     ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
     ULONG STDMETHODCALLTYPE Release() override { auto n = --refs; if (!n) delete this; return n; }
@@ -43,10 +81,11 @@ public:
         AddRef(); return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetInputScopes(InputScope** values, UINT* count) override {
-        *values = static_cast<InputScope*>(CoTaskMemAlloc(sizeof(InputScope)));
+        *count = mixedScope ? 2 : 1;
+        *values = static_cast<InputScope*>(CoTaskMemAlloc(*count * sizeof(InputScope)));
         if (!*values) return E_OUTOFMEMORY;
-        *count = 1;
-        **values = scope;
+        if (mixedScope) (*values)[0] = IS_TEXT;
+        (*values)[*count - 1] = scope;
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetPhrase(BSTR**,UINT*) override { return E_NOTIMPL; }
@@ -64,6 +103,7 @@ public:
         sink->OnAttrsChange(0, (LONG)text.size(), 1, &scopeId);
         sink->OnSelectionChange();
         reads = 0;
+        insertionReads = notificationReads = 0;
         contextReadAttempts = 0;
     }
     HRESULT STDMETHODCALLTYPE AdviseSink(REFIID iid, IUnknown *p, DWORD) override {
@@ -96,6 +136,8 @@ public:
                                       ULONG maxRuns,ULONG* returned,LONG* next) override {
         if (out && max) {
             ++reads;
+            if (testInserting) ++insertionReads;
+            else if (testBeforeEditSink) ++notificationReads;
             if (rejectRead) return E_FAIL;
         }
         if (end == -1) end = (LONG)text.size();
@@ -110,7 +152,7 @@ public:
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetText(DWORD,LONG a,LONG b,const WCHAR* s,ULONG n,TS_TEXTCHANGE* change) override {
-        if (readOnly || a < 0 || b < a || (size_t)b > text.size()) return TS_E_INVALIDPOS;
+        if (readOnly || rejectInsert || a < 0 || b < a || (size_t)b > text.size()) return TS_E_INVALIDPOS;
         text.replace(a, b-a, s, n);
         ++inserts;
         if (change) *change = {a,b,a+(LONG)n};
@@ -165,6 +207,41 @@ public:
     HRESULT STDMETHODCALLTYPE GetWnd(TsViewCookie,HWND* out) override { *out = hwnd; return S_OK; }
 };
 
+// Ask Windows to hand the candidate list to the application instead of
+// displaying the IME window. Keep the last object to check focus cleanup.
+class UiHost final : public ITfUIElementSink {
+    ULONG refs = 1;
+    Ptr<ITfUIElementMgr> ui;
+public:
+    Ptr<CandidateList> list;
+    unsigned begins = 0, changes = 0, ends = 0;
+    explicit UiHost(ITfThreadMgr* mgr) { check(ui.query(mgr), "UI manager"); }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override { return --refs; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid,void** out) override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid!=IID_IUnknown && iid!=__uuidof(ITfUIElementSink)) return E_NOINTERFACE;
+        *out = static_cast<ITfUIElementSink*>(this);
+        AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE BeginUIElement(DWORD id,BOOL* show) override {
+        Ptr<ITfUIElement> element;
+        VERIFY(ui->GetUIElement(id,element.put()));
+        check(!!element,"missing UI element");
+        VERIFY(element->QueryInterface(candidateListId,reinterpret_cast<void**>(list.put())));
+        *show = FALSE;
+        ++begins;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UpdateUIElement(DWORD) override {
+        ++changes;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE EndUIElement(DWORD) override { ++ends; return S_OK; }
+};
+
 static void verifyDll(const wchar_t* file) {
     auto library = LoadLibraryExW(file,nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
     check(library != nullptr, "loading production tip");
@@ -178,6 +255,8 @@ static void verifyDll(const wchar_t* file) {
         VERIFY(entry->CreateInstance(nullptr,__uuidof(ITfTextInputProcessor),reinterpret_cast<void**>(tip.put())));
         Ptr<ITfKeyEventSink> sink;
         check(sink.query(tip.get()) && unload()==S_FALSE, "production class factory");
+        Ptr<ProcessorEx> extendedTip;
+        VERIFY(tip->QueryInterface(extended,reinterpret_cast<void**>(extendedTip.put())));
         Ptr<LangBarButton> button;
         VERIFY(tip->QueryInterface(buttonId,reinterpret_cast<void**>(button.put())));
         TF_LANGBARITEMINFO info{};
@@ -252,8 +331,10 @@ static void run(bool withModel) {
             VERIFY(testKeys->OnTestKeyDown(ctx.get(),vk,flags,&take));
             if (take) VERIFY(testKeys->OnKeyDown(ctx.get(),vk,flags,&take));
         }
-        if (!!take != expected) std::fprintf(stderr, "VK %u take=%d expected=%d locks=%u scope=%d reads=%u\n",
-            (unsigned)vk,take,expected,store->locks,(int)store->scope,store->reads);
+        if (!!take != expected) std::fprintf(stderr,
+            "VK %u take=%d expected=%d locks=%u scope=%d exposed=%d browser=%d transient=%d reads=%u\n",
+            (unsigned)vk,take,expected,store->locks,(int)store->scope,store->exposeScope,probeProgram!=nullptr,
+            store->transitory,store->reads);
         check(!!take == expected, "key handling");
     };
     auto type = [&](const char* raw) {
@@ -267,6 +348,83 @@ static void run(bool withModel) {
     };
 
     key(VK_TAB,false); key(VK_RETURN,false); key(VK_SPACE,false); key(VK_LEFT,false);
+    {
+        // The host can withhold the original key as soon as TestKeyDown
+        // claims it. Checking only the eventual KeyDown result misses this.
+        const auto locks = store->locks, inserts = store->inserts;
+        for (UINT i = 0; i < 10; ++i) {
+            for (UINT vk : {'0'+i, VK_NUMPAD0+i}) {
+                LPARAM flags = 1 | (MapVirtualKeyW(vk,MAPVK_VK_TO_VSC) << 16);
+                BOOL take = TRUE;
+                VERIFY(testKeys->OnTestKeyDown(ctx.get(),vk,flags,&take));
+                check(!take, "idle digit claimed by TestKeyDown");
+                VERIFY(testKeys->OnKeyDown(ctx.get(),vk,flags,&take));
+                check(!take, "idle digit claimed by direct KeyDown");
+            }
+            Packet symbol, shortcut;
+            check(translate('0'+i,true,false,false,false,false,false,symbol) &&
+                symbol.key == (DWORD)")!@#$%^&*("[i], "Shift+digit lost punctuation");
+            check(translate('0'+i,true,true,false,false,false,false,shortcut) &&
+                shortcut.key == '0'+i && shortcut.modifiers == 5, "Ctrl+Shift+digit shortcut lost");
+        }
+        check(store->locks == locks && store->inserts == inserts, "idle digits accessed the document");
+    }
+    {
+        UiHost host(mgr.get());
+        Ptr<ITfSource> source;
+        check(source.query(mgr.get()), "UI event source");
+        DWORD cookie = TF_INVALID_COOKIE;
+        VERIFY(source->AdviseSink(__uuidof(ITfUIElementSink),&host,&cookie));
+        for (unsigned turn = 1; turn <= 2; ++turn) {
+            unsigned previous = host.changes;
+            type("uijp");
+            check(host.begins==turn && host.changes>previous && host.list, "TSF candidate negotiation");
+            BOOL showing = TRUE;
+            UINT count = 0, selected = 0;
+            VERIFY(host.list->IsShown(&showing));
+            VERIFY(host.list->GetCount(&count));
+            check(!showing && count && host.list->GetSelection(&selected)==S_OK && selected<count,
+                "delegated candidate state");
+            BSTR text = nullptr;
+            VERIFY(host.list->GetString(selected,&text));
+            check(text && !wcscmp(text,L"世界"), "delegated highlighted text");
+            SysFreeString(text);
+            DWORD changed = 0;
+            UINT pages = 0, start = count, currentPage = 1;
+            VERIFY(host.list->GetUpdatedFlags(&changed));
+            VERIFY(host.list->GetPageIndex(&start,1,&pages));
+            VERIFY(host.list->GetCurrentPage(&currentPage));
+            Ptr<ITfDocumentMgr> owner;
+            VERIFY(host.list->GetDocumentMgr(owner.put()));
+            check(changed==0x3f && pages==1 && !start && !currentPage && owner.get()==document.get(),
+                "delegated candidate page or document");
+            owner.reset();
+            if (turn==2) {
+                VERIFY(host.list->Show(TRUE));
+                VERIFY(host.list->IsShown(&showing));
+                VERIFY(host.list->GetCount(&count));
+                check(showing && !count,"resumed popup retained delegated labels");
+                VERIFY(host.list->Show(FALSE));
+                previous = host.changes;
+                key(VK_DOWN);
+                VERIFY(host.list->GetCount(&count));
+                check(count && host.changes>previous, "delegated page not restored");
+            }
+            BYTE alt[256]{};
+            alt[VK_MENU] = alt[VK_LMENU] = 0x80;
+            check(SetKeyboardState(alt),"hold Alt in isolated test");
+            key(VK_MENU,false); key(VK_TAB,false);
+            check(SetKeyboardState(clean),"release isolated Alt");
+            VERIFY(testKeys->OnSetFocus(FALSE));
+            VERIFY(keyMgr->GetForeground(&current));
+            VERIFY(host.list->GetCount(&count));
+            check(!count && host.list->GetDocumentMgr(owner.put())==S_FALSE && !owner &&
+                host.ends==turn && current==localService && store->text.empty(),
+                "Alt+Tab changed active service, leaked candidates or committed raw text");
+            VERIFY(testKeys->OnSetFocus(TRUE));
+        }
+        VERIFY(source->UnadviseSink(cookie));
+    }
     // Compose all syllables before locking the first. A unique single
     // syllable commits immediately and would make this two compositions.
     type("wh9lowfti");
@@ -438,12 +596,45 @@ static void run(bool withModel) {
     pump(170);
     check(store->inserts == before+1 && store->text.ends_with(L"逐一世界"), "pointer commit lost or repeated");
     check(GetFocus()==hwnd,"candidate click took focus");
+    store->setField(L"",L"");
+    type("ni"); key(VK_OEM_7); type("open api ");
+    check(store->text.empty(), "one space must stay inside explicit English");
+    key(VK_SPACE);
+    check(store->text==L"你open api", "second space must confirm without trailing whitespace");
+    store->setField(L"",L"");
+    type("uijp1");
+    check(store->text==L"世界", "number row did not select a candidate");
+    store->setField(L"左",L"右");
+    before = store->inserts;
+    type("whlowfti"); key(VK_TAB); key(VK_RETURN);
+    check(store->text==L"左whlowfti右" && store->inserts==before+1, "mid-composition raw Enter");
+    key('0',false); key('9',false);
+    std::puts("Idle digits: row/keypad 0-9 test and direct pass-through, selection and mid-composition Enter OK");
+    for (const char* pick : {"/qc", "/ "}) {
+        store->setField(L"",L"");
+        type("yivewhlo"); key(VK_TAB); key(VK_TAB); type(pick);
+        check(store->text.empty(), "middle pin committed before sentence confirmation");
+        key(VK_TAB); type("/qb ");
+        check(store->text.size()==4 && store->text[2]==L'网' && (pick[1]==' ' || store->text[1]==L'这'),
+            "Tab restarted after middle pin");
+        store->setField(L"",L"");
+        type("yivevewh"); key(VK_TAB); key(VK_TAB); type(pick); type("/qb ");
+        check(store->text.size()==4 && store->text[3]==L'网' && (pick[1]==' ' || store->text[1]==L'这'),
+            "shape trigger ignored visible end caret after pin");
+    }
+    store->setField(L"",L"");
+    type("yivewhlo"); key(VK_OEM_7); type("api"); key(VK_OEM_7); type("hc");
+    key(VK_TAB); key(VK_TAB); type("/qc"); key(VK_TAB); type("/qb");
+    check(store->text.empty(), "adjacent pins committed a mixed sentence early");
+    key(VK_SPACE);
+    check(store->text.size()==8 && store->text.substr(1,2)==L"这网" && store->text.ends_with(L"api好"),
+        "Tab left the current pinyin segment after a pin");
     store->setField(L"请检查",L"里还剩多少汽油");
     type("yzxl");
     check(!contextReadAttempts && !store->reads, "missing input scope exposed text");
     key(VK_ESCAPE);
     store->exposeScope = true;
-    for (auto scope : {IS_PASSWORD,IS_PRIVATE,IS_NUMERIC_PIN,IS_ALPHANUMERIC_PIN}) {
+    for (auto scope : {IS_PASSWORD,IS_PRIVATE,IS_NUMERIC_PASSWORD,IS_NUMERIC_PIN,IS_ALPHANUMERIC_PIN,IS_ALPHANUMERIC_PIN_SET}) {
         store->setField(L"左",L"右",scope);
         key('Y',false);
         check(!contextReadAttempts && !store->reads, "protected scope exposed text");
@@ -569,6 +760,295 @@ static void run(bool withModel) {
     store->rejectRead = false;
     key(VK_RETURN);
     check(store->text == L"请检查yzxl里还剩多少汽油", "failed context read blocked ordinary typing");
+    auto sync = [&](const char* stage) {
+        std::puts(stage); std::fflush(stdout);
+        char line[16]{};
+        check(std::fgets(line,sizeof(line),stdin) && line[0]=='1',stage);
+    };
+    sync("@app-link");
+    // Keep one Windows context across ordinary, masked and private fields.
+    // Use Chromium's transient document and input-scope reporting pattern.
+    probeProgram = L"Chrome.EXE";
+    store->transitory = true;
+    store->setField(L"",L"",IS_DEFAULT);
+    type("uijp");
+    store->setField(L"",L"",IS_PRIVATE);
+    key(VK_SPACE,false);
+    key('U',false);
+    check(store->text.empty() && !contextReadAttempts && !store->reads, "private field inherited preedit");
+    store->mixedScope = true;
+    for (auto scope : {IS_PASSWORD,IS_PRIVATE,IS_NUMERIC_PASSWORD,IS_NUMERIC_PIN,IS_ALPHANUMERIC_PIN,IS_ALPHANUMERIC_PIN_SET}) {
+        store->setField(L"", L"", scope);
+        unsigned before = store->locks;
+        key('U',false);
+        check(store->locks > before, "protected key did not reach the TSF scope check");
+        check(store->text.empty() && !contextReadAttempts && !store->reads, "protected mixed browser scope");
+    }
+    store->mixedScope = false;
+    store->setField(L"",L"",IS_TEXT);
+    SendMessageW(hwnd,EM_SETPASSWORDCHAR,'*',0);
+    key('U',false);
+    SendMessageW(hwnd,EM_SETPASSWORDCHAR,0,0);
+    sync("@app-empty");
+    store->exposeScope = false;
+    for (auto browser : {L"msedge.exe",L"firefox.exe",L"chrome.exe"}) {
+        probeProgram = browser;
+        store->setField(L"", L"");
+        type("uijp"); key(VK_SPACE);
+        check(store->text == L"世界" && !contextReadAttempts, "unmarked browser input blocked or inspected");
+        sync("@app-empty");
+    }
+    store->exposeScope = true;
+    store->setField(L"",L"",IS_DEFAULT);
+    type("uijp"); key(VK_SPACE);
+    check(store->text==L"世界", "text input did not resume after protected field");
+    sync("@app-once");
+    sync("@app-clear");
+    store->transitory = false;
+    probeProgram = nullptr;
+    std::puts("Browser fields: private/password/PIN/mixed/native masked and missing scope omitted, ordinary input resumed");
+    // Keep the field unreadable. Reordering the release, text and selection
+    // notifications must not change the history or cause a second insertion.
+    auto backspace = [&]() {
+        key(VK_BACK, false);
+        BOOL swallowed = FALSE;
+        VERIFY(testKeys->OnTestKeyUp(ctx.get(), VK_BACK, 0, &swallowed));
+        check(!swallowed, "idle Backspace release swallowed");
+    };
+    store->rejectRead = true;
+    for (int mode=0; mode<4; ++mode) {
+        key(VK_RETURN,false);
+        sync("@app-clear");
+        store->setField(L"前",L"后",IS_CHAT);
+        type("uijp"); key(VK_SPACE);
+        if (!mode) { store->echoInsertion(1,3); pump(20); }
+        type("uijp"); key(VK_SPACE);
+        if (!mode) { store->echoInsertion(3,5); pump(20); }
+        sync("@app-two");
+        backspace();
+        if (mode < 2) {
+            pump(mode ? 510 : 20);
+            store->eraseOwned(4,5);
+            pump(20);
+            backspace();
+            store->eraseOwned(3,4);
+        } else {
+            backspace();
+            store->eraseOwned(3,5,mode==2,mode==2);
+        }
+        pump(25);
+        type("uijp");
+        sync("@app-once");
+        key(VK_SPACE);
+        check(store->text==L"前世界世界后" && store->refusedHostReads(),"delayed backspace or unexpected host read");
+        sync("@app-two");
+    }
+    store->selectOwned(3,3);
+    pump(25);
+    sync("@app-two");
+    backspace();
+    store->eraseOwned(2,3,false);
+    pump(25);
+    sync("@app-middle");
+    type("uijp"); key(VK_SPACE);
+    check(store->text==L"前世世界世界后" && store->refusedHostReads(), "middle caret edit lost its suffix");
+    sync("@app-middle-insert");
+    // No-op followed by the host clearing the field must preserve a sent message.
+    store->selectOwned(6,6);
+    pump(20);
+    backspace();
+    store->eraseOwned(1,6);
+    pump(20);
+    sync("@app-middle-insert");
+    key(VK_RETURN,false);
+    sync("@app-clear");
+    std::puts("Document caret: echo, late key-up, batched Backspace, selection-only, silent contraction, move, retype and unrelated clear passed");
+    useLegacyPosition = true;
+    store->setField(L"左", L"右", IS_CHAT);
+    store->rejectRead = true;
+    type("uijp"); key(VK_ESCAPE);
+    sync("@app-empty");
+    type("uijp"); key(VK_SPACE);
+    check(store->text == L"左世界右", "own commit in unreadable field");
+    check(extendedPositions > 0, "legacy document protocol not exercised");
+    useLegacyPosition = false;
+    unsigned legacy = extendedPositions;
+    type("uijp"); key(VK_SPACE);
+    check(store->text == L"左世界世界右", "second commit in unreadable field");
+    sync("@app-two");
+    type("uij"); key(VK_BACK); key(VK_ESCAPE);
+    sync("@app-two");
+    key(VK_BACK, false);
+    store->eraseOwned(4,5);
+    pump(60);
+    sync("@app-back");
+    store->selectOwned(2,4);
+    type("uijp"); key(VK_SPACE);
+    check(store->text == L"左世世界右", "owned selection replacement");
+    sync("@app-replaced");
+    store->selectOwned(2,3);
+    key(VK_DELETE, false);
+    store->eraseOwned(2,3);
+    pump(60);
+    sync("@app-delete");
+    check(!contextReadAttempts, "linked input read surrounding text");
+    key(VK_RETURN, false);
+    store->setField(L"", L"", IS_CHAT);
+    sync("@app-delete");
+    type("uijp");
+    store->rejectInsert = true;
+    key(VK_SPACE,false);
+    store->rejectInsert = false;
+    check(store->text.empty(), "rejected insert affected text");
+    sync("@app-delete");
+    pump(90);
+    store->setField(L"", L"", IS_PRIVATE);
+    key('U',false);
+    store->setField(L"", L"", IS_URL);
+    type("uijp"); key(VK_SPACE);
+    sync("@app-delete");
+    sync("@app-clear");
+    store->exposeScope = false;
+    store->setField(L"前",L"后");
+    type("uijp"); key(VK_SPACE);
+    check(store->text == L"前世界后" && !contextReadAttempts, "unscoped own commit");
+    sync("@app-once");
+    store->exposeScope = true;
+    key(VK_RETURN, false);
+    store->setField(L"", L"", IS_CHAT);
+    type("uijp"); key(VK_SPACE);
+    sync("@app-continuation");
+    // A no-op Delete at the end must not turn a subsequent mouse send
+    // (the application clears its field) into an edit of the saved message.
+    key(VK_DELETE, false);
+    BOOL released = FALSE;
+    VERIFY(testKeys->OnTestKeyUp(ctx.get(), VK_DELETE, 0, &released));
+    check(!released, "idle Delete release swallowed");
+    store->eraseOwned(0,2);
+    pump(65);
+    sync("@app-continuation");
+    sync("@app-clear");
+    type("uijp"); key(VK_SPACE);
+    sync("@app-once");
+    BYTE ctrl[256]{};
+    ctrl[VK_CONTROL] = 0x80;
+    check(SetKeyboardState(ctrl), "private test Ctrl state");
+    key('C',false);
+    key('V',false);
+    check(SetKeyboardState(clean), "restore private key state");
+    store->paste(std::wstring(100000, L'例'));
+    pump(55);
+    sync("@app-once");
+    key(VK_BACK, false);
+    store->eraseOwned(100001,100002);
+    pump(55);
+    sync("@app-once");
+    type("uijp"); key(VK_SPACE);
+    sync("@app-continuation");
+    store->selectOwned(100001,100003);
+    store->paste(L"替换");
+    pump(55);
+    key(VK_BACK, false);
+    store->eraseOwned(100002,100003);
+    pump(55);
+    sync("@app-continuation");
+    check(!contextReadAttempts, "external paste exposed application text");
+    check(inlinePositions > 0 && extendedPositions == legacy, "extra per-key position transfer");
+    std::puts("Positions: legacy compatible, new keys use the original 56-byte packet");
+    std::puts("Paste: Ctrl+C/V, 100000 characters, context-menu replace, Backspace and next commit isolated");
+    if (withModel) {
+        sync("@app-clear");
+        store->setField(L"产品的外观", L"", IS_CHAT);
+        type("vegewftikeng"); key(VK_SPACE);
+        check(store->text == L"产品的外观这个问题可能", "context seed");
+        type("uijp"); key(VK_SPACE);
+        LONG end=(LONG)store->text.size();
+        backspace(); store->eraseOwned(end-1,end); pump(25);
+        backspace(); store->eraseOwned(end-2,end-1); pump(25);
+        check(store->text == L"产品的外观这个问题可能", "linked context after correction");
+        type("ueji");
+        sync("@app-predict-after-delete");
+        key(VK_ESCAPE);
+        store->paste(L"产品的外观");
+        pump(50);
+        type("ueji");
+        sync("@app-predict");
+        key(VK_ESCAPE);
+        check(store->refusedHostReads(), "linked REM requested host text");
+        std::printf("Linked REM: 0 surroundings requests, denied TSF reads during insertion %u, before TIP callback %u\n",
+            store->insertionReads,store->notificationReads);
+        key(VK_RETURN, false);
+        VERIFY(mgr->SetFocus(nullptr));
+        if (!has) VERIFY(testKeys->OnSetFocus(FALSE));
+        store->setField(L"", L"", IS_CHAT);
+        VERIFY(mgr->SetFocus(document.get()));
+        if (!has) VERIFY(testKeys->OnSetFocus(TRUE));
+        type("ueji");
+        sync("@app-predict-after-send");
+        check(store->text.empty() && !contextReadAttempts, "read or modified the new blank field");
+        key(VK_ESCAPE);
+    }
+    sync("@app-pause");
+    {
+        auto packets = inlinePositions + extendedPositions;
+        store->setField(L"前文", L"", IS_CHAT);
+        type("uijp"); key(VK_SPACE);
+        auto drained = inlinePositions + extendedPositions;
+        type("uijp"); key(VK_SPACE);
+        check(drained <= packets + 1 && drained == inlinePositions + extendedPositions &&
+            !contextReadAttempts && store->text == L"前文世界世界", "paused input kept positions or read host text");
+    }
+    sync("@app-resume");
+    store->setField(L"", L"", IS_CHAT);
+    type("uijp"); key(VK_SPACE);
+    sync("@app-resumed");
+    sync("@app-unlink");
+    if (!withModel) {
+        auto packets = inlinePositions + extendedPositions;
+        store->setField(L"", L"", IS_CHAT);
+        type("uijp"); key(VK_SPACE);
+        auto drained = inlinePositions + extendedPositions;
+        type("uijp"); key(VK_SPACE);
+        check(drained <= packets + 1 && drained == inlinePositions + extendedPositions &&
+            store->text == L"世界世界", "position still active after unlink");
+        sync("@app-off");
+    }
+    wchar_t measure[8]{};
+    if (!withModel && GetEnvironmentVariableW(L"RAMREMPAD_TEST_LINK_COST", measure, 8) == 1 && measure[0] == L'1') {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        std::vector<double> samples[2], commits[2];
+        for (int round = 0; round < 12; ++round) {
+            // ABBA ordering with the same field, decoder and keystrokes.
+            int on = ((round % 4) == 1 || (round % 4) == 2);
+            if (on) sync("@app-cost-on");
+            store->setField(L"", L"", IS_CHAT);
+            for (int n=0; n<53; ++n) {
+                LARGE_INTEGER start{}, stop{};
+                for (const auto vk : { 'U', 'I', 'J', 'P', ' ' }) {
+                    QueryPerformanceCounter(&start);
+                    key(vk);
+                    QueryPerformanceCounter(&stop);
+                    double us = 1e6 * (stop.QuadPart-start.QuadPart) / freq.QuadPart;
+                    if (n >= 3) {
+                        samples[on].push_back(us);
+                        if (vk == ' ') commits[on].push_back(us);
+                    }
+                }
+            }
+            check(store->text.length() == 106, "benchmark commit count");
+            if (on) sync("@app-unlink");
+        }
+        for (int i=0; i<2; ++i) {
+            auto& s=samples[i]; auto& c=commits[i];
+            std::sort(s.begin(),s.end()); std::sort(c.begin(),c.end());
+            std::printf("ABBA %u bit link=%d %u keys us p50=%.1f p95=%.1f commit p50=%.1f p95=%.1f\n",
+                (unsigned)(sizeof(void*)*8),i,(unsigned)s.size(),s[s.size()/2],s[s.size()*95/100],
+                c[c.size()/2],c[c.size()*95/100]);
+        }
+    }
+    store->rejectRead = false;
+    std::puts("Linked document: own commits, failed insertion, preedit cancellation, replacement, Backspace/Delete, send, private fields and no host reads OK");
     if (withModel) {
         auto predict = [&](const wchar_t* left, const wchar_t* right, const char* spelling,
                            const char* prompt, const wchar_t* expected) {
@@ -614,7 +1094,7 @@ static void run(bool withModel) {
         }
         check(!suffix.empty() && hex==expected,"VimeML output differs from TSF commit");
     }
-    std::printf("TSF %u-bit (%s): %u locks, %u inserts, shape/tone/pointer/focus/Shift/direct/shortcut/raw/langbar/private fields/context OK\n",
+    std::printf("TSF %u-bit (%s): %u locks, %u inserts, UIElement/Alt+Tab/shape/tone/pointer/focus/Shift/direct/shortcut/raw/langbar/private fields/context OK\n",
         unsigned(sizeof(void*)*8),has ? "foreground" : "isolated sink",store->locks,store->inserts);
     testKeys.reset();
     VERIFY(profiles->DeactivateProfile(1,language,localService,localProfile,nullptr,forProcessOnly));
@@ -637,8 +1117,9 @@ int wmain(int argc,wchar_t** args) {
         GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME,
         desktop, sizeof(desktop), &size) && wcsncmp(desktop,L"RAMREMPad.Smoke.",16) == 0, "isolated desktop");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    VERIFY(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
+    // Exercise the loader contract before this thread initializes COM.
     verifyDll(args[1]);
+    VERIFY(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED));
     run(argc==3);
     CoUninitialize();
     return 0;

@@ -70,6 +70,7 @@ internal sealed partial class SystemInputHost : IDisposable
         slot = "Active." + process.SessionId;
         this.engine = engine;
         this.profile = profile;
+        HasApplicationFiles = ApplicationDocumentFiles.MayHaveLinks(profile);
         this.editor = editor;
         this.settings = settings;
         this.link = link;
@@ -77,17 +78,22 @@ internal sealed partial class SystemInputHost : IDisposable
         if (link != null)
         {
             modelTimer = new Timer { Interval = 180 };
-            modelTimer.Tick += (_, _) => PublishModel();
+            modelTimer.Tick += (_, _) =>
+            {
+                PublishModel();
+            };
             if (link.Running) modelTimer.Start();
         }
         Current = this;
     }
 
-    internal void Start()
+    internal void Start(bool editorConnected = true)
     {
         if (Running) return;
         if (link != null)
         {
+            localDocuments?.Dispose();
+            localDocuments = null;
             link.StartInput();
             modelTimer.Start();
             PublishModel();
@@ -96,7 +102,7 @@ internal sealed partial class SystemInputHost : IDisposable
         try
         {
             composition = new TypingWindow.SystemComposition(engine, profile, editor);
-            pipe = new SystemInputPipe(composition, settings: settings);
+            pipe = new SystemInputPipe(composition, settings: settings, documents: InputDocuments(editorConnected));
             StartupError = null;
             if (isolated) return;
             pipe.StartSearch();
@@ -133,9 +139,10 @@ internal sealed partial class SystemInputHost : IDisposable
         var decoder = window?.AvailableInputModel;
         int? limit = decoder == null ? null : window.InputSyllables;
         int remPid = decoder == null ? 0 : window.InputRemPid;
-        if (decoder == borrowed && limit == borrowedLimit && remPid == borrowedRemPid && !link.ModelChanged) return;
         try
         {
+            if (decoder == borrowed && limit == borrowedLimit && remPid == borrowedRemPid && !link.ModelChanged) return;
+            if (link.ModelChanged && HasApplicationFiles) DetachDocuments();
             link.Call(new(EngineOp.Model, Model: decoder == null ? null : window.DescribeInputModel()));
             borrowed = decoder;
             borrowedLimit = limit;
@@ -172,6 +179,7 @@ internal sealed partial class SystemInputHost : IDisposable
 
     internal void Stop()
     {
+        DetachDocuments();
         if (link != null)
         {
             modelTimer.Stop();
@@ -428,6 +436,9 @@ internal sealed partial class SystemInputHost : IDisposable
     {
         if (Current == this) Current = null;
         modelTimer?.Dispose();
+        DetachDocuments();
         if (link == null) Stop();
+        localDocuments?.Dispose();
+        localDocuments = null;
     }
 }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -21,7 +22,7 @@ public sealed partial class TypingWindow
             window.draftCloudNoticeSequence = Math.Max(window.draftCloudNoticeSequence, Owner.draftCloudNoticeSequence);
             window.draftProposalSequence = Math.Max(window.draftProposalSequence, Owner.draftProposalSequence);
             Document.RequestContextMenu = window.DraftEditor.RequestContextMenu;
-            Session.Learning?.AttachInputSession(window.lab);
+            Session.Learning?.AttachInputSession(Pending?.Primary ?? window.lab);
             Owner = window;
         }
 
@@ -30,8 +31,12 @@ public sealed partial class TypingWindow
         internal List<DraftReply> Replies { get; } = new();
         internal bool ExpandedSelection;
         internal DraftProofreadPlan Proofread;
-        internal int UntitledNumber { get; } = number;
+        internal int UntitledNumber = number;
         internal bool LoadingFile;
+        internal LinkedFile Link;
+        internal bool ApplicationFile => Link != null;
+        // Remain private after unlinking, without keeping a history of paths.
+        internal bool SkipAutoReview;
         internal string Path;
         internal string SavedText = "";
         internal Encoding Encoding = DraftUtf8;
@@ -42,6 +47,8 @@ public sealed partial class TypingWindow
         internal string RecoveredName;
         internal string AutoSaveIssue;
         internal Point Viewport;
+        internal TabInput Pending;
+        internal bool Composing => Pending != null || Active && Owner.HasComposition;
         internal List<DraftCloudNotice> CloudNotices { get; } = new();
         internal long ReadCloudNotice;
         internal Panel View;
@@ -49,8 +56,10 @@ public sealed partial class TypingWindow
         internal DraftCommandButton CloseButton;
 
         internal bool Changed => RecoveredName != null || !string.Equals(Document.DocumentText, SavedText, StringComparison.Ordinal);
-        internal string Name => Path == null ? RecoveredName ?? (UntitledNumber == 1 ? "未命名" : $"未命名 {UntitledNumber}") : System.IO.Path.GetFileName(Path);
-        internal bool EmptyUntitled => Path == null && Document.TextLength == 0 && !Changed;
+        internal string Name => NameWithNumber(UntitledNumber);
+        internal string NameWithNumber(int number) => Path == null ? RecoveredName ??
+            (number == 1 ? "未命名" : $"未命名 {number}") : System.IO.Path.GetFileName(Path);
+        internal bool EmptyUntitled => Path == null && Document.TextLength == 0 && !Changed && !Composing;
     }
 
     private readonly List<DraftTab> draftTabs = new();
@@ -67,8 +76,69 @@ public sealed partial class TypingWindow
 
     private void NewDraftWindow()
     {
-        FinishDraftComposition();
+        FlushConfirmation();
         createDraftWindow(this, null);
+    }
+
+    // Park a live session only when a page has unfinished input. Ordinary
+    // document switches reuse the idle session, even with many open files.
+    private sealed record TabInput(RimeLab Current, InputSegment[] Segments, int Index, bool English,
+        string Prefix, SyllableTabState Position, bool Expanded, bool Long, bool Suspended, string Correction,
+        string Mode, double? Milliseconds, bool Refining) : IDisposable
+    {
+        internal RimeLab Primary => Segments.Length == 0 ? Current : Segments[0].Session;
+
+        public void Dispose()
+        {
+            if (Segments.Length == 0) Current.Dispose();
+            else foreach (var part in Segments) part.Session.Dispose();
+        }
+    }
+
+    private bool HasDraftInput => HasComposition || draftTabs.Exists(page => page.Pending != null);
+
+    private bool SwitchDraftInput(DraftTab next)
+    {
+        FlushConfirmation();
+        var saved = next?.Pending;
+        bool keep = HasComposition;
+        var replacement = saved?.Current ?? (keep ? NewInputSession() : lab);
+        if (keep)
+            activeDraftTab.Pending = new(lab, inputSegments.ToArray(), segmentIndex, enteringEnglish, selectedPreeditPrefix,
+                syllableTab, draftShowAllCandidates, draftLongComposition, modelSuspended, correction, checkedMode, checkedMs,
+                requestPending || draftCandidateRequest != null);
+        popup.Hide();
+        CancelDraftCandidateRequest();
+        InvalidateRanking();
+        draftCandidateKeys = "";
+        draftCompositionId = null;
+        draftCompositionScope = default;
+        draftSubmittedSyllables = 0;
+        // GotFocus resumes a composition hidden by F6 when the new editor
+        // actually receives focus. An inactive window must keep its popup hidden.
+        if (next != null) next.Pending = null;
+        var idle = lab;
+        lab = replacement;
+        inputSegments.Clear();
+        if (saved != null) inputSegments.AddRange(saved.Segments);
+        segmentRevision++;
+        segmentIndex = saved?.Index ?? 0;
+        enteringEnglish = saved?.English ?? false;
+        selectedPreeditPrefix = saved?.Prefix ?? "";
+        syllableTab = saved?.Position ?? SyllableTabState.None;
+        draftShowAllCandidates = saved?.Expanded ?? false;
+        draftLongComposition = saved?.Long ?? false;
+        modelSuspended = saved?.Suspended ?? false;
+        correction = saved?.Correction;
+        checkedMode = saved?.Mode;
+        checkedMs = saved?.Milliseconds;
+        if (idle != replacement)
+        {
+            foreach (var page in draftTabs)
+                page.Session.Learning?.AttachInputSession(page.Pending?.Primary ?? saved?.Primary ?? lab);
+            if (!keep) idle.Dispose();
+        }
+        return saved?.Refining == true && !modelSuspended;
     }
 
     private DraftTab activeDraftTab;
@@ -97,6 +167,172 @@ public sealed partial class TypingWindow
                 var parameters = base.CreateParams;
                 parameters.ExStyle |= WsExComposited;
                 return parameters;
+            }
+        }
+    }
+
+    // The held tab follows the pointer. Only its gap in the row snaps to
+    // a slot. Keep the actual controls still for hit testing and cancellation.
+    private sealed class DraftTabDropMark : Control
+    {
+        private readonly TypingWindow window;
+        private readonly string title;
+        private readonly int tabWidth;
+        private readonly double grip;
+        private readonly Timer slide = new() { Interval = 15 };
+        private const int SlideMs = 90;
+        private long slideStart;
+        private double fromSlot, fromOffset;
+        private int rowOffset;
+        internal int Slot { get; private set; } = -1;
+        internal Rectangle Landing { get; private set; }
+        internal Rectangle Held { get; private set; }
+
+        internal DraftTabDropMark(TypingWindow window, DraftTab incoming, int grabX)
+        {
+            this.window = window;
+            int number = window.DraftDropNumber(incoming);
+            title = number == incoming.UntitledNumber ? incoming.SelectButton.Text :
+                incoming.NameWithNumber(number) + (incoming.Changed ? " •" : "");
+            Font = window.activeDraftTab.SelectButton.Font;
+            tabWidth = window.DraftTabWidth(title, Font);
+            var padding = incoming.SelectButton.Padding;
+            grip = Math.Clamp((double)(grabX - padding.Left) /
+                Math.Max(1, incoming.View.Width - padding.Horizontal), 0, 1);
+            SetStyle(ControlStyles.Selectable, false);
+            DoubleBuffered = true;
+            TabStop = false;
+            Enabled = false;
+            var theme = DraftPalette.Current;
+            BackColor = SystemInformation.HighContrast ? SystemColors.Window :
+                DraftPalette.Blend(theme.TabStrip, theme.LocalSignal, theme.IsDark ? 0.10 : 0.12);
+            slide.Tick += (_, _) =>
+            {
+                if (Environment.TickCount64 - slideStart >= SlideMs) slide.Stop();
+                Invalidate();
+            };
+        }
+
+        // Animate only the space made by neighbours. Reversing direction
+        // starts at the current visual position, never the previous goal.
+        private (double slot, double offset) CurrentGap()
+        {
+            if (!slide.Enabled) return (Slot, rowOffset);
+            double remaining = Math.Max(0, 1 - (Environment.TickCount64 - slideStart) / (double)SlideMs);
+            double weight = remaining * remaining;
+            return (Slot + (fromSlot - Slot) * weight, rowOffset + (fromOffset - rowOffset) * weight);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) slide.Dispose();
+            base.Dispose(disposing);
+        }
+
+        internal void Position(int pointerX)
+        {
+            var tabs = window.draftTabs;
+            var size = new Size(window.draftTabsStrip.Width, tabs[0].View.Height);
+            int gap = window.DraftPopupPixels(4);
+            int limit = size.Width - window.addDraftTab.Width;
+            int width = Math.Min(tabWidth, Math.Max(1, limit - 2 * gap));
+            int end = LeftOf(tabs[^1]) + LabelWidth(tabs[^1]) + gap;
+            int maxLeft = Math.Max(gap, Math.Min(end, limit - width - gap));
+            int minLeft = Math.Clamp(LeftOf(tabs[0]), gap, maxLeft);
+            int left = pointerX - (int)Math.Round(grip * width);
+            // In the receiver the live row has no placeholder. The leading
+            // edge crosses the same neighbour midpoints in both directions.
+            int index = 0;
+            while (index < tabs.Count && left >= LeftOf(tabs[index]) + (LabelWidth(tabs[index]) + gap) / 2)
+                index++;
+            if (pointerX >= end) index = tabs.Count;
+            int x = index < tabs.Count ? LeftOf(tabs[index]) : end;
+            var landing = new Rectangle(Math.Clamp(x, gap, maxLeft), gap, width, Math.Max(1, size.Height - 2 * gap));
+            var held = new Rectangle(Math.Clamp(left, minLeft, maxLeft), gap, width, landing.Height);
+            int offset = landing.Left - x;
+            bool reorder = Slot != index || Size != size || Landing != landing || rowOffset != offset;
+            if (!reorder && Held == held) return;
+            if (reorder)
+            {
+                if (Slot >= 0 && size == Size && !SystemInformation.HighContrast && SystemInformation.IsMenuAnimationEnabled)
+                {
+                    (fromSlot, fromOffset) = CurrentGap();
+                    slideStart = Environment.TickCount64;
+                    slide.Start();
+                }
+                else slide.Stop();
+            }
+            var previous = Held;
+            rowOffset = offset;
+            Slot = index;
+            Landing = landing;
+            Held = held;
+            Size = size;
+            if (Parent == null)
+            {
+                window.HideDraftTabPath();
+                window.draftTabsStrip.Controls.Add(this);
+                BringToFront();
+            }
+            if (reorder || slide.Enabled) Invalidate();
+            else Invalidate(Rectangle.Union(previous, held));
+        }
+
+        private static int LeftOf(DraftTab tab) => tab.View.Left + tab.SelectButton.Padding.Left;
+        private static int LabelWidth(DraftTab tab) => tab.View.Width - tab.SelectButton.Padding.Horizontal;
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            var theme = DraftPalette.Current;
+            bool contrast = SystemInformation.HighContrast;
+            var tabs = window.draftTabs;
+            int gap = window.DraftPopupPixels(4);
+            int limit = Width - window.addDraftTab.Width;
+            using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
+            using var ink = new SolidBrush(contrast ? SystemColors.WindowText : theme.SecondaryInk);
+            var (slot, offset) = CurrentGap();
+            for (int i = 0; i < tabs.Count; i++)
+            {
+                var tab = tabs[i];
+                double shift = Math.Clamp(i + 1 - slot, 0, 1) * (Held.Width + gap);
+                int x = LeftOf(tab) + (int)Math.Round(offset + shift);
+                if (x >= limit) break;
+                Label(tab.SelectButton.Text, x, LabelWidth(tab));
+            }
+
+            // Follow the receiver's DPI, corner radius and active-tab underline.
+            float unit = window.DeviceDpi / 96f * window.DraftUiScale;
+            var face = RectangleF.Inflate(Held, -unit, -unit);
+            if (face.Width <= 0 || face.Height <= 0) return;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            using var shape = DraftChromeShape(face, 6 * unit);
+            using var fill = new SolidBrush(contrast ? SystemColors.Highlight :
+                DraftPalette.Blend(theme.Selected, theme.LocalSignal, theme.IsDark ? 0.24 : 0.18));
+            g.FillPath(fill, shape);
+            ink.Color = contrast ? SystemColors.HighlightText : theme.SelectedInk;
+            Label(title, Held.Left, Held.Width);
+            float center = Held.Left + Held.Width / 2f, y = face.Bottom - 2 * unit;
+            using var pen = new Pen(contrast ? SystemColors.HighlightText : theme.LocalSignal, 2 * unit)
+                { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            float half = Math.Min(8 * unit, face.Width / 4);
+            g.DrawLine(pen, center - half, y, center + half, y);
+            int plus = Math.Min(limit, LeftOf(tabs[^1]) + LabelWidth(tabs[^1]) + Held.Width + 3 * gap + (int)Math.Round(offset));
+            if (plus < e.ClipRectangle.Right)
+            {
+                g.TranslateTransform(plus, 0);
+                window.addDraftTab.PaintFace(g);
+            }
+
+            void Label(string text, int left, int width)
+            {
+                if (left >= e.ClipRectangle.Right || left + width <= e.ClipRectangle.Left) return;
+                int visibleLeft = Math.Max(0, left);
+                int visibleWidth = Math.Min(left + width, limit) - visibleLeft;
+                if (visibleWidth < width && visibleWidth < window.DraftPopupPixels(48)) return;
+                var bounds = new RectangleF(visibleLeft + gap, 0, visibleWidth - gap * 2, Height);
+                if (bounds.Width > 0) g.DrawString(text, Font, ink, bounds, format);
             }
         }
     }
@@ -149,10 +385,11 @@ public sealed partial class TypingWindow
 
     private DraftTab OpenDraftTab(string path, DraftTextFile file, bool reuseEmptyTab = false)
     {
-        FinishDraftComposition();
+        FlushConfirmation();
         if ((path != null || reuseEmptyTab) && draftTabs.Count == 1 && activeDraftTab.EmptyUntitled && !activeDraftTab.Document.CanUndo)
         {
             LoadDraftTab(activeDraftTab, path, file);
+            openTabs?.Save();
             return activeDraftTab;
         }
 
@@ -181,6 +418,8 @@ public sealed partial class TypingWindow
 
     private void LoadDraftTab(DraftTab tab, string path, DraftTextFile file)
     {
+        tab.Document.ImageLibrary = draftImages;
+        RegisterDraftImages(path, file.Text);
         tab.Path = path;
         tab.Encoding = file.Encoding;
         tab.NewLine = file.NewLine;
@@ -193,6 +432,8 @@ public sealed partial class TypingWindow
         tab.SavedText = tab.Document.DocumentText;
         tab.Document.ClearUndo();
         tab.Document.SetSourceSelection(0, 0);
+        tab.SkipAutoReview = false;
+        if (applicationHost?.HasApplicationFiles == true || tab.ApplicationFile) BindLinkedFile(tab, file);
         if (tab == activeDraftTab)
         {
             RefreshDraftFileTitle();
@@ -201,20 +442,17 @@ public sealed partial class TypingWindow
         }
     }
 
-    private void ActivateDraftTab(DraftTab tab, bool movingComposition = false)
+    private void ActivateDraftTab(DraftTab tab)
     {
         EndDraftTabDrag();
         draftTabMouseActivation = null;
         HideDraftTabPath();
         if (tab == null || tab == activeDraftTab) { editor.Focus(); return; }
         ApplyPendingDraftZoom();
-        if (!movingComposition)
-        {
-            FinishDraftComposition();
-            CancelComposition();
-        }
+        FlushConfirmation();
         DraftTab previous = activeDraftTab;
         SaveDraftsOnLeave();
+        bool resumePrediction = SwitchDraftInput(tab);
         previous.Viewport = previous.Document.GetViewport();
         draftInlineBar.Hide();
         draftInlineSelection = default;
@@ -236,6 +474,7 @@ public sealed partial class TypingWindow
         tab.Document.Show();
         tab.Document.BringToFront();
         tab.Document.ApplyCurrentTheme();
+        if (tab.ApplicationFile) OnLinkedTabActivated(this, EventArgs.Empty);
         BackColor = tab.Document.BackColor;
         draftChrome.SetSourceLines(!tab.Document.IsRendered, Array.Empty<(int Line, int EditorY)>());
 
@@ -247,7 +486,10 @@ public sealed partial class TypingWindow
         tab.Document.RestoreViewport(tab.Viewport);
         draftTabsFlow.ScrollControlIntoView(tab.View);
         QueueDraftChrome();
-        if (!movingComposition) ApplyDraftReplies();
+        RefreshComposition();
+        if (resumePrediction) EnqueueRefinement();
+        ApplyDraftReplies();
+        openTabs?.Save();
     }
 
     private void HideDraftTabPath()
@@ -359,6 +601,9 @@ public sealed partial class TypingWindow
         }
     }
 
+    private int DraftTabWidth(string text, Font font) => Math.Clamp(TextRenderer.MeasureText(text, font).Width +
+        DraftPopupPixels(34), DraftPopupPixels(86), DraftPopupPixels(202));
+
     private void ArrangeDraftTabs()
     {
         int height = DraftPopupPixels(27);
@@ -374,8 +619,7 @@ public sealed partial class TypingWindow
         {
             DraftTab tab = draftTabs[i];
             tab.View.TabIndex = i;
-            int label = TextRenderer.MeasureText(tab.SelectButton.Text, tab.SelectButton.Font).Width;
-            int width = Math.Clamp(label + DraftPopupPixels(34), DraftPopupPixels(86), DraftPopupPixels(202));
+            int width = DraftTabWidth(tab.SelectButton.Text, tab.SelectButton.Font);
             int left = i == 0 ? DraftPopupPixels(10) : gap / 2;
             int right = i == draftTabs.Count - 1 ? 2 * gap : gap - gap / 2;
             tab.View.Margin = Padding.Empty;
@@ -424,6 +668,13 @@ public sealed partial class TypingWindow
     private void CloseDraftTab(DraftTab tab)
     {
         if (tab == null || !draftTabs.Contains(tab)) return;
+        if (draftTabs.Count == 1)
+        {
+            closingFinalTab = true;
+            try { Close(); }
+            finally { closingFinalTab = false; }
+            return;
+        }
         draftFileDialogDepth++;
         try { CloseDraftTabCore(tab); }
         finally { draftFileDialogDepth--; }
@@ -431,37 +682,48 @@ public sealed partial class TypingWindow
 
     private void CloseDraftTabCore(DraftTab tab)
     {
+        if (draftTabs.Count <= 1) return;
         HideDraftTabPath();
         DraftTab previous = activeDraftTab;
-        if (tab == activeDraftTab || tab.Changed)
+        if (tab == activeDraftTab || tab.Changed || tab.Composing)
         {
             ActivateDraftTab(tab);
             if (!ConfirmCloseDraftDocument())
             {
-                ActivateDraftTab(previous);
+                if (!tab.Composing) ActivateDraftTab(previous);
                 return;
             }
         }
         int index = draftTabs.IndexOf(tab);
         if (tab == activeDraftTab)
         {
-            if (draftTabs.Count == 1) NewDraftFile();
-            else ActivateDraftTab(draftTabs[index == draftTabs.Count - 1 ? index - 1 : index + 1]);
+            ActivateDraftTab(draftTabs[index == draftTabs.Count - 1 ? index - 1 : index + 1]);
         }
         draftTabs.Remove(tab);
+        ReleaseDraftImages(tab);
         if (!RemoveDraftRecovery(tab)) SetDraftStatus("无法清理草稿恢复记录");
         if (draftTabs.Any(other => other.RecoveryFile != null)) QueueDraftSave();
         tab.Session.Dispose();
+        tab.Pending?.Dispose();
         tab.Replies.Clear();
         tab.View.Dispose();
         tab.Document.Dispose();
         SizeDraftTabs();
         RefreshDraftFileTitle();
+        openTabs?.Save();
     }
+
+    private bool closingFinalTab;
 
     private bool ConfirmCloseDraftTabs()
     {
-        FinishDraftComposition();
+        FlushConfirmation();
+        if (draftTabs.Find(page => page.Composing) is { } unfinished)
+        {
+            ActivateDraftTab(unfinished);
+            SetDraftStatus("还有未确认的输入");
+            return false;
+        }
         DraftTab previous = activeDraftTab;
         foreach (DraftTab tab in draftTabs.Where(tab => tab.Changed))
         {
@@ -479,6 +741,8 @@ public sealed partial class TypingWindow
         foreach (DraftTab tab in draftTabs)
         {
             tab.Session.Dispose();
+            tab.Pending?.Dispose();
+            tab.Pending = null;
             tab.Replies.Clear();
         }
     }

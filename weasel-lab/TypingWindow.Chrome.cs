@@ -72,7 +72,7 @@ public sealed partial class TypingWindow
     private Control DraftStatusBar()
     {
         var footer = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = TrialDocumentEditor.Chrome };
-        var bar = new TableLayoutPanel
+        var bar = new DraftFooterBar
         {
             Dock = DockStyle.Fill, ColumnCount = 7, Padding = new Padding(12, 3, 6, 2), Margin = Padding.Empty
         };
@@ -193,11 +193,38 @@ public sealed partial class TypingWindow
         SizeDraftFooterContent();
     }
 
+    // The count, switches and jump button are separate child windows. Compose
+    // just this row so moving a switch never exposes the old count underneath.
+    private sealed class DraftFooterBar : TableLayoutPanel
+    {
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                const int WsExComposited = 0x02000000;
+                var parameters = base.CreateParams;
+                parameters.ExStyle |= WsExComposited;
+                return parameters;
+            }
+        }
+    }
+
     private float draftFooterScale = 1f;
 
-    private void SizeDraftFooterContent()
+    private void SizeDraftFooterContent(bool? showEnd = null)
     {
         if (draftFooterBar == null || draftFooterBar.ClientSize.Width <= 0) return;
+        draftFooterBar.SuspendLayout();
+        try
+        {
+            LayoutDraftFooter(showEnd ?? draftScrollToEnd.Visible);
+            if (showEnd is bool show) draftScrollToEnd.Visible = show;
+        }
+        finally { draftFooterBar.ResumeLayout(true); }
+    }
+
+    private void LayoutDraftFooter(bool showEnd)
+    {
         // Preserve both labels. Drop the transient notice and then the count if space runs out.
         bool compact = draftFooterBar.ClientSize.Width < DraftPopupPixels(590);
         draftFooterScale = compact ? Math.Min(1f, DraftUiScale) : DraftUiScale;
@@ -218,7 +245,7 @@ public sealed partial class TypingWindow
         int jumpWidth = Px(30);
         // Reserve the same visual axis even when the button disappears at the end.
         draftChrome.AlignDocumentScrollbar(draftFooterBar.Padding.Right + jumpWidth / 2f);
-        int navigation = draftScrollToEnd.Visible ? jumpWidth + draftScrollToEnd.Margin.Left : 0;
+        int navigation = showEnd ? jumpWidth + draftScrollToEnd.Margin.Left : 0;
         int remaining = draftFooterBar.ClientSize.Width - draftFooterBar.Padding.Horizontal -
             (int)draftFooterBar.ColumnStyles[0].Width - navigation - details - 2 * switchMargin.Horizontal -
             enableModel.GetPreferredSize(Size.Empty).Width - draftCloudSwitch.GetPreferredSize(Size.Empty).Width;
@@ -242,8 +269,10 @@ public sealed partial class TypingWindow
         bool show = viewport.Width > 0 && viewport.Height > 0 &&
             document.WritingScrollMaximum - document.GetViewport().Y > document.WritingTailHeight;
         if (draftScrollToEnd.Visible == show) return;
-        draftScrollToEnd.Visible = show;
-        SizeDraftFooterContent();
+        SizeDraftFooterContent(show);
+        // A stream of wheel messages can delay WM_PAINT until motion ends.
+        // Present the row now, only on crossing the last-line boundary.
+        draftFooterBar.Refresh();
     }
 
     private DraftCommandButton DraftCommand(string text, string accessibleName, DraftCommandIcon icon = DraftCommandIcon.None,
@@ -269,6 +298,9 @@ public sealed partial class TypingWindow
             AddFileCommand("保存", "Ctrl+S", () => SaveDraftFile());
             AddFileCommand("另存为…", "Ctrl+Shift+S", () => SaveDraftFileAs());
             AddFileCommand("关闭标签页", "Ctrl+W", () => CloseDraftTab(activeDraftTab));
+            draftFileMenu.Items.Add(new ToolStripSeparator());
+            AddFileCommand("关联文档…", "", () => Post(ShowApplicationDocuments));
+            if (SystemInputHost.Current != null) draftFileMenu.Items.Add(CreateApplicationMenu());
             draftFileMenu.Items.Add(new ToolStripSeparator());
             AddFileCommand("设置…", "Ctrl+,", ShowDraftSettings);
             AddFileCommand("模型设置…", "", () => ShowDraftModelSettings());
@@ -366,7 +398,8 @@ public sealed partial class TypingWindow
             draftLanguageButton.AccessibleName = capitals ? "大写锁定已开启" : "切换中英文（单按 Shift）";
         }
         draftLanguageButton.Selected = capitals || english;
-        string message = draftNotice ?? (DraftAutoSaveEnabled ? activeDraftTab?.AutoSaveIssue : null) ?? draftModelActivity ??
+        string message = draftNotice ?? (DraftAutoSaveEnabled || activeDraftTab?.ApplicationFile == true
+            ? activeDraftTab?.AutoSaveIssue : null) ?? draftModelActivity ??
             (availableUpdate == null ? "" : $"发现新版 {availableUpdate}，请在「文件」中检查更新");
         status.ForeColor = DraftPalette.Current.SecondaryInk;
         if (status.Text == message) return;
@@ -505,7 +538,7 @@ public sealed partial class TypingWindow
                 bounds.X = -6 * dpi;
                 bounds.Width = Width - dpi - bounds.X;
             }
-            else if (TabCloseSpace > 0 && !selected)
+            else if (TabCloseSpace > 0 && !selected && !dragging)
             {
                 // Leave the hit area intact, but keep both sides of the focus
                 // stroke inside the control's clip, including at fractional DPI.
@@ -564,7 +597,7 @@ public sealed partial class TypingWindow
             using var brush = new SolidBrush(ink);
             var label = tabClose ? new RectangleF(0, 0, Width, Height) :
                 new RectangleF(Padding.Left + 5 * dpi, Padding.Top, labelWidth - 10 * dpi, Height - Padding.Vertical);
-            if (TabCloseSpace > 0 && !selected) label.X = (Width - label.Width) / 2;
+            if (TabCloseSpace > 0 && !selected && !dragging) label.X = (Width - label.Width) / 2;
             using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
                 FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
             if (IconKind == DraftCommandIcon.File)

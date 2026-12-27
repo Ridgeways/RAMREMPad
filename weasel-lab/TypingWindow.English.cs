@@ -105,7 +105,7 @@ public sealed partial class TypingWindow
         RefreshComposition();
     }
 
-    private void AddInputSegment()
+    private RimeLab NewInputSession()
     {
         var next = lab.CreateSession();
         try
@@ -121,7 +121,12 @@ public sealed partial class TypingWindow
                 settings.ToneTriggers, settings.RearShapeTrigger, settings.InlineShapeTrigger);
         }
         catch { next.Dispose(); throw; }
-        inputSegments.Add(new(next));
+        return next;
+    }
+
+    private void AddInputSegment()
+    {
+        inputSegments.Add(new(NewInputSession()));
         enteringEnglish = false;
         FocusInputSegment(inputSegments.Count - 1);
     }
@@ -132,6 +137,7 @@ public sealed partial class TypingWindow
         if (keys.Length == 0 && !MixedComposition) return false;
         if (enteringEnglish)
         {
+            TrimPendingEnglishSpace();
             if (ActiveSegment.Literal.Length == 0) CancelEnglishEntry();
             // Close the quotes even if an earlier spelling cannot be fully
             // converted. Put the caret back there without losing the literal.
@@ -210,17 +216,31 @@ public sealed partial class TypingWindow
         return true;
     }
 
+    private void TrimPendingEnglishSpace()
+    {
+        if (enteringEnglish && ActiveSegment.Literal.EndsWith(' '))
+        {
+            ActiveSegment.Literal = ActiveSegment.Literal[..^1];
+            segmentRevision++;
+        }
+    }
+
     private bool HandleEnglishKey(char key)
     {
         if (key == englishSeparator) return TrySeparateEnglish();
         if (!MixedComposition) return false;
-        if (enteringEnglish && char.IsAsciiLetter(key))
+        if (enteringEnglish && key == ' ' && ActiveSegment.Literal.Length == 0) return true;
+        if (enteringEnglish && (char.IsAsciiLetter(key) ||
+            key == ' ' && !ActiveSegment.Literal.EndsWith(' ')))
         {
             ActiveSegment.Literal += key;
             segmentRevision++;
             RenderCandidates();
             return true;
         }
+        // The second space confirms the visible phrase. A separator,
+        // punctuation or candidate click must not commit a trailing blank.
+        if (key == ' ') TrimPendingEnglishSpace();
         if (AtSegmentBoundary && key is ' ' or '1')
         {
             CommitInputSegments();
@@ -242,6 +262,7 @@ public sealed partial class TypingWindow
         }
         if (key == ReturnKey)
         {
+            TrimPendingEnglishSpace();
             string raw = string.Concat(inputSegments.Select(s => s.Session.Input() + s.Literal));
             ClearInputSegments();
             InvalidateRanking();
@@ -273,6 +294,9 @@ public sealed partial class TypingWindow
             int last = inputSegments.Count - 1;
             int target = current;
             bool backwards = modifiers == 1 || key is LeftKey or HomeKey;
+            // After a pin Rime keeps the caret at the end for whole-sentence
+            // prediction. Let its next Tab visit the remaining syllables first.
+            if (key == TabKey && !backwards && syllableTab == SyllableTabState.Pinned) return false;
             if (!backwards && current == last && ActiveSegment.Literal.Length != 0 &&
                 (key == EndKey || lab.CaretAtEnd()))
             {
@@ -372,7 +396,8 @@ public sealed partial class TypingWindow
     {
         if (!englishSeparator.HasValue || lab.GetOption("private_mode") ||
             (!MixedComposition && !output.Any(char.IsAsciiLetter))) return;
-        string[] explicitWords = inputSegments.Select(s => s.Literal).Where(word => word.Length >= 2).ToArray();
+        string[] explicitWords = inputSegments.SelectMany(s => s.Literal.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            .Where(word => word.Length is >= 2 and <= 32).Distinct(StringComparer.Ordinal).ToArray();
         var accepted = new List<string>();
         for (int i = 0; i < output.Length;)
         {
@@ -391,6 +416,7 @@ public sealed partial class TypingWindow
     {
         // Rime appends the punctuation to the focused phrase. Move it to
         // the end of the combined candidate and keep offsets in UTF-16.
+        TrimPendingEnglishSpace();
         int end = current.Length;
         while (end > 0 && (char.IsPunctuation(current[end - 1]) || char.IsWhiteSpace(current[end - 1]))) end--;
         var part = ActiveSegment;
@@ -436,6 +462,15 @@ public sealed partial class TypingWindow
             CancelComposition();
             require(lab.SelectInputScheme(RimeLab.XiaoheSchema), "英文分隔测试不能切换到小鹤");
             ApplyDraftInputOptions(null);
+            DraftEditor.DocumentText = "";
+            Type("ni' A ");
+            require(enteringEnglish && ActiveSegment.Literal == "A " && CandidatePreedit().EndsWith("‘A ") &&
+                SendNavigation(BackSpace) && ActiveSegment.Literal == "A", "英文空格提前上屏或不能退格");
+            Type(" B C ");
+            require(DispatchEditorCharacter(' ') && draft.Text == "你A B C" && !HasComposition &&
+                draft.EnglishSpans(0, draft.Text.Length) is [{ Offset: 1, Length: 5 }], "双空格确认英文时位置或间距错误");
+            Commit("ni'Open API 'hc", "你Open API好");
+            Commit("ni'Open API ", "你Open API。", '.');
             DraftEditor.DocumentText = "";
             Type("nihc'");
             require(CandidatePreedit().StartsWith("ni hao") && CandidateEntries()[0].Text == "你好" &&
@@ -524,6 +559,15 @@ public sealed partial class TypingWindow
             require(SendNavigation(TabKey) && segmentIndex == 0 && SendNavigation(TabKey) && segmentIndex == 1 &&
                 SendNavigation(EscapeKey) && !HasComposition && draft.Text.Length == 0,
                 "英文分段后无法轮询拼音或取消输入");
+            Type("yivewhlo'API'hc");
+            require(SendNavigation(TabKey) && SendNavigation(TabKey) && segmentIndex == 0, "无法回到英文前的第二个音节");
+            Type("/qc");
+            require(inlineShapes.Fixed == ".这.." && SendNavigation(TabKey) && segmentIndex == 0,
+                "锁字后 Tab 跳过了本段剩余拼音");
+            Type("/qb");
+            require(inlineShapes.Fixed == ".这网." && CandidatePreedit().Contains("‘API’") && draft.Text.Length == 0,
+                "跨英文分段补辅码时丢失了锁定字或提前上屏");
+            CancelComposition();
             Type("xkxzxz ");
             string chosen = selectedPreeditPrefix;
             Type("'");
@@ -533,6 +577,7 @@ public sealed partial class TypingWindow
 
             ApplyDraftInputOptions(new() { [RimeLab.XiaoheSchema] = new(EnglishSegments: true, EnglishTrigger: "=") });
             Commit("ni=demo=hc", "你demo好");
+            Commit("ni=demo code ", "你demo code");
             ApplyDraftInputOptions(new() { [RimeLab.XiaoheSchema] = new(EnglishSegments: false) });
             DraftEditor.DocumentText = "";
             Type("ni");

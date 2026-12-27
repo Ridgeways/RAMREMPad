@@ -745,7 +745,11 @@ public sealed partial class TypingWindow
             fixture.ExpectedScheme = RimeLab.XiaoheSchema;
             require(lab.SelectInputScheme(fixture.ExpectedScheme), "无法切换回小鹤双拼");
             ApplyDraftInputOptions(draftInputOptions);
-            foreach (string reply in new[] { "一二者网络", "一二这网络" })
+            foreach (var (pick, reply) in new[]
+            {
+                ("click", "一二者网络"), ("click", "一二这网络"),
+                ("space", "一二者网络"), ("auto", "一二者网络")
+            })
             {
                 DraftEditor.DocumentText = sample;
                 DraftEditor.SetSourceSelection(sample.Length, 0);
@@ -753,13 +757,24 @@ public sealed partial class TypingWindow
                 require(SendNavigation(TabKey) && SendNavigation(TabKey) && SendNavigation(TabKey) &&
                     DispatchEditorCharacter('/') && DispatchEditorCharacter('q'), "未能定位中间音节");
                 fixture.FixedReply = reply;
-                Choose(CandidateEntries().First(e => e.Text == "者"), TrialDraftSession.Selection.Pointer);
-                require(lab.Input() == "yierve/qwhlo" && selectedPreeditPrefix == "" && draft.Text == sample,
-                    "本地预测前已经提交了部分拼音");
+                if (pick == "auto") require(DispatchEditorCharacter('e'), "自动锁字丢键");
+                else if (pick == "space")
+                {
+                    int index = CandidateEntries().FindIndex(e => e.Text == "者");
+                    require(index >= 0, "未找到要用空格锁定的字");
+                    for (int i = 0; i < index; i++) require(SendNavigation(DownKey), "无法切换单字候选");
+                    require(DispatchEditorCharacter(' '), "空格锁字丢键");
+                }
+                else Choose(CandidateEntries().First(e => e.Text == "者"), TrialDraftSession.Selection.Pointer);
+                require(lab.Input() == (pick == "auto" ? "yierve/qewhlo" : "yierve/qwhlo") &&
+                    lab.CaretAtEnd() && selectedPreeditPrefix == "" && draft.Text == sample,
+                    "锁字后未回到末尾，或本地预测前已经提交了部分拼音");
                 string native = nativeCandidates[0];
                 await waitUntil(() => checkedMode != null && fixture.FixedReply == null);
                 require(CurrentCandidate() == (reply[2] == '者' ? reply : native) && draft.Text == sample,
                     "未按已选字约束整串预测");
+                require(SendNavigation(TabKey) && inlineShapes.RawLeft?.EndsWith("者 wh", StringComparison.Ordinal) == true,
+                    "整句预测返回后 Tab 丢失了刚锁定的位置");
                 CancelComposition();
             }
             DraftEditor.DocumentText = sample;
@@ -820,6 +835,9 @@ public sealed partial class TypingWindow
             var envelope = body.RootElement;
             using var input = JsonDocument.Parse(envelope.GetProperty("messages").EnumerateArray().Last().GetProperty("content").GetString());
             var payload = input.RootElement;
+            require(payload.EnumerateObject().All(field => field.Name is "task" or "scheme" or "keys" or "preedit" or
+                "context" or "candidates" or "wholeSyllables" or "compositionId" or "fixedCharacters"),
+                "本地预测请求包含未声明的字段");
             string keys = payload.GetProperty("keys").GetString();
             require(envelope.GetProperty("model").GetString() == "fixture" &&
                 payload.GetProperty("task").GetString() == "candidate", "实时纠词未使用模型连接");

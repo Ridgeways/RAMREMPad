@@ -17,7 +17,8 @@ using System.Windows.Forms;
 
 public sealed partial class TypingWindow
 {
-    private sealed record DraftTextFile(string Text, Encoding Encoding, string NewLine, byte[] Digest);
+    private sealed record DraftTextFile(string Text, Encoding Encoding, string NewLine, byte[] Digest,
+        long Size = 0, long Stamp = 0);
     private sealed record DraftLocalModelPreferences(bool Enabled);
     private sealed record AutoModelOptions(bool ShareConnection, string Model, string ReasoningEffort,
         string Endpoint = null, string ProtectedKey = null, string ReasoningProvider = "auto",
@@ -71,6 +72,8 @@ public sealed partial class TypingWindow
     {
         if (draft == null || draftPersistenceReady) return;
         draftPersistenceReady = true;
+        AttachApplicationFiles(SystemInputHost.Current);
+        Disposed += (_, _) => AttachApplicationFiles(null);
         RegisterDraftFileDropTargets(this);
         InitializeDraftFileDropOverlay();
         InitializeDraftFirstPaint();
@@ -81,6 +84,7 @@ public sealed partial class TypingWindow
             draftCandidatePrefsPath = Path.Combine(profileDirectory, "candidate-model-settings.json");
             draftPreferencesPath = Path.Combine(profileDirectory, "settings.json");
             InitializeDraftRecovery(profileDirectory, confirmClose, restoreDrafts);
+            InitializeDraftImages(profileDirectory);
         }
         activeDraftTab.SavedText = DraftEditor.DocumentText;
         if (confirmClose)
@@ -142,7 +146,9 @@ public sealed partial class TypingWindow
         }
     }
 
-    public void OpenDraftPath(string path)
+    public void OpenDraftPath(string path) => OpenDraftPath(path, false);
+
+    private void OpenDraftPath(string path, bool fromApplicationDocuments)
     {
         if (draft == null || string.IsNullOrWhiteSpace(path)) return;
         try
@@ -153,12 +159,16 @@ public sealed partial class TypingWindow
             if (!target.ContainsFocus) target.Activate();
             if (target.DraftTabForPath(fullPath) is { } alreadyOpen)
             {
+                if (fromApplicationDocuments) alreadyOpen.SkipAutoReview = true;
                 target.ActivateDraftTab(alreadyOpen);
+                if (alreadyOpen.ApplicationFile) target.RefreshLinkedTab(alreadyOpen, false);
                 return;
             }
-            if (!File.Exists(fullPath)) throw new FileNotFoundException();
-            DraftTextFile file = ReadDraftTextFile(fullPath);
-            OpenDraftTab(fullPath, file);
+            var source = new FileInfo(fullPath);
+            if (!source.Exists) throw new FileNotFoundException();
+            DraftTextFile file = ReadDraftTextFile(fullPath, source);
+            var opened = OpenDraftTab(fullPath, file);
+            if (fromApplicationDocuments) opened.SkipAutoReview = true;
         }
         catch (DecoderFallbackException)
         {
@@ -173,7 +183,7 @@ public sealed partial class TypingWindow
 
     private void OpenDraftFile()
     {
-        FinishDraftComposition();
+        FlushConfirmation();
         using var dialog = new OpenFileDialog
         {
             Title = "打开文档", Filter = DraftFileFilter, CheckFileExists = true, RestoreDirectory = true,
@@ -224,8 +234,14 @@ public sealed partial class TypingWindow
                 }
             }
 
-            string text = tab.Document.DocumentText;
             bool samePath = string.Equals(path, tab.Path, StringComparison.OrdinalIgnoreCase);
+            if (!samePath && applicationHost?.HasApplicationFiles == true && applicationHost.FindApplicationFile(path) != null)
+            {
+                ShowDraftMessage("这个文件已关联应用，请选择其他位置。", "无法另存为");
+                return false;
+            }
+            if (samePath && tab.ApplicationFile) RefreshLinkedTab(tab, true);
+            string text = tab.Document.DocumentText;
             if (samePath && !chosePath && !tab.Changed) return true;
             byte[] authorizedTarget = DraftFileDigest(path);
             if (samePath && !chosePath)
@@ -250,7 +266,8 @@ public sealed partial class TypingWindow
         }
         catch (Exception error) when (IsFileError(error))
         {
-            ShowDraftMessage("无法写入所选位置。请检查访问权限、文件占用和可用空间。", "保存失败");
+            ShowDraftMessage(tab.ApplicationFile && tab.AutoSaveIssue != null ? tab.AutoSaveIssue :
+                "无法写入所选位置。请检查访问权限、文件占用和可用空间。", "保存失败");
             return false;
         }
         finally
@@ -262,17 +279,22 @@ public sealed partial class TypingWindow
 
     private bool SaveDraftContents(DraftTab tab, string path, string text, byte[] authorizedTarget)
     {
+        bool updateTabs = tab.Path != path || tab.RecoveryFile != null;
         byte[] written = EncodeDraftText(text, tab.Encoding, tab.NewLine);
+        draftImages?.Track(path, text, reserveOnly: true);
         WriteDraftAtomically(path, written, authorizedTarget);
+        RegisterDraftImages(path, text);
         draftSaveSchedule.Written(Environment.TickCount64);
         tab.Path = path;
         tab.SavedText = text;
         tab.Digest = SHA256.HashData(written);
         tab.RecoveredName = null;
         SetDraftAutoSaveIssue(tab, null);
+        if (tab.ApplicationFile) LinkedFileSaved(tab);
         bool recoveryCleared = RemoveDraftRecovery(tab);
         if (tab == activeDraftTab) RefreshDraftFileTitle();
         else UpdateDraftTabTitle(tab);
+        if (updateTabs) openTabs?.Save();
         return recoveryCleared;
     }
 
@@ -286,11 +308,16 @@ public sealed partial class TypingWindow
             string text = tab.Session.Text;
             if (tab.Path == null || text == tab.SavedText)
             {
-                SetDraftAutoSaveIssue(tab, null);
+                if (!tab.ApplicationFile) SetDraftAutoSaveIssue(tab, null);
                 continue;
             }
             try
             {
+                if (tab.ApplicationFile)
+                {
+                    RefreshLinkedTab(tab, true);
+                    text = tab.Session.Text;
+                }
                 byte[] onDisk = DraftFileDigest(tab.Path);
                 if (onDisk == null || !SameDigest(tab.Digest, onDisk))
                 {
@@ -302,7 +329,8 @@ public sealed partial class TypingWindow
             catch (Exception error) when (IsFileError(error))
             {
                 saved = false;
-                SetDraftAutoSaveIssue(tab, "自动保存失败，可按 Ctrl+S 重试");
+                if (!tab.ApplicationFile || tab.AutoSaveIssue == null)
+                    SetDraftAutoSaveIssue(tab, "自动保存失败，可按 Ctrl+S 重试");
             }
         }
         return saved;
@@ -317,7 +345,12 @@ public sealed partial class TypingWindow
 
     private bool ConfirmCloseDraftDocument()
     {
-        FinishDraftComposition();
+        FlushConfirmation();
+        if (HasComposition)
+        {
+            SetDraftStatus("还有未确认的输入");
+            return false;
+        }
         if (!activeDraftTab.Changed) return true;
         draftFileDialogDepth++;
         try
@@ -352,7 +385,7 @@ public sealed partial class TypingWindow
     private static bool SameDigest(byte[] left, byte[] right) =>
         left == null ? right == null : right != null && left.AsSpan().SequenceEqual(right);
 
-    private static DraftTextFile ReadDraftTextFile(string path)
+    private static DraftTextFile ReadDraftTextFile(string path, FileInfo source = null)
     {
         byte[] bytes = File.ReadAllBytes(path);
         ReadOnlySpan<byte> data = bytes;
@@ -369,7 +402,8 @@ public sealed partial class TypingWindow
             ? lineBreak + 1 < text.Length && text[lineBreak + 1] == '\n' ? "\r\n" : "\r"
             : "\n";
         text = text.Replace("\r\n", "\n").Replace('\r', '\n');
-        return new DraftTextFile(text, encoding, newLine, SHA256.HashData(bytes));
+        return new DraftTextFile(text, encoding, newLine, SHA256.HashData(bytes),
+            bytes.LongLength, source?.Length == bytes.LongLength ? source.LastWriteTimeUtc.Ticks : 0);
     }
 
     private static byte[] EncodeDraftText(string text, Encoding encoding, string newLine)
@@ -382,7 +416,7 @@ public sealed partial class TypingWindow
         return bytes;
     }
 
-    private static void WriteDraftAtomically(string path, byte[] bytes, byte[] authorizedTarget)
+    internal static void WriteDraftAtomically(string path, byte[] bytes, byte[] authorizedTarget)
     {
         string temp = Path.Combine(Path.GetDirectoryName(path), $".ramrempad-{Guid.NewGuid():N}.tmp");
         try

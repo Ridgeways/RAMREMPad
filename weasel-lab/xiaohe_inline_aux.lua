@@ -162,6 +162,26 @@ local function undo_pin(ctx, pin)
     return true
 end
 
+-- Keep the engine at the end for whole-sentence ranking and appending text.
+-- Only the first forward Tab resumes after the last pick, wrapping at the end.
+local function next_unpinned(ctx, pin)
+    if not pin or ctx.input ~= pin.input or ctx.caret_pos ~= #pin.input or
+        ctx.composition:toSegmentation():get_confirmed_position() ~= pin.confirmed then return end
+    local start = pin.confirmed
+    local slots = parse(pin.input:sub(start + 1), shape_widths(ctx, start))
+    if not slots or not pinned(ctx, pin.index) then return end
+    apply_pins(ctx, start, slots)
+    local first
+    for _, slot in ipairs(slots) do
+        if not slot.fixed then
+            local pos = start + slot.last
+            if pos > pin.caret then return pos end
+            first = first or pos
+        end
+    end
+    return first
+end
+
 -- Inline translation emits one candidate for the whole segment. Its native
 -- navigation has no syllable boundaries, so use the same raw offsets as parse.
 local function move_caret(ctx, backwards)
@@ -721,6 +741,7 @@ return {
     edit_pin = edit_pin,
     pin_choice = pin_choice,
     undo_pin = undo_pin,
+    next_unpinned = next_unpinned,
     pinned = pinned,
     move_caret = move_caret,
     segmentor = segmentor,

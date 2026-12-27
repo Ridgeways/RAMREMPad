@@ -38,7 +38,7 @@ public sealed partial class TrialDocumentEditor
             inlineLineEnd = LineEnd(lastDocument, inlineLineStart);
             inlineLineRuns.Clear();
             if (lastDocument.AsSpan(inlineLineStart, inlineLineEnd - inlineLineStart).IndexOfAny("*_~=<`") >= 0 &&
-                !IsCodeBlockPosition(inlineLineStart) && !InTable(inlineLineStart))
+                !IsCodeBlockPosition(inlineLineStart) && !InTable(inlineLineStart) && !imageLines.ContainsKey(inlineLineStart))
             {
                 string line = MaskMath(lastDocument[inlineLineStart..inlineLineEnd], inlineLineStart);
                 if (!IsRule(line))

@@ -13,7 +13,7 @@ public sealed partial class TypingWindow
     // restoring tabs and receiving cross-window updates must never enqueue files.
     private void QueueCurrentDocumentReview()
     {
-        if (draft == null || draft.Text.Length == 0 || !DraftAutoOptions.Enabled ||
+        if (draft == null || activeDraftTab.SkipAutoReview || draft.Text.Length == 0 || !DraftAutoOptions.Enabled ||
             !AutoReviewConfigured || autoLocalServiceFailed) return;
         draft.AutoQueue.QueueDocument(draft,
             Environment.TickCount64 - DraftAutoOptions.PauseSeconds * 1000L);
@@ -21,9 +21,11 @@ public sealed partial class TypingWindow
 
     private void TrackAutoCommit(int start, string text, string keys, TrialDraftSession.Selection choice)
     {
+        if (activeDraftTab.SkipAutoReview) return;
         int end = start + text.Length;
         if (end > draft.Text.Length || !draft.Text.AsSpan(start, text.Length).SequenceEqual(text)) return;
-        if (draft.CodeBlocks.Any(block => block.Start < end && block.End > start)) return;
+        if (draft.CodeBlocks.Any(block => block.Start < end && block.End > start) ||
+            DraftImageText.Intersects(draft.Text, start, end)) return;
         long now = Environment.TickCount64;
         if (DraftSentenceOptions.Enabled && SentenceReviewConfigured && !sentenceLocalServiceFailed)
             Track(draft.SentenceQueue, DraftSentenceOptions, true);
@@ -89,7 +91,7 @@ public sealed partial class TypingWindow
 
     private void PumpAutoReview(long now)
     {
-        if (Disposing || IsDisposed) return;
+        if (Disposing || IsDisposed || activeDraftTab.SkipAutoReview) return;
         if (!draft.SentenceQueue.Empty && now >= draft.SentenceQueue.NextCheck &&
             DraftSentenceOptions.Enabled && SentenceReviewConfigured &&
             TryPumpAutoReview(draft.SentenceQueue, DraftSentenceOptions, true, now)) return;
@@ -125,7 +127,8 @@ public sealed partial class TypingWindow
         var blocks = draft.CodeBlocks;
         int nextBlock = DraftCodeBlock.FirstEndingAfter(blocks, start);
         int end = start + batch.Length;
-        if (nextBlock < blocks.Count && blocks[nextBlock].Start < end) return true;
+        if ((nextBlock < blocks.Count && blocks[nextBlock].Start < end) ||
+            DraftImageText.Intersects(draft.Text, start, end)) return true;
         int beforeLimit = nextBlock > 0 ? Math.Min(options.Before, start - blocks[nextBlock - 1].End) : options.Before;
         int afterLimit = nextBlock < blocks.Count ? Math.Min(options.After, blocks[nextBlock].Start - end) : options.After;
         var codes = draft.CodesFor(start, length);
@@ -158,6 +161,9 @@ public sealed partial class TypingWindow
     // growing tail. Advance the anchor in steps without exceeding the user's cap.
     private static (string Text, int Stable) AutoBefore(string source, int start, int limit, int batchSize)
     {
+        int from = Math.Max(0, start - limit);
+        DraftImageText.Clip(source, ref from, ref start, true);
+        if (from > 0) limit = start - from;
         if (limit < 800) return (TrialDraftSession.Around(source, start, 0, limit, true), 0);
         int step = Math.Min(limit / 5, batchSize * 2);
         int anchor = start <= limit ? 0 : ((start - limit + step - 1) / step) * step;
@@ -253,7 +259,8 @@ public sealed partial class TypingWindow
         if (batch.Stale || (batch.Automatic ? !options.Enabled : draftDecoder == null) ||
             batch.Start < 0 || batch.End > draft.Text.Length ||
             draft.Text.Substring(batch.Start, batch.Length) != reply.Original ||
-            draft.CodeBlocks.Any(block => block.Start < batch.End && block.End > batch.Start))
+            draft.CodeBlocks.Any(block => block.Start < batch.End && block.End > batch.Start) ||
+            DraftImageText.Intersects(draft.Text, batch.Start, batch.End))
             return;
 
         // Apply only the changed words. Editing another sentence in the same
@@ -436,6 +443,15 @@ public sealed partial class TypingWindow
                 sent[1].Text.Trim() == "丁戊己。" && sent[1].Before.Trim() == "" &&
                 draft.AutoQueue.Empty && draft.SentenceQueue.Empty,
                 "整篇校对重复发送、将旧稿送入逐句队列或把代码带进了上下文");
+            Reset();
+            string picture = DraftImageText.Markdown("C:/images/" + new string('b', 200) + ".png");
+            DraftEditor.DocumentText = "甲乙丙。\n" + picture + "\n丁戊己。";
+            QueueCurrentDocumentReview();
+            Flush();
+            Flush();
+            Flush();
+            require(sent.Count == 2 && sent[0].Text.Trim() == "甲乙丙。" && sent[1].Text.Trim() == "丁戊己。" &&
+                sent.All(request => (request.Before + request.After).Trim() == ""), "整篇自动校对没有隔离图片地址");
             Reset();
             InsertCommit("甲乙丙。", "jxyibk", preedit: "jia yi bing");
             Flush();

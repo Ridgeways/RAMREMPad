@@ -22,6 +22,16 @@ public sealed partial class TrialDocumentEditor
     private Timer caretTimer;
     private bool caretOn;
     private Rectangle paintedCaret;
+    internal Rectangle PaintedCaret => paintedCaret;
+
+    // A double click can select only RichEdit's trailing paragraph mark.
+    // SelectionLength excludes it, but the native caret then spans the
+    // selection edge, not an insertion point.
+    private bool HasNativeSelection()
+    {
+        const int EmSelectionType = 0x0442;
+        return SendMessage(Handle, EmSelectionType, IntPtr.Zero, IntPtr.Zero) != IntPtr.Zero;
+    }
 
     // RichEdit remains responsible for the insertion point, including wrap
     // affinity, IME anchoring, zoom and line metrics. Only replace its XOR
@@ -36,7 +46,7 @@ public sealed partial class TrialDocumentEditor
         // HideCaret is counted, so only hide a newly visible native caret.
         const int GuiCaretBlinking = 1;
         if ((info.Flags & GuiCaretBlinking) != 0 && !HideCaret(Handle)) return Rectangle.Empty;
-        if (zoomPreview || WritingWheelActive || SelectionLength != 0) return Rectangle.Empty;
+        if (zoomPreview || WritingWheelActive || HasNativeSelection()) return Rectangle.Empty;
         var r = info.Bounds;
         return Rectangle.Intersect(ClientRectangle, Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom));
     }
@@ -59,7 +69,7 @@ public sealed partial class TrialDocumentEditor
     private void RestartCaretBlink()
     {
         StopCaretBlink();
-        if (Disposing || !IsHandleCreated || !Focused || !Visible || SelectionLength != 0) return;
+        if (Disposing || !IsHandleCreated || !Focused || !Visible || HasNativeSelection()) return;
         caretOn = true;
         int interval = SystemInformation.CaretBlinkTime;
         if (interval > 0)

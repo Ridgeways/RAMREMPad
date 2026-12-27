@@ -192,15 +192,38 @@ public sealed partial class TypingWindow
             }
         }
 
+        internal void AddCloseButton(int side, DialogResult result)
+        {
+            Controls.Add(new DraftMessageClose
+            {
+                AccessibleName = "关闭", TabStop = false, DialogResult = result,
+                Bounds = new Rectangle(ClientSize.Width - side, 0, side, side),
+                Anchor = AnchorStyles.Top | AnchorStyles.Right
+            });
+        }
+
+        // The child window covers the top-right corner. Paint that section of
+        // the same outline in its coordinates, including while the button is hot.
+        internal void PaintFrame(Graphics graphics, Point origin, Color? fill = null)
+        {
+            var bounds = new Rectangle(-origin.X, -origin.Y, ClientSize.Width - 1, ClientSize.Height - 1);
+            using var frame = DraftPopupFrame(bounds, Radius);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            if (fill is Color color)
+            {
+                using var brush = new SolidBrush(color);
+                graphics.FillPath(brush, frame);
+            }
+            using var edge = new Pen(SystemInformation.HighContrast ? ForeColor : DraftPopupEdge);
+            graphics.DrawPath(edge, frame);
+        }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
             if (Width <= 2 || Height <= 2 || Radius <= 0) return;
             if (sizingImage != null) PaintSizingContent(e.Graphics, sizingImage);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using var frame = DraftPopupFrame(new Rectangle(0, 0, Width - 1, Height - 1), Radius);
-            using var edge = new Pen(SystemInformation.HighContrast ? ForeColor : DraftPopupEdge);
-            e.Graphics.DrawPath(edge, frame);
+            PaintFrame(e.Graphics, Point.Empty);
             using var heading = CompactHeading ? null : new Font(Font.FontFamily, Font.SizeInPoints * 1.32f, FontStyle.Bold);
             TextRenderer.DrawText(e.Graphics, Text, heading ?? Font, Heading, ForeColor,
                 TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
@@ -254,24 +277,48 @@ public sealed partial class TypingWindow
         protected override void OnPaint(PaintEventArgs e)
         {
             bool hot = Hot || Pressed;
-            if (!hot || SystemInformation.HighContrast) base.OnPaint(e);
-            else
-            {
-                e.Graphics.Clear(Parent.BackColor);
-                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                using var shape = DraftChromeShape(new RectangleF(0, 0, Width, Height), Width / 5f);
-                using var fill = new SolidBrush(CloseButtonFill(Pressed));
-                e.Graphics.FillPath(fill, shape);
-            }
-            float x = Width / 2f, y = Height / 2f, d = Width / 6f;
+            var dialog = (DraftMessageForm)Parent;
+            e.Graphics.Clear(dialog.BackColor);
+            dialog.PaintFrame(e.Graphics, Location, hot ? CloseButtonFill(Pressed) : null);
+            // Snap the outer edges of the round caps to whole pixels on both diagonals.
+            float weight = Math.Max(1f, MathF.Round(Height / 13f) / 2f);
+            float inset = MathF.Round((Height - weight) / 2f - Height / 7f);
+            float near = inset + (weight - 1f) / 2f, far = Height - 1f - near;
             Color ink = hot ? CloseButtonInk : SystemInformation.HighContrast ? SystemColors.WindowText : DraftPalette.Current.SecondaryInk;
-            using var stroke = new Pen(ink, Math.Max(1, Width / 23f))
+            using var stroke = new Pen(ink, weight)
                 { StartCap = LineCap.Round, EndCap = LineCap.Round };
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            e.Graphics.DrawLine(stroke, x - d, y - d, x + d, y + d);
-            e.Graphics.DrawLine(stroke, x - d, y + d, x + d, y - d);
+            e.Graphics.DrawLine(stroke, near, near, far, far);
+            e.Graphics.DrawLine(stroke, near, far, far, near);
+        }
+
+        internal void VerifyCorner(Action<bool, string> require)
+        {
+            var dialog = (DraftMessageForm)Parent;
+            require(Top == 0 && Right == dialog.ClientSize.Width && Width == Height &&
+                dialog.Heading.Right <= Left, "关闭按钮未贴合右上角、悬停区不对称或遮挡标题");
+            using var face = new Bitmap(Width, Height);
+            OnMouseEnter(EventArgs.Empty);
+            try { DrawToBitmap(face, ClientRectangle); }
+            finally { OnMouseLeave(EventArgs.Empty); }
+            int fill = CloseButtonFill(false).ToArgb();
+            int mid = Width / 2;
+            require(face.GetPixel(mid, 1).ToArgb() == fill && face.GetPixel(Width - 2, mid).ToArgb() == fill &&
+                face.GetPixel(1, mid).ToArgb() == fill && face.GetPixel(mid, Height - 2).ToArgb() == fill,
+                "关闭按钮的悬停底色没有覆盖整个方形区域");
+            int top = Height, right = Width;
+            // Ignore the window outline and allow one antialiasing pixel.
+            for (int y = Height / 4; y < Height - Height / 4; y++)
+                for (int x = Width / 4; x < Width - Width / 4; x++)
+                    if (face.GetPixel(x, y).ToArgb() != fill)
+                    {
+                        top = Math.Min(top, y);
+                        right = Math.Min(right, Width - 1 - x);
+                    }
+            require(top < mid && Math.Abs(top - right) <= 1, "关闭叉号缺失或上下、左右不对称");
         }
     }
+
+    private int DraftDialogCloseSide => Math.Max(DraftPopupPixels(32), Font.Height + DraftPopupPixels(8));
 
     // Keep the same draggable heading and accessible close action as our message
     // dialogs. A native caption would also display a separate system tooltip.
@@ -279,8 +326,7 @@ public sealed partial class TypingWindow
         AutoScaleMode scale = AutoScaleMode.None, Size minimum = default)
     {
         int Px(int units) => DraftPopupPixels(units);
-        int height = Math.Max(Px(32), Font.Height + Px(8));
-        int side = height - Px(4);
+        int height = DraftDialogCloseSide;
         int edge = minimum.IsEmpty ? 1 : Px(5);
         var dialog = new DraftMessageForm
         {
@@ -290,7 +336,7 @@ public sealed partial class TypingWindow
             ShowIcon = false, ShowInTaskbar = false, MaximizeBox = false, MinimizeBox = false,
             Radius = Px(9), Padding = new Padding(edge, height, edge, edge),
             ClientSize = new Size(body.Width + 2, body.Height + height + 1),
-            Heading = new Rectangle(Px(12), 0, body.Width - side - Px(20), height)
+            Heading = new Rectangle(Px(12), 0, body.Width - height - Px(20), height)
         };
         if (!minimum.IsEmpty)
         {
@@ -299,12 +345,7 @@ public sealed partial class TypingWindow
             dialog.ClientSizeChanged += (_, _) => dialog.Heading = new Rectangle(Px(12), 0,
                 Math.Max(1, dialog.ClientSize.Width - right - Px(12)), height);
         }
-        dialog.Controls.Add(new DraftMessageClose
-        {
-            AccessibleName = "关闭", TabStop = false, DialogResult = DialogResult.Cancel,
-            Bounds = new Rectangle(dialog.ClientSize.Width - side - Px(4) - dialog.ResizeMargin, Px(2), side, side),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right
-        });
+        dialog.AddCloseButton(height, DialogResult.Cancel);
         return dialog;
     }
 
@@ -328,7 +369,7 @@ public sealed partial class TypingWindow
         };
     }
 
-    private DraftMessageForm CreateDraftMessage(string message, string caption, DraftMessageKind kind)
+    private DraftMessageForm CreateDraftMessage(string message, string caption, DraftMessageKind kind, int preferredWidth = 396)
     {
         (string Text, DialogResult Result)[] actions = kind switch
         {
@@ -362,18 +403,12 @@ public sealed partial class TypingWindow
         };
 
         Rectangle work = Screen.FromControl(this).WorkingArea;
-        int width = Math.Min(Px(396), work.Width - Px(28));
+        int width = Math.Min(Px(preferredWidth), work.Width - Px(28));
         int margin = Px(22), gap = Px(8), buttonHeight = Math.Max(Px(34), Font.Height + Px(10));
         int contentWidth = width - 2 * margin;
-        int closeSize = Px(30);
+        int closeSize = DraftDialogCloseSide;
         dialog.Heading = new Rectangle(margin, Px(17), contentWidth - closeSize, Math.Max(Px(27), Font.Height * 3 / 2));
         int bodyTop = dialog.Heading.Bottom + Px(6);
-        var close = new DraftMessageClose
-        {
-            AccessibleName = "关闭", TabStop = false, DialogResult = actions[^1].Result,
-            Bounds = new Rectangle(width - Px(9) - closeSize, Px(9), closeSize, closeSize)
-        };
-        dialog.Controls.Add(close);
 
         // GDI+ also wraps long filenames with no word boundaries. Keep the actions
         // outside the scrolling region when the document name spans many lines.
@@ -395,6 +430,7 @@ public sealed partial class TypingWindow
         int visibleHeight = Math.Min(bodyHeight, maxHeight);
         int buttonTop = bodyTop + visibleHeight + Px(24);
         dialog.ClientSize = new Size(width, buttonTop + buttonHeight + Px(18));
+        dialog.AddCloseButton(closeSize, actions[^1].Result);
         var viewport = new Panel { AutoScroll = true };
         dialog.Body = body;
         body.Size = new Size(bodyWidth, bodyHeight);
@@ -438,10 +474,27 @@ public sealed partial class TypingWindow
             close.DialogResult == DialogResult.Cancel && link.AcceptButton.DialogResult == DialogResult.OK &&
             link.Controls.Cast<Control>().All(c => c == close || c.Top >= close.Bottom) &&
             string.IsNullOrEmpty(draftTabPathTip.GetToolTip(close)), "工具窗口出现原生标题提示、关闭操作异常或遮住输入区");
+        close.VerifyCorner(require);
+        using var resizable = CreateDraftToolDialog("窗口", new Size(400, 260), ForeColor, BackColor,
+            minimum: new Size(280, 180));
+        resizable.Show(this);
+        var corner = resizable.Controls.OfType<DraftMessageClose>().Single();
+        Size initial = resizable.Size;
+        foreach (Size size in new[] { initial, resizable.MinimumSize, initial })
+        {
+            resizable.Size = size;
+            corner.VerifyCorner(require);
+            int edge = resizable.ResizeMargin;
+            require(resizable.BorderHit(new Point(corner.Right - edge - 1, edge + 1)) == 0 &&
+                resizable.BorderHit(new Point(corner.Right - edge, edge)) == ResizeTopRight,
+                "关闭按钮点击区和右上角缩放边界不符");
+        }
+        resizable.Close();
         using var save = CreateDraftMessage(new string('甲', 256), "保存更改", DraftMessageKind.SaveChanges);
+        var saveClose = save.Controls.OfType<DraftMessageClose>().Single();
+        saveClose.VerifyCorner(require);
         var buttons = save.Controls.OfType<Button>().Where(item => item.TabStop).OrderBy(item => item.TabIndex).ToArray();
-        require(save.FormBorderStyle == FormBorderStyle.None &&
-            save.Controls.OfType<DraftMessageClose>().Single().DialogResult == DialogResult.Cancel,
+        require(save.FormBorderStyle == FormBorderStyle.None && saveClose.DialogResult == DialogResult.Cancel,
             "确认框出现系统边框或关闭操作异常");
         require(buttons.Select(item => (item.Text, item.DialogResult)).SequenceEqual(new[]
             { ("保存", DialogResult.Yes), ("不保存", DialogResult.No), ("取消", DialogResult.Cancel) }) &&

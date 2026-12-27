@@ -12,8 +12,40 @@ constexpr GUID trayCategory = {0x25504fb4,0x7bab,0x4bc1,{0x9c,0x69,0xcf,0x81,0x8
 // GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT is missing from older MinGW SDKs.
 // A desktop-only profile is filtered out by Windows Search and Settings.
 constexpr GUID immersiveCategory = {0x13a016df,0x560b,0x46cd,{0x94,0x7a,0x4c,0x3a,0xf1,0xe0,0xe3,0x5d}};
-constexpr DWORD immersiveSupport = 0x00010000; // TF_IPP_CAPS_IMMERSIVESUPPORT
-const GUID categories[] = {GUID_TFCAT_TIP_KEYBOARD, trayCategory, immersiveCategory};
+// The shell can activate a different TSF thread while its task switcher
+// owns focus. This DLL has a direct class factory, a conversion compartment
+// and a candidate UI that an application can take over. Never opt in to
+// secure mode or change the user's preferred keyboard.
+constexpr GUID comlessCategory = {0x364215d9,0x75bc,0x11d7,{0xa6,0xef,0x00,0x06,0x5b,0x84,0x43,0x5c}};
+constexpr GUID inputModeCategory = {0xccf05dd7,0x4a87,0x11d7,{0xa6,0xe2,0x00,0x06,0x5b,0x84,0x43,0x5c}};
+constexpr GUID uiCategory = {0x49d2f9cf,0x1f5e,0x11d7,{0xa6,0xd3,0x00,0x06,0x5b,0x84,0x43,0x5c}};
+const GUID categories[] = {GUID_TFCAT_TIP_KEYBOARD, trayCategory, immersiveCategory,
+                           comlessCategory, inputModeCategory, uiCategory};
+using Membership = std::array<bool, ARRAYSIZE(categories)>;
+
+HRESULT membership(ITfCategoryMgr* manager, Membership& present) {
+    Ptr<IEnumGUID> list;
+    auto hr = manager->EnumCategoriesInItem(service, list.put());
+    if (FAILED(hr) || !list) return hr;
+    GUID id{};
+    ULONG count = 0;
+    while ((hr = list->Next(1, &id, &count)) == S_OK && count == 1)
+        for (size_t i = 0; i < present.size(); ++i)
+            if (id == categories[i]) present[i] = true;
+    return FAILED(hr) ? hr : S_OK;
+}
+
+bool compatible(const TF_INPUTPROCESSORPROFILE& details) {
+    // TF_IPP_CAPS_IMMERSIVESUPPORT, SYSTRAYSUPPORT, COMLESSSUPPORT
+    // and UIELEMENTENABLED. Input mode has no documented dwCaps bit.
+    constexpr DWORD required = 0x00010000 | 0x00020000 | 0x08 | 0x04;
+    if (details.catid != GUID_TFCAT_TIP_KEYBOARD || (details.dwCaps & required) != required) return false;
+    Ptr<ITfCategoryMgr> manager;
+    Membership present{};
+    if (!manager.create(CLSID_TF_CategoryMgr) || membership(manager.get(), present) != S_OK) return false;
+    for (bool value : present) if (!value) return false;
+    return true;
+}
 
 std::wstring guid(REFGUID g) {
     wchar_t s[40]{};
@@ -231,12 +263,12 @@ int perform(const std::wstring& action) {
         if (!exists || versions[0].previous.empty() || versions[1].previous.empty()) return 12;
         for (auto& module : versions)
             if (module.target != module.previous || !module.matches()) return 11;
-        if (!(details.dwCaps & immersiveSupport)) return 11;
+        if (!compatible(details)) return 11;
         return userState(details);
     }
     if (action == L"--disable") return exists ? userControl(false) : 0;
     if (action == L"--enable") {
-        if (!exists || details.catid != GUID_TFCAT_TIP_KEYBOARD || !(details.dwCaps & immersiveSupport) ||
+        if (!exists || !compatible(details) ||
             versions[0].previous.empty() || versions[1].previous.empty()) return profilePending;
         return userControl(true);
     }
@@ -258,12 +290,12 @@ int perform(const std::wstring& action) {
         return 0;
     }
 
-    bool addedImmersive = false;
+    Membership present{}, added{};
+    if (FAILED(hr = membership(categoriesManager.get(), present))) return hr;
     auto restore = [&](HRESULT error) {
-        if (!exists) {
-            profiles->UnregisterProfile(service, language, profile, 0);
-            for (auto& id : categories) categoriesManager->UnregisterCategory(service,id,service);
-        } else if (addedImmersive) categoriesManager->UnregisterCategory(service,immersiveCategory,service);
+        if (!exists) profiles->UnregisterProfile(service, language, profile, 0);
+        for (size_t i = 0; i < added.size(); ++i)
+            if (added[i]) categoriesManager->UnregisterCategory(service,categories[i],service);
         for (auto& module : versions) {
             module.set(module.previous);
             if (module.previous != module.target) Module::erase(module.target);
@@ -276,10 +308,11 @@ int perform(const std::wstring& action) {
         LONG result = module.set(module.target);
         if (result) return restore(HRESULT_FROM_WIN32(result));
     }
-    for (auto& id : categories) {
-        hr = categoriesManager->RegisterCategory(service,id,service);
+    for (size_t i = 0; i < added.size(); ++i) {
+        if (present[i]) continue;
+        hr = categoriesManager->RegisterCategory(service,categories[i],service);
         if (FAILED(hr)) return restore(hr);
-        if (id == immersiveCategory && !(details.dwCaps & immersiveSupport)) addedImmersive = true;
+        added[i] = true;
     }
     const auto& icon = versions[0].target;
     hr = profiles->RegisterProfile(service, language, profile, name, ARRAYSIZE(name)-1,

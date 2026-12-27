@@ -14,7 +14,7 @@ inline constexpr wchar_t name[] = L"RAMREM";
 inline constexpr wchar_t settings[] = L"Software\\RAMREMPad\\SystemInput";
 inline constexpr DWORD magic = 0x31505252;
 
-enum class Command : DWORD { Key = 1, Poll, Cancel, Toggle, Finish, Check, Settings, Pick };
+enum class Command : DWORD { Key = 1, Poll, Cancel, Toggle, Finish, Check, Settings, Pick, Applied, Deleted };
 struct Packet {
     DWORD signature = magic, sequence = 0;
     Command command = Command::Key;
@@ -32,6 +32,23 @@ struct Surroundings {
 };
 static_assert(sizeof(Surroundings) == 164);
 inline constexpr DWORD withPopup = 0x200;
+// Negotiated independently of surrounding text. All offsets are relative to
+// the current run of RAMREM's own output. No document text crosses this path.
+inline constexpr DWORD withDocument = 0x400;
+// If both endpoints support it, reuse the unused upper 16 bits of the key
+// and modifier words. Older endpoints continue using the separate range.
+inline constexpr DWORD inlinePosition = 0x800, acceptsInlinePosition = 128;
+// Only a thread whose application took over the TSF candidate UI requests
+// this bounded current page. It is separate from the insertion payload.
+inline constexpr DWORD withCandidatePage = 0x1000, hasCandidatePage = 0x100;
+struct CandidatePage {
+    uint16_t length = 0, selected = 0; // UTF-16 units, one-based selection or 0
+    wchar_t labels[4096]{}; // null-terminated strings
+    ~CandidatePage() { SecureZeroMemory(this, sizeof(*this)); }
+};
+static_assert(offsetof(CandidatePage, labels) == 4);
+struct DocumentPosition { LONG offset = -1, length = 0; };
+static_assert(sizeof(DocumentPosition) == 8);
 struct ViewHeader {
     LONG x, y, width, height, radius;
     DWORD revision;
@@ -51,10 +68,12 @@ struct Response {
     DWORD signature, sequence, flags, length;
     wchar_t text[4096];
     CandidateView view;
+    std::unique_ptr<CandidatePage> page;
     bool eaten() const { return (flags & 1) != 0; }
     bool composing() const { return (flags & 2) != 0; }
     bool english() const { return (flags & 4) != 0; }
     bool wantsSurroundings() const { return (flags & 8) != 0; }
+    bool linked() const { return (flags & 32) != 0; }
 };
 static_assert(sizeof(Packet) == 56 && offsetof(Response, text) == 16 && sizeof(wchar_t) == 2);
 

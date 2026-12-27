@@ -4,6 +4,10 @@
 #include "search.h"
 
 namespace rrp {
+#ifdef RRP_TEST_CLIENT
+static bool useLegacyPosition = false;
+static unsigned extendedPositions = 0, inlinePositions = 0;
+#endif
 // Each TIP instance owns one short-lived connection. An inactive or blocked
 // host must not keep the application waiting on its message thread.
 class Client {
@@ -12,6 +16,8 @@ class Client {
     DWORD serial = 0;
     ULONGLONG retryAfter = 0;
     uint64_t permittedContext = 0;
+    DWORD linkFlags = 0;
+    bool used = false;
     const bool boxed = search::inContainer();
     bool transfer(bool write, void* bytes, DWORD size, ULONGLONG deadline) {
         auto cursor = static_cast<BYTE*>(bytes);
@@ -115,8 +121,16 @@ public:
     ~Client() { close(); if (event) CloseHandle(event); }
     void close() {
         permittedContext = 0;
+        linkFlags = 0;
+        used = false;
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
         file = INVALID_HANDLE_VALUE;
+    }
+    // TestKeyDown checks availability before TSF gives us a read cookie.
+    // Repeated blocked keys should not exhaust listeners by reconnecting.
+    // A connection carrying any packet must still be closed on cancellation.
+    void discardSession(bool declined) {
+        if (used || !declined) close();
     }
     bool ready() {
         if (connect()) return true;
@@ -128,23 +142,77 @@ public:
             !p.modifiers && p.key >= 'a' && p.key <= 'z' &&
             PeekNamedPipe(file, nullptr, 0, nullptr, nullptr, nullptr) && verifiedHost();
     }
-    bool send(Packet p, Response& reply, Surroundings* nearby = nullptr) {
+    bool linked() const { return linkFlags != 0; }
+    bool receipt(Command what, DWORD sequence, uint64_t window, uint64_t context, DocumentPosition edit = {}) {
+        // Never reconnect or replay a receipt. The original pipe owns the reply.
+        if (!linked() || file == INVALID_HANDLE_VALUE) return false;
+        Packet p;
+        p.sequence = ++serial;
+        p.tick = GetTickCount();
+        p.command = what;
+        p.key = sequence;
+        p.context = context;
+        p.window = window;
+        p.x = edit.offset;
+        p.y = edit.length;
+        if (transfer(true, &p, sizeof(p), GetTickCount64() + 15)) return true;
+        close();
+        return false;
+    }
+    bool send(Packet p, Response& reply, Surroundings* nearby = nullptr, DocumentPosition* position = nullptr) {
         if (!ready()) return false;
+        used = true;
         if (p.command == Command::Settings) {
             if (DWORD server = verifiedHost()) AllowSetForegroundWindow(server);
         }
         // ready() can reconnect. Never carry text or a grant across a reconnect.
         if (nearby && permittedContext && permittedContext == p.context) p.modifiers |= withSurroundings;
+        if (position && linked() && !nearby) {
+            bool compact = (linkFlags & acceptsInlinePosition) != 0;
+#ifdef RRP_TEST_CLIENT
+            compact = compact && !useLegacyPosition;
+#endif
+            if (compact && p.key <= 0xffff && p.modifiers <= 0xff &&
+                position->offset >= -1 && position->offset <= 8192 && (DWORD)position->length <= 8192) {
+                p.key |= (DWORD)(position->offset + 1) << 16;
+                p.modifiers |= inlinePosition | ((DWORD)position->length << 16);
+            } else p.modifiers |= withDocument;
+#ifdef RRP_TEST_CLIENT
+            if (p.modifiers & inlinePosition) inlinePositions++;
+            else extendedPositions++;
+#endif
+        }
         if (p.command != Command::Check && p.command != Command::Poll) permittedContext = 0;
         p.tick = GetTickCount();
         p.sequence = ++serial;
         auto deadline = GetTickCount64() + (p.command == Command::Cancel ? 45 :
             p.command == Command::Poll || p.command == Command::Check ? 180 : 550);
-        if (transfer(true, &p, sizeof(p), deadline) &&
+        // Positions use the existing packet stream. Keep a linked key at one
+        // write, exactly like an ordinary key. Readers can still read 56 + 8.
+        struct Located { Packet header; DocumentPosition where; };
+        static_assert(sizeof(Located) == sizeof(Packet) + sizeof(DocumentPosition));
+        bool sent;
+        if (p.modifiers & withDocument) {
+            Located full{p, *position};
+            sent = transfer(true, &full, sizeof(full), deadline);
+        } else sent = transfer(true, &p, sizeof(p), deadline);
+        if (sent &&
             (!(p.modifiers & withSurroundings) || transfer(true, nearby, sizeof(*nearby), deadline)) &&
             transfer(false, &reply, offsetof(Response, text), deadline) &&
             reply.signature == magic && reply.sequence == p.sequence && reply.length <= ARRAYSIZE(reply.text) &&
             (!reply.length || transfer(false, reply.text, reply.length * sizeof(wchar_t), deadline))) {
+            if (reply.flags & hasCandidatePage) {
+                auto& page = reply.page;
+                page.reset(new(std::nothrow) CandidatePage);
+                if (!page || !(p.modifiers & withCandidatePage) || !reply.composing() || (reply.flags & 16) ||
+                    !transfer(false, page.get(), offsetof(CandidatePage, labels), deadline) ||
+                    page->length > ARRAYSIZE(page->labels) ||
+                    (page->length && (!transfer(false, page->labels, page->length * sizeof(wchar_t), deadline) ||
+                                      page->labels[page->length - 1] != 0))) {
+                    close();
+                    return false;
+                }
+            }
             if (reply.flags & 16) {
                 auto& view = reply.view;
                 if (!(p.modifiers & withPopup) || !reply.composing() ||
@@ -162,6 +230,8 @@ public:
             // closes between the first and second letter.
             if (!reply.composing() || reply.length || !reply.wantsSurroundings()) permittedContext = 0;
             else if (p.command == Command::Key) permittedContext = p.context;
+            if ((linkFlags || reply.linked()) && p.command != Command::Settings)
+                linkFlags = reply.linked() && !boxed ? reply.flags & (32 | acceptsInlinePosition) : 0;
             return true;
         }
         // Never replay a submitted key.

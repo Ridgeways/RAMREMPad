@@ -23,7 +23,12 @@ inline bool translate(WPARAM vk, bool shift, bool control, bool alt, bool caps,
         return packet.key != 0;
     }
     if (vk >= 'A' && vk <= 'Z') packet.key = (DWORD)vk + (shift ? 0 : 32);
-    else if (vk >= '0' && vk <= '9') packet.key = shift ? ")!@#$%^&*("[vk-'0'] : (DWORD)vk;
+    else if (vk >= '0' && vk <= '9') {
+        // Decline idle digits in OnTestKeyDown too. Some hosts do not replay
+        // a key claimed there even if OnKeyDown later declines it.
+        if (!composing && !shift) return false;
+        packet.key = shift ? ")!@#$%^&*("[vk-'0'] : (DWORD)vk;
+    }
     else switch (vk) {
     case VK_OEM_1: packet.key = shift ? ':' : ';'; break;
     case VK_OEM_PLUS: packet.key = shift ? '+' : '='; break;

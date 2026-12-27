@@ -1,6 +1,8 @@
 using System;
+using System.Buffers.Binary;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -19,6 +21,8 @@ public sealed partial class TypingWindow
         draftLocalService?.OwnedProcess is not { HasExited: true } && draftCandidateDecoder?.IsLoopback == true
             ? draftCandidateDecoder : null;
     internal int InputSyllables => DraftWholeSyllables;
+    private bool linkedInputDocument;
+    private bool documentRaw;
     internal InputModel DescribeInputModel()
     {
         if (AvailableInputModel is not { } decoder) return null;
@@ -203,6 +207,11 @@ public sealed partial class TypingWindow
             context = 0;
             generation++;
             output.Clear();
+            if (input.linkedInputDocument)
+            {
+                input.linkedInputDocument = false;
+                input.documentRaw = false;
+            }
             ClearSurroundings();
             input.CancelDraftCandidateRequest();
             input.CancelComposition();
@@ -226,12 +235,35 @@ public sealed partial class TypingWindow
             lab.SetOption("ascii_punct", punct);
             lab.SetOption("ascii_mode", false);
             input.ApplyDraftInputOptions(input.draftInputOptions);
-            surface.ClientPainted = e.ClientPopup;
+            surface.ClientPainted = e.ClientPopup || e.ApplicationUi;
             owner = e.Client;
             context = e.Context;
         }
 
-        internal async Task<SystemInputReply> HandleAsync(SystemInputEvent e)
+        // A TSF application which declined the popup draws the current page
+        // itself. Never include the raw input, model metadata or context.
+        private byte[] CandidatePage()
+        {
+            var entries = input.CandidateEntries();
+            int selected = entries.Count == 0 ? -1 : input.CandidateHighlight(entries);
+            int count = 0, length = 0;
+            foreach (var entry in entries)
+            {
+                if (entry.Text.Length >= 4096 - length || entry.Text.Contains('\0')) break;
+                length += entry.Text.Length + 1;
+                count++;
+            }
+            var page = new byte[4 + 2 * length];
+            BinaryPrimitives.WriteUInt16LittleEndian(page, (ushort)length);
+            if (selected >= 0 && selected < count)
+                BinaryPrimitives.WriteUInt16LittleEndian(page.AsSpan(2), (ushort)(selected + 1));
+            int offset = 4;
+            for (int i = 0; i < count; i++)
+                offset += Encoding.Unicode.GetBytes(entries[i].Text.AsSpan(), page.AsSpan(offset)) + 2;
+            return page;
+        }
+
+        internal async ValueTask<SystemInputReply> HandleAsync(SystemInputEvent e)
         {
             if (disposed) return default;
             bool same = e.Client == owner && e.Context == context;
@@ -242,11 +274,13 @@ public sealed partial class TypingWindow
             }
             if (!same && e.Command is SystemInputCommand.Poll or SystemInputCommand.Check or SystemInputCommand.Pick) return default;
             if (!same) Attach(e);
-            else if (surface.ClientPainted != e.ClientPopup)
+            else if (surface.ClientPainted != (e.ClientPopup || e.ApplicationUi))
             {
-                surface.ClientPainted = e.ClientPopup;
-                if (e.ClientPopup) surface.Hide();
-                input.popup.RefreshScale();
+                surface.ClientPainted = e.ClientPopup || e.ApplicationUi;
+                if (surface.ClientPainted) surface.Hide();
+                // A quiet Check can be the only callback after ITfUIElement.Show.
+                // Restore the current list synchronously, even at the same caret.
+                if (input.HasComposition) input.RenderCandidates();
             }
             lastContact = Environment.TickCount64;
             if (e.Command == SystemInputCommand.Check)
@@ -254,7 +288,8 @@ public sealed partial class TypingWindow
                 if (e.ClientPopup && !e.Caret.IsEmpty && surface.Caret != e.Caret)
                     surface.Caret = e.Caret;
                 return new(output.Length > 0, input.HasComposition, false, "", requestedRem is { Alive: true },
-                    e.ClientPopup && output.Length == 0 ? input.popup.RenderSearch(e.Key) : null);
+                    e.ClientPopup && output.Length == 0 ? input.popup.RenderSearch(e.Key) : null,
+                    CandidatePage: e.ApplicationUi && input.HasComposition && e.IsCurrent() ? CandidatePage() : null);
             }
             if (modeNotice.Enabled)
             {
@@ -264,6 +299,12 @@ public sealed partial class TypingWindow
             RefreshModel();
             bool letter = e.Command == SystemInputCommand.Key && e.Modifiers == 0 && e.Key is >= 'a' and <= 'z';
             bool first = letter && input.lab.Input().Length == 0;
+            bool privateField = false;
+            if (e.Linked || input.linkedInputDocument)
+            {
+                privateField = e.Linked && input.lab.GetOption("private_mode");
+                input.linkedInputDocument = e.Linked && !privateField;
+            }
             if (e.Command != SystemInputCommand.Poll)
             {
                 var channel = requestedRem;
@@ -271,7 +312,7 @@ public sealed partial class TypingWindow
                 if (first) ClearSurroundings();
                 if (letter && same && channel != null && channel == rem && channel.Alive &&
                     input.lab.Input().Length == 1 && input.DraftUsesXiaohe && !input.modelSuspended &&
-                    e.Nearby is { } nearby && e.IsCurrent())
+                    !privateField && e.Nearby is { } nearby && e.IsCurrent())
                 {
                     input.draftCompositionId = null;
                     input.systemContextPrediction = (request, token) => channel.PredictAsync(nearby, request, token);
@@ -292,9 +333,12 @@ public sealed partial class TypingWindow
             {
                 input.FinishDraftComposition();
                 english = (e.Modifiers & 8) == 0;
-                input.popup.Present(english ? "英文  ·  Shift 切换中文" : "中文  ·  Shift 切换英文",
-                    Array.Empty<string>(), -1, null);
-                modeNotice.Start();
+                if (!e.ApplicationUi)
+                {
+                    input.popup.Present(english ? "英文  ·  Shift 切换中文" : "中文  ·  Shift 切换英文",
+                        Array.Empty<string>(), -1, null);
+                    modeNotice.Start();
+                }
                 handled = true;
             }
             else if (e.Command == SystemInputCommand.Finish) input.FinishDraftComposition();
@@ -345,9 +389,13 @@ public sealed partial class TypingWindow
             if (!composing || output.Length != 0) ClearSurroundings();
             else if (first && handled && input.lab.Input().Length == 1 && input.DraftUsesXiaohe &&
                 !input.modelSuspended && rem is { Alive: true }) requestedRem = rem;
+            bool raw = e.Linked && (input.documentRaw || e.Command is SystemInputCommand.Toggle or
+                SystemInputCommand.Finish || e.Command == SystemInputCommand.Key && e.Key == ReturnKey);
             var result = new SystemInputReply(handled, composing, english, output.ToString(), requestedRem != null,
                 e.ClientPopup && composing && e.IsCurrent()
-                    ? input.popup.RenderSearch(e.Command == SystemInputCommand.Poll ? e.Key : 0) : null);
+                    ? input.popup.RenderSearch(e.Command == SystemInputCommand.Poll ? e.Key : 0) : null,
+                raw, privateField, e.ApplicationUi && composing && e.IsCurrent() ? CandidatePage() : null);
+            if (raw) input.documentRaw = false;
             output.Clear();
             return result;
         }

@@ -84,7 +84,8 @@ public sealed partial class TypingWindow
                 var item = batch.Anchor;
                 if (item.Stale || !session.Reviews.Contains(item)) continue;
                 int code = DraftCodeBlock.FirstEndingAfter(session.CodeBlocks, item.Start);
-                if (code < session.CodeBlocks.Count && session.CodeBlocks[code].Start < item.End) continue;
+                if ((code < session.CodeBlocks.Count && session.CodeBlocks[code].Start < item.End) ||
+                    DraftImageText.Intersects(session.Text, item.Start, item.End)) continue;
                 string text = snapshot.Substring(batch.Start, batch.Length);
                 if (item.End > session.Text.Length || !session.Text.AsSpan(item.Start, item.Length).SequenceEqual(text)) continue;
                 var codes = session.CodesFor(item.Start, item.Length);

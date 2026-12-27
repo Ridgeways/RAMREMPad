@@ -22,7 +22,7 @@ public sealed partial class TypingWindow
         {
             while (!IsDisposed && !Disposing && revision == inputRefreshRevision)
             {
-                if (showingDraftSettings || HasComposition)
+                if (showingDraftSettings || HasDraftInput)
                 {
                     await Task.Delay(140);
                     continue;

@@ -13,7 +13,7 @@ public sealed partial class TypingWindow : Form
     private const int DebounceMs = 35;
     private const int ConfirmationBudgetMs = 140;
     private const int WholeCompositionKeys = 32;
-    private const int DraftContextCharacters = 192;
+    internal const int DraftContextCharacters = 192;
     private const int ToneModeNumberedChoices = 6;
 
     private RimeLab lab;
@@ -45,7 +45,7 @@ public sealed partial class TypingWindow : Form
     private string preeditText = "";
     private int preeditCaret;
     private string selectedPreeditPrefix = "";
-    private enum SyllableTabState { None, Browsing, Edited }
+    private enum SyllableTabState { None, Browsing, Edited, Pinned }
     private SyllableTabState syllableTab;
     internal TypingWindow(RimeLab lab)
     {
@@ -200,7 +200,8 @@ public sealed partial class TypingWindow : Form
         bool composing = HasComposition;
         if (!composing && !queuedConfirmation.HasValue && !e.Shift && !e.Alt &&
             e.KeyCode is (Keys.Back or Keys.Delete) &&
-            (TryDraftListDeletion(e.KeyCode == Keys.Back) || !e.Control && TryDraftParagraphDeletion(e.KeyCode == Keys.Back)))
+            (editor is TrialDocumentEditor doc && doc.DeleteImage(e.KeyCode == Keys.Back) || TryDraftListDeletion(e.KeyCode == Keys.Back) ||
+                !e.Control && TryDraftParagraphDeletion(e.KeyCode == Keys.Back)))
         {
             CancelComposition();
             e.SuppressKeyPress = true;
@@ -275,10 +276,15 @@ public sealed partial class TypingWindow : Form
         if (key == EscapeKey) queuedConfirmation = null;
         else FlushConfirmation();
         if (NavigateInputSegments(key, modifiers)) return true;
+        if (syllableTab == SyllableTabState.Pinned) syllableTab = SyllableTabState.None;
         if (UsesPadCandidates && !filteringRearShapes && (key is UpKey or DownKey or PageUpKey or PageDownKey) && lab.Input().Length > 0)
             draftShowAllCandidates = true;
         bool toFirstNative = key == DownKey && modifiers == 0 && correction != null;
         bool editing = key == BackSpace || key == DeleteKey;
+        // Rime's raw Return commits only the part up to the caret, then clears
+        // the whole composition. Include the suffix without a separate UI update.
+        if (key == ReturnKey && modifiers == 0 && !lab.CaretAtEnd())
+            lab.PressKey(EndKey);
         var input = CaptureDraftInput();
         // A forward Tab finishes an in-place correction. Untouched stops and
         // Shift+Tab keep the input scheme's normal syllable navigation.
@@ -591,6 +597,7 @@ public sealed partial class TypingWindow : Form
         if (IsSystemInput)
         {
             if (choice is DraftSelection.Number or DraftSelection.Pointer) lab.RespectExplicitWord(keys, text);
+            if (linkedInputDocument && combined?.Any(c => c.RawLetters) == true) documentRaw = true;
             externalCommit(output);
             ObserveEnglishCommit(output);
             ClearInputSegments();
@@ -624,8 +631,13 @@ public sealed partial class TypingWindow : Form
         if (IsSystemInput) return "";
         int end = editor.SelectionStart;
         if (end == 0) return "";
-        string text = editor.Text;
+        string text = draft?.Text ?? editor.Text;
+        int left = 0;
+        if (end > text.Length) return "";
+        DraftImageText.Clip(text, ref left, ref end, true);
+        if (left == end) return "";
         int start = Math.Max(0, end - DraftContextCharacters);
+        start = Math.Max(left, start);
         if (char.IsLowSurrogate(text[start])) start++;
         return text.Substring(start, end - start);
     }
@@ -730,6 +742,8 @@ public sealed partial class TypingWindow : Form
         {
             inlineShapes = keys.Contains('/') && lab.InlineAuxiliaryShapeEnabled ? lab.InlineShapes(keys) : new(-1);
             pickingInlineGlyph = inlineShapes.Slot >= 0;
+            if (afterPin && !pickingInlineGlyph && inlineShapes.Fixed?.Contains('.') == true)
+                syllableTab = SyllableTabState.Pinned;
             filteringRearShapes = !pickingInlineGlyph && nativePage.AtEnd &&
                 RimeLab.AuxiliaryShapeStart(keys, lab.CurrentInputScheme) > 0 && lab.AuxiliaryShapeEnabled;
             // Only a positive selection may finish composition. Removing the

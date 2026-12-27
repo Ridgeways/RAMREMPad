@@ -14,7 +14,7 @@ internal enum EngineOp
     Triggers, Delimit, InlineSlot, Shape, WordMask, Spans, Preview, Terms, Mixed, Reverse, Pinyin,
     Learn, Respect, Forget, Review, Confirmed, Schemas, Replay,
     StartInput, StopInput, Reload, Model, FinishUpdate, Smoke, ResolveReview, UserCommits, PinInline, RestoreSpelling,
-    EnglishWords, CandidateCoverage
+    EnglishWords, CandidateCoverage, ApplicationDocuments
 }
 
 internal sealed record EngineRequest(EngineOp Op, int Id = 0, string Text = null, string Keys = null,

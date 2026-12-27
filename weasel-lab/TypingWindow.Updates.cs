@@ -185,7 +185,7 @@ public sealed partial class TypingWindow
 
     private bool HasPendingUpdateInput()
     {
-        if (!draftWindows.Any(window => !window.IsDisposed && window.HasComposition)) return false;
+        if (!draftWindows.Any(window => !window.IsDisposed && window.HasDraftInput)) return false;
         ShowDraftMessage("请先完成候选框中的输入，再更新。已保留当前输入和所有窗口。", "还有未上屏的内容");
         return true;
     }
@@ -201,7 +201,7 @@ public sealed partial class TypingWindow
         foreach (var window in windows)
             if (window.IsDisposed || !window.ConfirmCloseDraftTabs()) return false;
         if (windows.Length != draftWindows.Count || windows.Any(window => window.IsDisposed ||
-            !draftWindows.Contains(window) || window.HasComposition ||
+            !draftWindows.Contains(window) || window.HasDraftInput ||
             window.draftTabs.Any(tab => !texts.TryGetValue(tab, out var text) || text != tab.Document.DocumentText)))
         {
             ShowDraftMessage("确认期间窗口或内容发生了变化，请核对后重新更新。", "已暂停更新");

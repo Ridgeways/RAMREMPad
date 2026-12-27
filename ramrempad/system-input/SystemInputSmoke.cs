@@ -193,9 +193,11 @@ internal sealed partial class SystemInputHost
         {
             var task = composition.HandleAsync(new(520, 1, SystemInputCommand.Key, key, 0,
                 new Rectangle(140, 150, 1, 20), () => true, nearby));
-            if (!task.IsCompletedSuccessfully || !task.Result.Handled)
+            if (!task.IsCompletedSuccessfully) throw new InvalidOperationException("测试按键未同步完成。");
+            var reply = task.Result;
+            if (!reply.Handled)
                 throw new InvalidOperationException("独立 RAMREM 进程未处理输入。");
-            text += task.Result.Commit;
+            text += reply.Commit;
         }
         return new(Text: text, Index: Environment.ProcessId, Values: composition.SmokeModelState());
     }
@@ -290,9 +292,20 @@ public sealed partial class TypingWindow
                 if (!ok) throw new InvalidOperationException(what);
             }
             TypingWindow source = null;
+            if (Environment.GetEnvironmentVariable("RAMREMPAD_TEST_LINK_COST") == "1")
+            {
+                long start = GC.GetAllocatedBytesForCurrentThread();
+                long tick = System.Diagnostics.Stopwatch.GetTimestamp();
+                _ = new ApplicationInputPrivacy();
+                var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(tick);
+                long bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+                report($"RAMREM filters · first initialization {elapsed.TotalMilliseconds:F2} ms, allocated {bytes} B");
+            }
             Require(SystemInputHost.SmokeContext(new string('甲', 64), new string('乙', 16)) is
                 { Before.Length: 64, After.Length: 16 } &&
                 SystemInputHost.SmokeContext("跨\n段", "") == null &&
+                SystemInputHost.SmokeContext(new string('c', 60) + ".png", "") == null &&
+                SystemInputHost.SmokeContext(@"C:\note\images\", "a1.png") == null &&
                 SystemInputHost.SmokeContext(new string('甲', 65), "") == null &&
                 InputSurroundings.Decode(new byte[InputSurroundings.WireSize - 1]) == null,
                 "输入框上下文长度或段落边界校验错误");
@@ -326,7 +339,7 @@ public sealed partial class TypingWindow
             var lab = input.lab;
             var caret = new Rectangle(240, 180, 2, 20);
             ulong context = 1;
-            Task<SystemInputReply> Send(int key, int mod = 0, SystemInputCommand action = SystemInputCommand.Key) =>
+            ValueTask<SystemInputReply> Send(int key, int mod = 0, SystemInputCommand action = SystemInputCommand.Key) =>
                 host.HandleAsync(new(1, context, action, key, mod, caret, () => true));
             async Task Type(string text)
             {
@@ -383,6 +396,23 @@ public sealed partial class TypingWindow
             await Type("yi");
             await Confirm(',', "逐一，");
             report("输入法隐藏窗口正常结束会话，取消关机后同一会话可继续组字上屏");
+            for (int i = 0; i < 2; i++)
+            {
+                await Type("uijp");
+                Require(host.surface.Visible, "普通组词未显示候选窗");
+                var delegated = await host.HandleAsync(new(1, context, SystemInputCommand.Check, 0, 0, caret,
+                    () => true, ApplicationUi: true));
+                Require(delegated.Composing && !host.surface.Visible && delegated.Frame == null &&
+                    delegated.CandidatePage is { Length: > 4 } bytes &&
+                    System.Text.Encoding.Unicode.GetString(bytes, 4, bytes.Length - 4)
+                        .Split('\0', StringSplitOptions.RemoveEmptyEntries).SequenceEqual(input.CandidateEntries().Select(c => c.Text)),
+                    "应用接管候选后仍显示独立候选窗，或收到的当前页与编辑器不符");
+                var restored = await Send(0, 0, SystemInputCommand.Check);
+                Require(restored.Composing && restored.CandidatePage == null && host.surface.Visible,
+                    "应用交回候选显示权后未恢复独立候选窗");
+                await Confirm(EscapeKey, "");
+            }
+            report("应用接管候选时只返回当前页，交回后恢复普通候选窗，连续两次通过");
             async Task VerifySearchFrame(bool vertical)
             {
                 host.Reset();
@@ -520,9 +550,9 @@ public sealed partial class TypingWindow
             await ShapeFirst("lowfti");
             string sentence = input.CurrentCandidate();
             Require(sentence?.Length == 4 && sentence[0] == '网' && (await Send(TabKey)).Handled &&
-                input.CurrentCandidate() == "网" && input.popup.ShapeHintAt(0) == "qb", "间接辅与切分音节冲突");
-            Require((await Send(TabKey)).Handled && input.CurrentCandidate()?.Length == 2 &&
-                (await Send(TabKey, 1)).Handled && input.CurrentCandidate() == "网", "反向切分失效");
+                input.CurrentCandidate()?.Length == 2 && input.popup.ShapeHintAt(0) == null, "间接辅锁字后未从下一音节继续");
+            Require((await Send(TabKey, 1)).Handled && input.CurrentCandidate() == "网" &&
+                input.popup.ShapeHintAt(0) == "qb", "反向切分失效");
             for (int i = 0; i < 3; i++) Require((await Send(TabKey)).Handled, "Tab 未切换音节");
             Require(lab.CaretAtEnd() && sentence == input.CurrentCandidate(), "Tab 未回到末尾");
             await Confirm('.', sentence + "。");
@@ -562,7 +592,11 @@ public sealed partial class TypingWindow
                 await Type(keys);
                 if (id == RimeLab.XiaoheSchema) Snapshot("horizontal");
                 await Confirm(' ', "世界");
+                await Type(keys);
+                Require((await Send(LeftKey)).Composing && !lab.CaretAtEnd(), "未能在句中定位 · " + id);
+                await Confirm(ReturnKey, keys);
             }
+            report("九种拼音方案均可在句中直接回车上屏完整原码");
             source = editor;
             editor.SaveDraftPreferences(new DraftPreferences(InputOptions: new Dictionary<string, DraftInputOptions> {
                 [RimeLab.XiaoheSchema] = new(ToneTriggers: "78:0", RearShapeTrigger: "=", InlineShapeTrigger: "-")
@@ -1071,9 +1105,11 @@ public sealed partial class TypingWindow
             bool withModel = false)
         {
             int pid = 0, settings = 0;
+            using var documents = new ApplicationDocuments(Path.Combine(Path.GetDirectoryName(host.settingsFile),
+                "doc-probe-" + Guid.NewGuid().ToString("N")));
             using var pipe = new SystemInputPipe(host, (client, hwnd) =>
                 client == Volatile.Read(ref pid) && GetWindowThreadProcessId(hwnd, out uint owner) != 0 && client == owner,
-                _ => settings++);
+                _ => settings++, documents);
             foreach (int bits in new[] { 64, 32 })
             {
                 string bin = AppContext.BaseDirectory;
@@ -1093,8 +1129,87 @@ public sealed partial class TypingWindow
                 async Task<string> ObserveOutput()
                 {
                     string result = "";
+                    Guid document = default;
+                    string paused = null;
+                    string file = Path.Combine(Path.GetDirectoryName(host.settingsFile), $"probe-{bits}-{Guid.NewGuid():N}.txt");
+                    bool CheckDocumentState(bool linked, bool enabled)
+                    {
+                        bool valid = documents.HasLinks == linked && documents.HasEnabled == enabled;
+                        return valid;
+                    }
                     while (await process.StandardOutput.ReadLineAsync() is string line)
                     {
+                        if (line.StartsWith("@app-", StringComparison.Ordinal))
+                        {
+                            bool accepted = true;
+                            if (line == "@app-link")
+                            {
+                                accepted = CheckDocumentState(false, false);
+                                document = documents.Execute(new(DocumentAction.Link, Program: test, File: file)).Items.Single().Id;
+                                accepted &= CheckDocumentState(true, true);
+                            }
+                            else if (line == "@app-pause")
+                            {
+                                documents.Execute(new(DocumentAction.Pause, document));
+                                paused = File.ReadAllText(file);
+                                accepted = CheckDocumentState(true, false);
+                            }
+                            else if (line == "@app-resume")
+                            {
+                                accepted = CheckDocumentState(true, false) && File.ReadAllText(file) == paused;
+                                documents.Execute(new(DocumentAction.Resume, document));
+                                accepted &= CheckDocumentState(true, true);
+                            }
+                            else if (line == "@app-off")
+                            {
+                                accepted = CheckDocumentState(false, false);
+                            }
+                            else if (line == "@app-cost-on")
+                                document = documents.Execute(new(DocumentAction.Link, Program: test, File: file, Existing: true)).Items.Single().Id;
+                            else if (line == "@app-unlink")
+                            {
+                                documents.Execute(new(DocumentAction.Remove, document));
+                                accepted = CheckDocumentState(false, false);
+                            }
+                            else if (line == "@app-clear")
+                            {
+                                documents.Execute(new(DocumentAction.Flush, document));
+                                File.WriteAllText(file, "");
+                                documents.Execute(new(DocumentAction.Saved, document));
+                            }
+                            else if (line is "@app-predict" or "@app-predict-after-send" or "@app-predict-after-delete")
+                            {
+                                long until = Environment.TickCount64 + 1600;
+                                while (host.input.checkedMode == null && Environment.TickCount64 < until) await Task.Delay(10);
+                                var predicted = host.input.CurrentCandidate();
+                                accepted = host.input.systemContextPrediction != null && host.input.draftCandidateEvaluated == true &&
+                                    host.input.lab.Input() == "ueji" && predicted == "涉及";
+                                string field = line == "@app-predict" ? "拒读输入框" :
+                                    line == "@app-predict-after-delete" ? "连续退格后的拒读输入框" : "发送并重获焦点的空输入框";
+                                report($"{bits} 位{field} · RAMREM 上屏「这个问题可能」后 ueji → {predicted} · REM {host.input.checkedMs:F0} ms");
+                            }
+                            else
+                            {
+                                string expected = line switch
+                                {
+                                    "@app-empty" => "", "@app-two" => "世界世界", "@app-back" => "世界世",
+                                    "@app-middle" => "世世界", "@app-middle-insert" => "世世界世界",
+                                    "@app-continuation" => "世界\n世界", "@app-resumed" => paused + "\n世界",
+                                    "@app-replaced" => "世世界", "@app-delete" or "@app-once" => "世界", _ => null
+                                };
+                                long until = Environment.TickCount64 + 500;
+                                string actual;
+                                do
+                                {
+                                    await Task.Delay(12);
+                                    actual = documents.Execute(new(DocumentAction.Read, document)).ApplyTo(File.ReadAllText(file));
+                                } while (actual != expected && Environment.TickCount64 < until);
+                                accepted = actual == expected;
+                                if (!accepted) report($"{bits} 位应用文档 {line} 预期「{expected}」实际「{actual}」");
+                            }
+                            await process.StandardInput.WriteLineAsync(accepted ? "1" : "0");
+                            continue;
+                        }
                         if (line is "@mail" or "@oil" or "@design" or "@involve")
                         {
                             long deadline = Environment.TickCount64 + 1250;
@@ -1143,7 +1258,8 @@ public sealed partial class TypingWindow
                     static IEnumerable<Control> Descendants(Control c) =>
                         c.Controls.Cast<Control>().SelectMany(child => Descendants(child).Prepend(child));
                 }
-                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(35)); }
+                try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(
+                    Environment.GetEnvironmentVariable("RAMREMPAD_TEST_LINK_COST") == "1" ? 120 : 35)); }
                 catch (TimeoutException)
                 {
                     if (!process.HasExited) process.Kill();

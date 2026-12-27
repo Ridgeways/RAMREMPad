@@ -102,7 +102,7 @@ public sealed partial class TypingWindow
         bool hasShapeTable = lab.HasShapeTable || (shapeTableChange?.Length ?? lab.ShapeTableCount) > 0;
         ValidateDraftInputOptions(preferences.InputOptions, hasShapeTable);
         if ((lab.CurrentInputScheme != preferences.InputScheme || DraftInputOptionsChanged(preferences.InputOptions, preferences.InputScheme)) &&
-            HasComposition)
+            (HasDraftInput || OtherDraftWindows.Any(window => window.HasDraftInput)))
             throw new InvalidOperationException("请先完成当前输入，再修改输入设置。");
         return applyShortcut;
     }
@@ -146,6 +146,7 @@ public sealed partial class TypingWindow
         ApplyDraftPreferences(preferences.VerticalCandidates, schemeChanged || inputChanged);
         ApplyDraftTheme(preferences.Theme ?? DraftThemeSettings.Default);
         foreach (var window in OtherDraftWindows) window.LoadDraftPreferences(includeLayout: false);
+        openTabs?.Save();
         SystemInputHost.Current?.SettingsChanged();
     }
 
@@ -279,6 +280,7 @@ public sealed partial class TypingWindow
             "全拼、横排或自定义主题未生效");
         require(!DraftAutoSaveEnabled, "保存设置后自动保存开关未生效");
         require(!DraftReopenFiles, "保存后文件恢复开关未生效");
+        require(openTabs?.Read() == null && !File.Exists(closedWindowPath), "关闭文件恢复后仍保留标签清单");
 
         SaveDraftLayout();
         DraftAutoSaveEnabled = true;

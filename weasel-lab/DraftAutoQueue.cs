@@ -29,6 +29,7 @@ internal sealed class DraftAutoQueue
         LastInput = idleSince;
         int length = document.Text.Length;
         var excluded = document.CodeBlocks.Select(block => (block.Start, block.End))
+            .Concat(DraftImageText.Ranges(document.Text))
             .Concat(document.Reviews.Where(item => !item.Stale && item.Length > 0)
                 .Select(item => (item.Start, item.End))).OrderBy(span => span.Start);
         int cursor = 0;

@@ -692,6 +692,7 @@ public sealed partial class TrialDocumentEditor
         {
             StopWritingMotion();
             ReleaseMotionFrame();
+            ClearImageBitmaps();
         }
         base.OnVisibleChanged(e);
     }

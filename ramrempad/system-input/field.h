@@ -22,7 +22,8 @@ inline bool usable(ITfContext* ctx, HWND hwnd) {
     wchar_t klass[128] = {};
     if (!GetClassNameW(hwnd, klass, ARRAYSIZE(klass))) return false;
     if (!_wcsicmp(klass, L"Edit") || !_wcsnicmp(klass, L"RichEdit", 8) ||
-        !_wcsnicmp(klass, L"WindowsForms10.EDIT.", 20)) {
+        !_wcsnicmp(klass, L"WindowsForms10.EDIT.", 20) ||
+        !_wcsnicmp(klass, L"WindowsForms10.RichEdit", 23)) {
         if (GetWindowLongPtrW(hwnd, GWL_STYLE) & (ES_PASSWORD | ES_READONLY)) return false;
         if (SendMessageW(hwnd, EM_GETPASSWORDCHAR, 0, 0)) return false;
     }
@@ -31,7 +32,38 @@ inline bool usable(ITfContext* ctx, HWND hwnd) {
 
 // Unknown input scopes can still use ordinary typing. Reading even a single
 // character requires an explicit text scope, including for every mixed scope.
-enum class FieldAccess { Blocked, TypeOnly, Text };
+enum class FieldAccess { Blocked, TypeOnly, Unspecified, Text };
+
+// Browser tabs share one linked document across unrelated sites. In these
+// hosts require an explicit text scope, even for our own insertion receipts.
+// Never ask for a page title, URL, control value or another process's path.
+inline bool browserExecutable(const wchar_t* name) {
+    constexpr const wchar_t* browsers[] = {
+        L"chrome.exe", L"msedge.exe", L"firefox.exe", L"brave.exe", L"opera.exe",
+        L"vivaldi.exe", L"msedgewebview2.exe", L"iexplore.exe", L"chromium.exe",
+        L"360se.exe", L"360chrome.exe", L"QQBrowser.exe"
+    };
+    for (auto browser : browsers) if (!_wcsicmp(name, browser)) return true;
+    return false;
+}
+#ifdef RRP_TEST_CLIENT
+inline const wchar_t* probeProgram = nullptr;
+#endif
+inline bool linkedField(FieldAccess access) {
+    if (access != FieldAccess::Unspecified) return access == FieldAccess::Text;
+#ifdef RRP_TEST_CLIENT
+    if (probeProgram) return !browserExecutable(probeProgram);
+#endif
+    static const bool requiresScope = [] {
+        wchar_t path[1024];
+        DWORD n = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+        if (!n || n >= ARRAYSIZE(path)) return true;
+        const wchar_t* slash = wcsrchr(path, L'\\');
+        return browserExecutable(slash ? slash + 1 : path);
+    }();
+    return !requiresScope;
+}
+
 inline constexpr GUID scopeId = {0x1713dd5a,0x68e7,0x4a5b,{0x9a,0xf6,0x59,0x2a,0x59,0x5c,0x77,0x8d}};
 inline FieldAccess fieldAccess(ITfContext* ctx, TfEditCookie cookie, ITfRange* range) {
     Ptr<ITfReadOnlyProperty> property;
@@ -40,9 +72,13 @@ inline FieldAccess fieldAccess(ITfContext* ctx, TfEditCookie cookie, ITfRange* r
     HRESULT hr = property->GetValue(cookie, range, &value);
     Ptr<ITfInputScope> info;
     bool exists = SUCCEEDED(hr) && value.vt == VT_UNKNOWN && value.punkVal;
+    // A store with no input-scope attribute can return E_FAIL and VT_EMPTY.
+    // Only the IME's own output participates in an explicit application link.
+    // This case never grants surrounding-text access.
+    bool absent = value.vt == VT_EMPTY && (hr == S_FALSE || hr == S_OK || hr == E_FAIL);
     if (exists) info.query(value.punkVal);
     VariantClear(&value);
-    if (!exists) return FieldAccess::TypeOnly;
+    if (!exists) return absent ? FieldAccess::Unspecified : FieldAccess::TypeOnly;
     if (!info) return FieldAccess::Blocked;
     InputScope* list = nullptr;
     UINT count = 0;

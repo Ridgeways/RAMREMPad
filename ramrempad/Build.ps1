@@ -1,8 +1,11 @@
 #requires -Version 7.4
 [CmdletBinding()]
-param([switch] $Smoke, [switch] $SideBySide, [switch] $InputSmoke)
+param([switch] $Smoke, [switch] $SideBySide, [switch] $InputSmoke, [switch] $CheckSource)
 
 $ErrorActionPreference = 'Stop'
+if ($CheckSource -and ($Smoke -or $SideBySide -or $InputSmoke)) {
+    throw '-CheckSource 只检查源码，请与构建和自检参数分开使用。'
+}
 $project = Split-Path -Parent $PSScriptRoot
 $bin = Join-Path $PSScriptRoot $(if ($SideBySide) { 'bin-next' } else { 'bin' })
 $runtimeDirectory = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'dotnet'
@@ -15,7 +18,7 @@ function Get-PadBuildInputs {
     $files = @(Get-ChildItem -LiteralPath (Join-Path $project 'weasel-lab') -Filter '*.cs' -File)
     $files += Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'system-input') -File |
         Where-Object Extension -In '.cs', '.h', '.cpp', '.rc', '.def', '.ps1', '.manifest'
-    $files += Get-Item -LiteralPath $PSCommandPath, $iconPath, $markdownIconPath,
+    $files += Get-Item -LiteralPath $PSCommandPath, (Join-Path $PSScriptRoot 'Test-Interface.ps1'), $iconPath, $markdownIconPath,
         (Join-Path $PSScriptRoot 'AssemblyInfo.cs'), (Join-Path $PSScriptRoot 'Program.cs')
     foreach ($file in $files) { $file.FullName + '=' + (Get-FileHash -LiteralPath $file.FullName).Hash }
 }
@@ -82,14 +85,8 @@ if (!$desktop -or !$core) {
     throw '构建 RAMREMPad 需要 64 位 .NET 8 Windows 桌面运行时。'
 }
 
-$appHostTemplate = Get-AppHostAsset 'microsoft.netcore.app.host.win-x64' '8.0.34' `
-    '8CE8729F8ACAD25EC331E810A31FD54761CC76D9C073BCD65BC2CBE4EB4E9EEE' 'runtimes/win-x64/native/apphost.exe'
-$hostModel = Get-AppHostAsset 'microsoft.net.hostmodel' '3.1.16' `
-    'E36705B5A645CCCF772348198EE0DB7046163393E577E931D8C916BB427AEB0C' 'lib/netstandard2.0/Microsoft.NET.HostModel.dll'
-
 Add-Type -Path (Join-Path $PSHOME 'Microsoft.CodeAnalysis.dll')
 Add-Type -Path (Join-Path $PSHOME 'Microsoft.CodeAnalysis.CSharp.dll')
-Add-Type -Path $hostModel
 
 $referenceFiles = @{}
 foreach ($folder in $core, $desktop) {
@@ -107,6 +104,43 @@ $sources = @(Get-ChildItem -LiteralPath (Join-Path $project 'weasel-lab') -Filte
 $sources += Join-Path $PSScriptRoot 'Program.cs'
 $sources += Join-Path $PSScriptRoot 'AssemblyInfo.cs'
 $sources += Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'system-input') -Filter '*.cs' -File | Select-Object -ExpandProperty FullName
+$compilerOptions = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::WindowsApplication)
+$compilerOptions = $compilerOptions.WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithPlatform([Microsoft.CodeAnalysis.Platform]::X64)
+$options = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::Latest)
+$inputText = [ordered]@{}
+foreach ($path in $sources) { $inputText[$path] = [IO.File]::ReadAllText($path) }
+$variants = @('default')
+# Detect references to local diagnostics that will be stripped during export.
+# The check only binds C# in memory. No download, native build or output write.
+if ($CheckSource -and ($inputText.Values -cmatch '#if\s+!?\s*PUBLIC_RELEASE\b')) { $variants += 'PUBLIC_RELEASE' }
+foreach ($variant in $variants) {
+    if ($variant -ne 'default') { $options = $options.WithPreprocessorSymbols([string[]]@($variant)) }
+    [Microsoft.CodeAnalysis.SyntaxTree[]] $trees = @(
+        foreach ($path in $sources) {
+            [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($inputText[$path], $options, $path)
+        }
+    )
+    & (Join-Path $PSScriptRoot 'Test-Interface.ps1') -Trees $trees
+    $compilation = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create($appName, $trees, $references, $compilerOptions)
+    if ($CheckSource) {
+        $errors = @($compilation.GetDiagnostics() | Where-Object Severity -eq 'Error')
+        if ($errors.Count) {
+            $errors | ForEach-Object { Write-Host $_.ToString() }
+            throw "C# 源码检查失败 ($variant)"
+        }
+        Write-Host "C# 界面和编译检查通过 ($variant)，共 $($trees.Count) 个文件。"
+    }
+}
+if ($CheckSource) {
+    if (Compare-Object $startedWith @(Get-PadBuildInputs)) { throw '检查期间源码发生变化，请重新检查。' }
+    return
+}
+
+$appHostTemplate = Get-AppHostAsset 'microsoft.netcore.app.host.win-x64' '8.0.34' `
+    '8CE8729F8ACAD25EC331E810A31FD54761CC76D9C073BCD65BC2CBE4EB4E9EEE' 'runtimes/win-x64/native/apphost.exe'
+$hostModel = Get-AppHostAsset 'microsoft.net.hostmodel' '3.1.16' `
+    'E36705B5A645CCCF772348198EE0DB7046163393E577E931D8C916BB427AEB0C' 'lib/netstandard2.0/Microsoft.NET.HostModel.dll'
+Add-Type -Path $hostModel
 & (Join-Path $PSScriptRoot 'system-input/Build-Native.ps1') -Probes:($Smoke -or $InputSmoke)
 # Keep the two Windows architectures inside the same DLL updated by every Pad build.
 $setup = Get-Item -LiteralPath (Join-Path $PSScriptRoot '.local/input-probes/InputSetup.exe')
@@ -114,15 +148,6 @@ $readSetup = [IO.FileInfo].GetMethod('OpenRead').CreateDelegate([Func[IO.Stream]
 [Microsoft.CodeAnalysis.ResourceDescription[]] $embedded = @(
     [Microsoft.CodeAnalysis.ResourceDescription]::new('RAMREMPad.InputSetup.exe', $readSetup, $false)
 )
-[Microsoft.CodeAnalysis.SyntaxTree[]] $trees = @(
-    foreach ($path in $sources) {
-        $options = [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default.WithLanguageVersion([Microsoft.CodeAnalysis.CSharp.LanguageVersion]::Latest)
-        [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText([IO.File]::ReadAllText($path), $options, $path)
-    }
-)
-$compilerOptions = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new([Microsoft.CodeAnalysis.OutputKind]::WindowsApplication)
-$compilerOptions = $compilerOptions.WithOptimizationLevel([Microsoft.CodeAnalysis.OptimizationLevel]::Release).WithPlatform([Microsoft.CodeAnalysis.Platform]::X64)
-$compilation = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create($appName, $trees, $references, $compilerOptions)
 [void](Get-Item -LiteralPath $markdownIconPath -ErrorAction Stop)
 [void][IO.Directory]::CreateDirectory($bin)
 $managed = Join-Path $bin "$appName.dll"

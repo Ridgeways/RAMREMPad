@@ -118,7 +118,9 @@ public sealed partial class TrialDocumentEditor
                     continue;
                 }
                 int end = LineEnd(lastDocument, line);
-                if (RuleAt(line, end) && PreviewBlock(line, end, selected, length))
+                if (imageLines.TryGetValue(line, out var image))
+                    PaintImageLine(graphics, paper, image, line, selected, length);
+                else if (RuleAt(line, end) && PreviewBlock(line, end, selected, length))
                 {
                     int top = GetPositionFromSourceIndex(line).Y;
                     int bottom = AfterBlockLine(end);

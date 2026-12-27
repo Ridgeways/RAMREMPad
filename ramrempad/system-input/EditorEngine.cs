@@ -52,6 +52,19 @@ internal static class EngineChannel
         IncludeFields = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, MaxDepth = 16
     };
 
+    // Only document commands carry a structured body.
+    // Keep the ordinary keystroke DTOs and their JSON metadata independent
+    // of these types, including on the very first editor request.
+    internal static string EncodeBody<T>(T value) where T : class =>
+        value == null ? null : JsonSerializer.Serialize(value, Json);
+
+    internal static T DecodeBody<T>(string text) where T : class
+    {
+        if (text == null) return null;
+        try { return JsonSerializer.Deserialize<T>(text, Json); }
+        catch (JsonException ex) { throw new InvalidDataException("无效的输入消息内容。", ex); }
+    }
+
     internal static async Task WriteAsync<T>(Stream stream, T value, CancellationToken token)
     {
         byte[] data = JsonSerializer.SerializeToUtf8Bytes(value, Json);
@@ -245,6 +258,8 @@ internal sealed partial class EditorEngine : IDisposable
         {
             // Never repeat a commit, delete or learning request after a lost reply.
             AttachShared();
+            if (request.Op == EngineOp.ApplicationDocuments)
+                throw new InvalidOperationException("应用文档已重新连接，请刷新。");
             return request.Op switch
             {
                 EngineOp.Key or EngineOp.Select or EngineOp.PinInline or EngineOp.Delete or EngineOp.Learn or EngineOp.Review or

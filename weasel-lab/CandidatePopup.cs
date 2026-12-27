@@ -489,6 +489,7 @@ public sealed partial class CandidatePopup : IDisposable
 
     internal string ShapeHintAt(int index) => current?.ShapeHintAt(index);
     internal (string Text, int Caret) DisplayedPreedit => (current?.Preedit, current?.PreeditCaret ?? -1);
+
     internal int DisplayedHighlight => trayChoices.FindIndex(cell => cell.Visible && cell.Active);
 
     internal void ApplyCurrentTheme()

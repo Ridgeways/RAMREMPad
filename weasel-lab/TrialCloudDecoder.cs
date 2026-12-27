@@ -433,9 +433,11 @@ public sealed class TrialCloudDecoder
         return result.ToString();
     }
 
-    internal async Task<TrialModelCandidateResult> RefineCandidateAsync(TrialModelCandidateRequest request, CancellationToken cancellationToken)
+    internal async Task<TrialModelCandidateResult> RefineCandidateAsync(TrialModelCandidateRequest request,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (!IsLoopback) throw new InvalidOperationException("本地预测只能使用本机服务。");
         ArgumentNullException.ThrowIfNull(request);
         if (string.IsNullOrEmpty(request.Keys)) return default;
         var input = JsonSerializer.Serialize(new

@@ -101,7 +101,8 @@ internal sealed class DraftReviewLearning(RimeLab lab) : IDisposable
         int length = w.Word.Text.Length;
         bool intact = w.Start >= 0 && w.Start <= session.Text.Length - length &&
             session.Text.AsSpan(w.Start, length).SequenceEqual(w.Word.Text) &&
-            !session.CodeBlocks.Any(block => block.Start < w.Start + length && block.End > w.Start);
+            !session.CodeBlocks.Any(block => block.Start < w.Start + length && block.End > w.Start) &&
+            !DraftImageText.Intersects(session.Text, w.Start, w.Start + length);
         if (!intact) { Cancel(words, 0); return; }
         words.RemoveAt(0);
         if (!retained.Any(other => other.Word.Ticket == w.Word.Ticket && other.Owner == w.Owner))

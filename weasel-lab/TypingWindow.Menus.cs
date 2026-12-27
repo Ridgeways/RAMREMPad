@@ -25,7 +25,7 @@ public sealed partial class TypingWindow
         var paste = AddCommand("粘贴", "Ctrl+V", position => ClipboardAction(() =>
         {
             if (contextReview != null && !contextUsesSelection) DraftEditor.SetSourceSelection(position, 0);
-            DraftEditor.Paste(DataFormats.GetFormat(DataFormats.UnicodeText));
+            if (!TryPasteDraftImages()) DraftEditor.Paste(DataFormats.GetFormat(DataFormats.UnicodeText));
         }));
         draftBodyMenu.Items.Add(new ToolStripSeparator());
         var before = AddCommand("在上方插入段落", null, position => InsertDraftParagraph(position, before: true));
@@ -78,8 +78,9 @@ public sealed partial class TypingWindow
             retry.Available = contextReview != null;
             reviewSeparator.Available = retry.Available || undoReview.Available;
             retry.Tag = DraftUsesLocalReviewEndpoint ? DraftLocalMenuItemTag : DraftCloudMenuItemTag;
-            try { paste.Enabled = Clipboard.ContainsText(TextDataFormat.UnicodeText); }
-            catch (ExternalException) { paste.Enabled = false; }
+            try { paste.Enabled = Clipboard.ContainsText(TextDataFormat.UnicodeText) ||
+                draftImages != null && HasPasteImage(draftPasteData()); }
+            catch (Exception ex) when (DraftImageLibrary.IsImageError(ex)) { paste.Enabled = false; }
             before.Enabled = after.Enabled = draft.AtCaret(contextPosition) != null;
             table.Enabled = !DraftEditor.ReadOnly;
             draftInlineBar.Hide();

@@ -192,6 +192,10 @@ local function process(key, env)
             local raw = ctx.input
             local inline = raw:find('/', 2, true) and not ctx:get_option('ramrempad_no_inline_aux')
             local rear = raw:find(';', 2, true) and not ctx:get_option('ramrempad_no_shape_codes')
+            if inline and pin and code == 0xff09 and not key:shift() then
+                local next_pos = require('xiaohe_inline_aux').next_unpinned(ctx, pin)
+                if next_pos then ctx.caret_pos = next_pos; return 1 end
+            end
             if not inline and not rear and learning and learning.partial_key(key, env) then return 1 end
             if (inline or rear) and require('xiaohe_inline_aux').move_caret(ctx, key:shift() or code == 0xfe20) then
                 return 1
@@ -210,6 +214,7 @@ local function process(key, env)
     local limit = env.engine.schema.config:get_int('codeLengthLimit_processor')
     local inline_enabled = not ctx:get_option('ramrempad_no_inline_aux')
     if inline_enabled and character == binding(ctx, 'ramrempad_inline_aux_trigger', '/') then
+        -- Only Tab resumes after a pin. A shape always edits the visible caret.
         -- The suffix belongs to the whole input, never to the spelling.
         local pos = input:find(';', 2, true)
         if pos and caret >= pos then caret = pos - 1 end
